@@ -6,6 +6,14 @@ Die bestehende Installation und echte Walletmittel wurden in diesem Chat nicht v
 
 Die unten genannten ursprünglichen Entwicklungsnachweise entstanden zunächst für `4.0.0-preview.1`. Die Fassung `4.0.0-preview.2` ergänzt die gezielte Scannerkorrektur für direkten Phase-0-Abschluss und portable historische Testfixtures. Ihr erneuter vollständiger GitHub-Prüflauf und die abschließenden Releaseprüfungen werden gesondert dokumentiert; ein fehlgeschlagener Vorlauf hat keine Binärveröffentlichung erzeugt.
 
+## Pfand-Rückholkorrektur preview.3
+
+Preview.3 behebt die fälschliche 1-KAS-Mindestanforderung an den Token-Carrier der Live-Pfanderkennung. Der separate Gate-Carrier bleibt exakt 1 KAS; alle kanonischen Script-, Covenant-, Eigentümer-, Token- und gemeinsamen Geburtsnachweise bleiben erforderlich. Vertragsartefakte und ursprüngliches Pfandalter werden nicht verändert.
+
+Drei neue Roundtrips mit exakt 70.040.020 Sompi Token-Carrier sind durch echte VM, nativen Konsensadapter sowie Budget-, Mass-, Relay-, Gebühren- und Mengenerhaltungsprüfungen bestanden: direkte Einzahlung/Rückholung, Rückholung nach einer Antwort mit unverändertem ursprünglichem DAA und Einzahlung aus zwei Tokeninputs. Die Rückholung gibt sämtliche Token und den Token-Carrier sowie das vollständige 1-KAS-Gate zurück; separate gewöhnliche KAS-Inputs finanzieren die Gebühr. Zwei neue Live-Reader-Tests decken den kleinen Carrier und Gegenprüfungen für Nullbetrag, falsche IDs/Scripts, Coinbase und abweichenden DAA ab. Bestehende Builder-, Mehrfachinput- und Withdraw-Befehlsprüfungen bleiben grün.
+
+Die gemeldete Mainnet-Einzahlung `a5f51591f8a0014e668a8cf12c45251905c39e097e61bf79ff04c8c439d13543` wurde öffentlich als akzeptiert bestätigt. Ein unabhängiger synchronisierter Kaspa-RPC zeigte Ausgang 0 mit 100.000.000 Sompi und Ausgang 1 mit 70.040.020 Sompi, beide unverbraucht und mit Entstehungs-DAA 608090302. In dieser Entwicklungsprüfung wurde keine echte Pfandrückzahlung signiert oder gesendet. Der öffentliche UTXO-Nachweis allein belegt nicht die im Token-Script gebundene Menge; die neuen VM-Tests verwenden synthetische 7.000-SOLUNI-Fixtures.
+
 ## Zusätzliche Nachweise für preview.2
 
 Die historischen VM-Referenztests laufen ohne benachbarte Repositories: fünf Sammelvertrags- und zehn Kernvertragsprüfungen bestanden aus einem isolierten Quellpaket. Dazu gehört die vollständige Aufnahme von 300 Nodes.

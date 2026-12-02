@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.0-preview.3 — recover valid sub-1-KAS stake token carriers
+
+- Fix canonical stake discovery rejecting authenticated token outputs below 1 KAS even though the deposit builder and original v4 contract permit them. The separate stake gate still requires exactly 1 KAS.
+- Preserve the original covenant, token amount, owner and stake age; existing compatible stakes require no redeposit or contract migration. Withdrawal returns the complete token amount and carrier to the owner, with separate KAS funding for fees.
+- Add native deposit/withdraw and live-discovery regressions using the reported 0.70040020 KAS token carrier.
+
 ## 4.0.0-preview.2 — atomic Fifty jobs
 
 - Use the accepting block DAA consistently for discovered job, pledge and token UTXOs; verify closed-job recovery by a fresh accepted-chain Mainnet replay.

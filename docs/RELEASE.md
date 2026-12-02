@@ -1,4 +1,4 @@
-# Oracle Node 4 — 4.0.0-preview.2
+# Oracle Node 4 — 4.0.0-preview.3
 
 This release introduces the atomic Fifty job profile
 `oracle-fifty-atomic/1`. A job commits its query time and one to three JSON API

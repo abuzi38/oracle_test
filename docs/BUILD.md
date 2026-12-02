@@ -1,6 +1,6 @@
 # Build and package
 
-Oracle Node 4 (`4.0.0-preview.2`) targets Linux x86_64 with Rust 1.94.0.
+Oracle Node 4 (`4.0.0-preview.3`) targets Linux x86_64 with Rust 1.94.0.
 The supplied executable package requires glibc 2.39 or newer. A source build
 requires a C/C++ compiler, standard Linux build tools and `protoc` on `PATH`.
 SQLite is bundled; HTTPS uses Rustls. See

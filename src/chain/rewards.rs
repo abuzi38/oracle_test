@@ -261,9 +261,12 @@ impl Chain {
                         && uint(&paired[0]["utxoEntry"]["blockDaaScore"])? == native_birth,
                     "stake pair creation differs"
                 );
+                // The gate has the fixed 1 KAS carrier checked above. The
+                // locked token preserves its original native carrier, which
+                // may be below 1 KAS; its canonical script binds token amount.
                 ensure!(
-                    uint(&paired[0]["utxoEntry"]["amount"])? >= crate::attested::CARRIER,
-                    "stake token native carrier is underfunded"
+                    uint(&paired[0]["utxoEntry"]["amount"])? > 0,
+                    "stake token native carrier must be positive"
                 );
                 let origin = if birth == 0 { native_birth } else { birth };
                 ensure!(
@@ -285,5 +288,101 @@ impl Chain {
         }
         ensure!(found.len() <= 1, "canonical stake ambiguous");
         Ok(found.pop())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StakeRpc(Vec<Value>);
+    impl rpc::Rpc for StakeRpc {
+        fn call(&self, method: &str, _: &Value) -> Result<Value> {
+            match method {
+                "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                "getBlockDagInfo" => Ok(
+                    json!({"networkName":"kaspa-mainnet","pastMedianTime":now()*1000,"virtualDaaScore":500_000_001}),
+                ),
+                "getUtxosByAddresses" => Ok(json!({"entries":self.0})),
+                _ => anyhow::bail!("unexpected stake-read RPC"),
+            }
+        }
+    }
+
+    fn fixture(carrier: u64) -> Result<(Value, Vec<Value>, String)> {
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let stake = crate::attested::StakeState::new(
+            crate::governance::network_id("kaspa-mainnet"),
+            hex::decode(key)?.try_into().unwrap(),
+            crate::attested::MIN_STAKE,
+            crate::attested::Outpoint {
+                txid: [7; 32],
+                index: 0,
+            },
+        )?;
+        let artifacts = crate::attested::artifacts()?;
+        let builder = artifacts.builder()?;
+        let cid = hex::encode(crate::attested::builder::canonical_stake_id(
+            &builder, &stake,
+        )?);
+        let gate = builder.genesis_output(
+            crate::attested::STAKE_ACTOR,
+            stake.to_state()?,
+            crate::attested::CARRIER,
+        )?;
+        let token = builder.genesis_output(
+            crate::attested::TOKEN_ACTOR,
+            crate::attested::builder::locked_token_state(&builder, &stake)?,
+            carrier,
+        )?;
+        let proof = |index: u32,
+                     amount: u64,
+                     script: &kaspa_consensus_core::tx::ScriptPublicKey,
+                     covenant: &str| json!({"outpoint":{"transactionId":"11".repeat(32),"index":index},"utxoEntry":{"amount":amount.to_string(),"scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(script.script())},"blockDaaScore":"500000000","isCoinbase":false,"covenantId":covenant}});
+        let gate = proof(0, crate::attested::CARRIER, &gate.script_public_key, &cid);
+        let token = proof(1, carrier, &token.script_public_key, TOKEN_ID);
+        let registration = json!({"protocol":4,"network_id":hex::encode(stake.network),"node_key":key,"amount_raw":stake.amount_atoms.to_string(),"birth_daa":"0","genesis_author":{"transactionId":"07".repeat(32),"index":0},"gate":gate,"token":token});
+        Ok((registration, vec![gate, token], key.into()))
+    }
+
+    #[test]
+    fn canonical_stake_accepts_positive_token_carrier_below_one_kas() -> Result<()> {
+        for carrier in [1, 70_040_020, 100_000_000, 200_000_000] {
+            let (registration, rows, key) = fixture(carrier)?;
+            let chain = Chain::new(Arc::new(StakeRpc(rows)), std::path::Path::new("/unused"));
+            let found = chain.current_governance_stake(&registration, &key)?;
+            assert_eq!(uint(&found["token"]["utxoEntry"]["amount"])?, carrier);
+            assert_eq!(found["amount_raw"], crate::attested::MIN_STAKE.to_string());
+            assert_eq!(found["original_birth_daa"], "500000000");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smaller_token_carrier_keeps_live_pair_and_identity_checks() -> Result<()> {
+        let (registration, rows, key) = fixture(70_040_020)?;
+        for (field, value) in [
+            ("amount", json!("0")),
+            ("covenantId", json!("22".repeat(32))),
+            ("blockDaaScore", json!("500000001")),
+            ("isCoinbase", json!(true)),
+            (
+                "scriptPublicKey",
+                json!({"version":0,"scriptPublicKey":"aa20"}),
+            ),
+        ] {
+            let mut changed = rows.clone();
+            changed[1]["utxoEntry"][field] = value;
+            let chain = Chain::new(Arc::new(StakeRpc(changed)), std::path::Path::new("/unused"));
+            assert!(
+                chain.current_governance_stake(&registration, &key).is_err(),
+                "accepted modified token {field}"
+            );
+        }
+        let mut changed = rows;
+        changed[0]["utxoEntry"]["amount"] = json!("70040020");
+        let chain = Chain::new(Arc::new(StakeRpc(changed)), std::path::Path::new("/unused"));
+        assert!(chain.find_governance_stake(&registration, &key)?.is_none());
+        Ok(())
     }
 }

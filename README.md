@@ -1,7 +1,7 @@
 # Oracle Node 4
 
 Neue getrennte Fassung der Rust-Node mit dem atomaren Fifty-Vertrag aus `orakel-50-atomic-safe`.
-Version: **4.0.0-preview.2**, Linux x86_64, Rust 1.94.0.
+Version: **4.0.0-preview.3**, Linux x86_64, Rust 1.94.0.
 
 Die vorherige Quellfassung unter `orakel 2.0` und bestehende Laufzeitdaten werden durch diesen Quellbaum nicht verändert. Eine Installation verwendet weiterhin die bekannten `oracle-node2`-Servicekonten und Datenpfade, damit ein ausdrückliches Update dieselbe Wallet und ihre Journale weiterverwenden kann.
 
@@ -39,8 +39,8 @@ Aus dem geprüften Binärpaket:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf oracle-node-4.0.0-preview.2-linux-x86_64.tar.gz
-cd oracle-node-4.0.0-preview.2-linux-x86_64
+tar -xzf oracle-node-4.0.0-preview.3-linux-x86_64.tar.gz
+cd oracle-node-4.0.0-preview.3-linux-x86_64
 sudo sh install.sh
 ```
 

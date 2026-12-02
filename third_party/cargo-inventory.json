@@ -2,7 +2,7 @@
   "format": "oracle-node-cargo-license-inventory/1",
   "platform": "x86_64-unknown-linux-gnu",
   "scope": "Resolved Cargo dependency packages for the Linux node, including build/dev dependencies; own root package is excluded.",
-  "cargo_lock_sha256": "60dc0e250ca2e9b22cb5db920d9bccc8fe22afcb557226700dabcb0cd4fb8c8d",
+  "cargo_lock_sha256": "f5f8f68b7f5c2c42cfec2dae3ef146ea9a7f55862824d5723f429253366c6f80",
   "package_count": 435,
   "unique_license_text_count": 302,
   "standard_license_texts": [

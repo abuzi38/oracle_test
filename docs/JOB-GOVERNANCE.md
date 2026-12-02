@@ -1,6 +1,10 @@
 # Stake-attested Oracle protocol
 
-The supported job profile is `orakel-paid-job/2`. Each job requests one exact
+This document describes the original v4 stake family and the historical
+`orakel-paid-job/2` job profile. Node 4 also uses this same stake family for
+the atomic Fifty profile; see [README.md](../README.md) for its job flow.
+
+The historical job profile is `orakel-paid-job/2`. Each job requests one exact
 JSON field from each of one to three GET/POST APIs at one query time. Current
 or past query times start immediately after accepted discovery; future times
 wait until due. Values remain separate and retain their original JSON bytes.
@@ -13,6 +17,24 @@ gate output 0 with a 1 KAS carrier and the actual SOLUNI504E token output 1.
 The canonical genesis has a zero birth, job, answer hash and round, and
 `receipt=false`. It fixes the node key, network, token profile and token amount.
 At least 7,000 SOLUNI504E must be locked.
+
+The fixed **1 KAS** amount belongs to gate output 0. The paired token output 1
+preserves the native KAS carrier supplied by the token inputs; it need not be
+1 KAS. The original withdrawal contract returns all locked tokens to the node
+key, preserves at least the token input's KAS carrier, and refunds the complete
+1 KAS gate to that same key. Ordinary separate wallet inputs fund transaction
+fees. Reward maturity does not impose a waiting period on owner withdrawal.
+
+**Preview.2 recovery:** its live-stake reader incorrectly imposed a 1 KAS
+minimum on the token output as well, so an otherwise valid deposit could be
+confirmed but `--stake-withdraw` would stop locally with
+`stake token native carrier is underfunded`. Preview.3 corrects discovery without
+changing the contract, owner, token amount or original stake age. Update the
+executables using the existing installation's guarded update procedure, retain
+the wallet/configuration/signer and journals, then use `--stake-withdraw` with
+that same configuration. Do not send another deposit or delete state as a
+workaround. The corrected software still validates the live canonical pair,
+node ownership, token program, matching birth and exact gate value before signing.
 
 The first answer spends the actual gate/token pair. Native input DAA scores must
 match and be nonzero; both inputs must be outputs 0/1 of the same transaction.
