@@ -1,228 +1,136 @@
-#[path = "support/attested_job.rs"]
-mod attested_job;
-// Offline recovery regressions through the real daemon discovery transaction.
-// Observe mode creates neither a wallet nor an API/signing/publication attempt.
+//! Accepted discovery commits complete Fifty2 batches, rejecting unsupported
+//! public candidates without touching wallets, reservations or network sends.
+#[path = "support/fifty_job.rs"]
+mod fifty_job;
 use anyhow::{Result, bail};
 use oracle_node::{
-    chain::{Chain, RetryableJobValidation, rpc::Rpc},
+    chain::{Chain, rpc::Rpc},
     config::{Config, now},
     daemon::Daemon,
 };
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    path::Path,
+    sync::{Arc, Mutex},
 };
-
-fn hash(n: u64) -> String {
+fn h(n: u64) -> String {
     format!("{n:064x}")
 }
-fn compiler() -> PathBuf {
-    std::env::var_os("ORACLE_NODE_COMPILER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/bin/silverc")))
-}
 struct Consensus {
-    parent: String,
-    anchor: String,
-    block: Value,
+    body: Mutex<Value>,
     ids: Vec<String>,
-    entries: Vec<Value>,
-    fail_utxos: AtomicBool,
     methods: Mutex<Vec<String>>,
 }
 impl Rpc for Consensus {
-    fn call(&self, method: &str, request: &Value) -> Result<Value> {
-        self.methods.lock().unwrap().push(method.into());
-        Ok(match method {
+    fn call(&self, m: &str, p: &Value) -> Result<Value> {
+        self.methods.lock().unwrap().push(m.into());
+        Ok(match m {
             "getInfo" => json!({"isSynced":true,"isUtxoIndexed":true}),
             "getBlockDagInfo" => json!({"networkName":"kaspa-mainnet","pastMedianTime":now()*1000}),
+            "getVirtualChainFromBlock" if p["startHash"] == h(1) => {
+                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[h(2)],"acceptedTransactionIds":[{"acceptingBlockHash":h(2),"acceptedTransactionIds":self.ids}]})
+            }
             "getVirtualChainFromBlock" => {
-                if request["startHash"] == self.parent {
-                    json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[self.anchor],"acceptedTransactionIds":[{"acceptingBlockHash":self.anchor,"acceptedTransactionIds":self.ids}]})
-                } else if request["startHash"] == self.anchor {
-                    json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[],"acceptedTransactionIds":[]})
-                } else {
-                    bail!("unexpected synthetic scan cursor")
-                }
+                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[],"acceptedTransactionIds":[]})
             }
-            "getBlock" if request["hash"] == self.anchor => json!({"block":self.block}),
-            "getUtxosByAddresses" => {
-                if self.fail_utxos.swap(false, Ordering::SeqCst) {
-                    bail!("synthetic UTXO outage")
-                }
-                json!({"entries":self.entries})
-            }
-            _ => bail!("unexpected RPC {method}; no external access is allowed"),
+            "getBlock" => json!({"block":*self.body.lock().unwrap()}),
+            _ => bail!("unexpected RPC {m}; no signing or submission allowed"),
         })
     }
 }
-impl Consensus {
-    fn new(jobs: usize, malformed: bool) -> Result<Arc<Self>> {
-        let time = now();
-        let mut transactions = vec![];
-        let mut entries = vec![];
-        let mut ids = vec![];
-        if malformed {
-            let (_, mut tx, _, _) = attested_job::job(time, 99, &compiler())?;
-            tx["payload"] = json!("4f4a4f4202ff");
-            tx.as_object_mut().unwrap().remove("verboseData");
-            let native: kaspa_consensus_core::tx::Transaction =
-                oracle_node::chain::rpc::to_native_transaction(&tx)?.try_into()?;
-            let id = native.id().to_string();
-            tx["verboseData"] = json!({"transactionId":id,"hash":id,"computeMass":0,"blockHash":hash(2),"blockTime":time*1000});
-            transactions.push(tx);
-            ids.push(id);
-        }
-        for n in 0..jobs {
-            let (_, tx, id, rows) = attested_job::job(time, 100 + n as u64, &compiler())?;
-            entries.extend(rows);
-            transactions.push(tx);
-            ids.push(id);
-        }
-        Ok(Arc::new(Self {
-            parent: hash(1),
-            anchor: hash(2),
-            block: json!({"verboseData":{"hash":hash(2),"selectedParentHash":hash(1),"isChainBlock":true},"header":{"timestamp":time*1000,"blueScore":10},"transactions":transactions}),
-            ids,
-            entries,
-            fail_utxos: AtomicBool::new(false),
-            methods: Mutex::new(vec![]),
-        }))
+fn consensus(count: u8, legacy: bool) -> Result<Arc<Consensus>> {
+    let mut txs = Vec::new();
+    let mut ids = Vec::new();
+    if legacy {
+        let (mut tx, _) = fifty_job::job(now(), 90)?;
+        // Unsupported payload candidate has an honest transaction identity and must
+        // not trigger any old compiler, wallet or signing route.
+        tx["payload"] = json!(hex::encode(b"{\"profile\":\"oracle-fifty-atomic/1\"}"));
+        let native: kaspa_consensus_core::tx::Transaction =
+            oracle_node::chain::rpc::to_native_transaction(&tx)?.try_into()?;
+        let id = native.id().to_string();
+        tx["verboseData"]["transactionId"] = json!(id);
+        tx["verboseData"]["hash"] = json!(id);
+        txs.push(tx);
+        ids.push(id);
     }
-    fn assert_no_financial_rpc(&self) {
-        assert!(self.methods.lock().unwrap().iter().all(|method| matches!(
-            method.as_str(),
-            "getInfo"
-                | "getBlockDagInfo"
-                | "getVirtualChainFromBlock"
-                | "getBlock"
-                | "getUtxosByAddresses"
-        )));
+    for n in 1..=count {
+        let (tx, id) = fifty_job::job(now(), n)?;
+        txs.push(tx);
+        ids.push(id);
     }
+    Ok(Arc::new(Consensus {
+        body: Mutex::new(
+            json!({"verboseData":{"hash":h(2),"selectedParentHash":h(1),"isChainBlock":true},"header":{"timestamp":now()*1000,"blueScore":10,"daaScore":500000002},"transactions":txs}),
+        ),
+        ids,
+        methods: Mutex::new(vec![]),
+    }))
 }
-fn daemon(root: &Path, rpc: Arc<Consensus>, compiler: &Path, max_jobs: u64) -> Result<Daemon> {
-    let config = Config::from_value(
-        &json!({"network":"kaspa-mainnet","database":root.join("state.sqlite3"),
-        "wallet":root.join("never-created-wallet.json"),"compiler":compiler,"start_block":hash(1),"storage":{"max_jobs":max_jobs}}),
+fn daemon(root: &Path, rpc: Arc<Consensus>, capacity: u64) -> Result<Daemon> {
+    let cfg = Config::from_value(
+        &json!({"database":root.join("state.sqlite3"),"wallet":root.join("never-created-wallet.json"),"start_block":h(1),"storage":{"max_jobs":capacity}}),
         root,
     )?;
-    Daemon::new(config, Chain::new(rpc, compiler), true)
+    Daemon::new(cfg.clone(), Chain::new(rpc, &cfg.compiler), true)
 }
-fn assert_no_outputs(daemon: &Daemon) -> Result<()> {
-    let counts = daemon.store.counts()?;
-    for key in ["reports", "wallet_transactions", "wallet_cells"] {
-        assert_eq!(counts[key], 0, "unexpected {key}");
-    }
-    for record in daemon.store.jobs()? {
-        let id = record["job_id"].as_str().unwrap();
-        assert!(daemon.store.collected_round(id, 0)?.is_none());
-    }
-    assert!(daemon.store.reward_claims()?.is_empty());
-    assert_eq!(
-        daemon.store.reward_heads()?.len(),
-        daemon.store.jobs()?.len()
-    );
-    Ok(())
-}
-
 #[test]
-fn compiler_failure_retains_complete_state_then_same_job_recovers() -> Result<()> {
+fn unsupported_legacy_candidate_does_not_poison_fifty2_in_the_same_batch() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let rpc = Consensus::new(1, false)?;
-    let delayed_compiler = root.path().join("compiler-installed-later");
-    let mut node = daemon(root.path(), rpc.clone(), &delayed_compiler, 4)?;
-    let before = node.store.recovery_snapshot()?;
-    let failure = node.discover(now()).unwrap_err();
-    assert!(failure.is::<RetryableJobValidation>(), "{failure:#}");
-    assert_eq!(node.store.recovery_snapshot()?, before);
-    std::os::unix::fs::symlink(compiler(), &delayed_compiler)?;
-    assert_eq!(node.discover(now())?, 1);
-    assert_eq!(node.store.get_cursor()?, Some(hash(2)));
+    let rpc = consensus(1, true)?;
+    let mut d = daemon(root.path(), rpc.clone(), 4)?;
+    d.discover(now())?;
+    assert_eq!(d.store.get_cursor()?, Some(h(2)));
+    assert_eq!(d.store.fifty_jobs()?.len(), 1);
     assert_eq!(
-        node.store.jobs()?[0]["job_id"],
-        rpc.ids.last().unwrap().as_str()
+        d.store.fifty_jobs()?[0]["record"]["manifest"]["profile"],
+        "oracle-fifty-atomic/2"
     );
-    assert_no_outputs(&node)?;
+    assert!(d.store.jobs()?.is_empty());
+    assert!(d.store.wallet_transactions(None)?.is_empty());
+    assert!(d.store.reserved_inputs()?.is_empty());
     assert!(!root.path().join("never-created-wallet.json").exists());
-    rpc.assert_no_financial_rpc();
-    Ok(())
-}
-
-#[test]
-fn utxo_failure_survives_restart_and_replay_does_not_duplicate_jobs() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let rpc = Consensus::new(1, false)?;
-    rpc.fail_utxos.store(true, Ordering::SeqCst);
-    {
-        let mut node = daemon(root.path(), rpc.clone(), &compiler(), 4)?;
-        let before = node.store.recovery_snapshot()?;
-        let failure = node.discover(now()).unwrap_err();
-        assert!(failure.is::<RetryableJobValidation>(), "{failure:#}");
-        assert_eq!(node.store.recovery_snapshot()?, before);
-    }
-    {
-        let mut node = daemon(root.path(), rpc.clone(), &compiler(), 4)?;
-        assert_eq!(node.store.get_cursor()?, Some(hash(1)));
-        assert_eq!(node.discover(now())?, 1);
-        assert_no_outputs(&node)?;
-    }
-    let mut node = daemon(root.path(), rpc.clone(), &compiler(), 4)?;
-    assert_eq!(node.store.get_cursor()?, Some(hash(2)));
-    assert_eq!(node.discover(now())?, 0);
-    assert_eq!(node.store.jobs()?.len(), 1);
-    assert_no_outputs(&node)?;
-    rpc.assert_no_financial_rpc();
-    Ok(())
-}
-
-#[test]
-fn malformed_job_cannot_poison_valid_job_in_the_same_accepted_batch() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let rpc = Consensus::new(1, true)?;
-    let mut node = daemon(root.path(), rpc.clone(), &compiler(), 4)?;
-    assert_eq!(node.discover(now())?, 1);
-    assert_eq!(node.store.get_cursor()?, Some(hash(2)));
-    assert_eq!(node.store.jobs()?.len(), 1);
-    assert_eq!(
-        node.store.jobs()?[0]["job_id"],
-        rpc.ids.last().unwrap().as_str()
+    assert!(
+        !rpc.methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "submitTransaction" || m == "getUtxosByAddresses")
     );
-    assert_no_outputs(&node)?;
-    rpc.assert_no_financial_rpc();
     Ok(())
 }
-
 #[test]
-fn sql_capacity_failure_rolls_back_first_job_and_retries_whole_batch_after_restart() -> Result<()> {
+fn capacity_failure_rolls_back_whole_batch_then_restart_recovers() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let rpc = Consensus::new(2, false)?;
+    let rpc = consensus(2, false)?;
     {
-        let mut node = daemon(root.path(), rpc.clone(), &compiler(), 1)?;
-        let before = node.store.recovery_snapshot()?;
-        let failure = node.discover(now()).unwrap_err();
-        assert!(
-            format!("{failure:#}").contains("reward head capacity reached"),
-            "{failure:#}"
-        );
-        assert_eq!(
-            node.store.recovery_snapshot()?,
-            before,
-            "first job and journal changes must roll back together"
-        );
-        assert_no_outputs(&node)?;
+        let mut d = daemon(root.path(), rpc.clone(), 1)?;
+        let before = d.store.recovery_snapshot()?;
+        let error = d.discover(now()).unwrap_err();
+        assert!(format!("{error:#}").contains("active job capacity"));
+        assert_eq!(d.store.recovery_snapshot()?, before);
     }
-    let mut node = daemon(root.path(), rpc.clone(), &compiler(), 2)?;
-    assert_eq!(node.store.get_cursor()?, Some(hash(1)));
-    assert!(node.store.jobs()?.is_empty());
-    assert_eq!(node.discover(now())?, 2);
-    assert_eq!(node.store.get_cursor()?, Some(hash(2)));
-    assert_eq!(node.store.jobs()?.len(), 2);
-    assert_eq!(node.discover(now())?, 0);
-    assert_no_outputs(&node)?;
-    rpc.assert_no_financial_rpc();
+    let mut d = daemon(root.path(), rpc, 2)?;
+    assert_eq!(d.store.get_cursor()?, Some(h(1)));
+    d.discover(now())?;
+    assert_eq!(d.store.fifty_jobs()?.len(), 2);
+    assert_eq!(d.store.get_cursor()?, Some(h(2)));
+    d.discover(now())?;
+    assert_eq!(d.store.fifty_jobs()?.len(), 2);
+    Ok(())
+}
+#[test]
+fn rejected_acceptance_header_retains_state_and_recovers_fresh_view() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let rpc = consensus(1, false)?;
+    rpc.body.lock().unwrap()["header"]["daaScore"] = json!(0);
+    let mut d = daemon(root.path(), rpc.clone(), 4)?;
+    let before = d.store.recovery_snapshot()?;
+    assert!(d.discover(now()).is_err());
+    assert_eq!(d.store.recovery_snapshot()?, before);
+    rpc.body.lock().unwrap()["header"]["daaScore"] = json!(500000002);
+    d.discover(now())?;
+    assert_eq!(d.store.fifty_jobs()?.len(), 1);
+    assert_eq!(d.store.get_cursor()?, Some(h(2)));
     Ok(())
 }

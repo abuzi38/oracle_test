@@ -117,7 +117,6 @@ impl Store {
     pub fn recover_reorg(&self, start: &str, removed: &[String], ancestor: &str) -> Result<String> {
         self.write(|| {
             self.validate_reorg(start, removed, ancestor, true)?;
-            self.rewind_rewards(removed)?;
             self.rewind_fifty(removed)?;
             for a in removed {
                 self.db
@@ -220,7 +219,6 @@ impl Store {
             for anchor in removed {
                 self.db.execute("DELETE FROM scan_history WHERE anchor=?", [anchor])?;
             }
-            self.rewind_rewards(removed)?;
             self.rewind_fifty(removed)?;
             self.rewind_snapshots(removed, ancestor)?;
             self.set_cursor(ancestor)?;

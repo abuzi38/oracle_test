@@ -1,20 +1,8 @@
 use super::*;
 impl FiftyAdapter {
+    /// Load only the exact pinned Fifty2/V5 contract set.
     pub fn embedded() -> Result<Self> {
-        let raw: [&[u8]; 6] = [
-            include_bytes!("../../contracts/fifty/artifacts/job/artifact.json"),
-            include_bytes!("../../contracts/fifty/stake-artifact.json"),
-            include_bytes!("../../contracts/fifty/token-artifact.json"),
-            include_bytes!("../../contracts/fifty/artifacts/job/apps/JobPledge/artifact.json"),
-            include_bytes!("../../contracts/fifty/artifacts/consumer/artifact.json"),
-            include_bytes!("../../contracts/fifty/artifacts/reader/artifact.json"),
-        ];
-        Ok(Self {
-            artifacts: raw
-                .iter()
-                .map(|b| serde_json::from_slice(b))
-                .collect::<std::result::Result<_, _>>()?,
-        })
+        crate::fifty_v2::embedded()
     }
     pub fn from_artifacts(artifacts: Vec<Artifact>) -> Result<Self> {
         ensure!(!artifacts.is_empty(), "contract artifacts required");

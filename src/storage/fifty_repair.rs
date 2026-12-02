@@ -24,6 +24,10 @@ impl Store {
         raw.map(|raw| Ok(serde_json::from_str(&raw)?)).transpose()
     }
     fn current_fifty_attempt(&self, expected: &Value) -> Result<Value> {
+        ensure!(
+            self.fifty_payload_supported(&expected["payload"]),
+            "unsupported legacy Fifty repair; preserve journal and reservations"
+        );
         let current = self
             .fifty_transactions()?
             .into_iter()

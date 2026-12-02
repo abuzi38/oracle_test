@@ -1,35 +1,20 @@
-use crate::{
-    chain::Chain,
-    config::{text, uint},
-    protocol,
-    wallet::operator,
-};
-use anyhow::{Context, Result, ensure};
+use crate::{chain::Chain, config::uint, wallet::operator};
+use anyhow::{Result, ensure};
 use serde_json::Value;
 pub(super) fn authorize(uid: u32, worker: u32, operation: &str) -> Result<()> {
     let automatic = matches!(
         operation,
-        "info"
-            | "attested-answer"
-            | "attested-claim"
-            | "fifty-receipt"
-            | "fifty-admit"
-            | "fifty-activate"
+        "info" | "fifty-receipt" | "fifty-admit" | "fifty-activate"
     );
     let administrative = matches!(
         operation,
         "send-kas"
             | "send-token"
-            | "attested-register"
-            | "attested-withdraw"
-            | "attested-reclaim"
             | "stake-v5-register"
             | "stake-v5-topup"
             | "stake-v5-withdraw-partial"
             | "stake-v5-withdraw"
             | "stake-v5-reclaim"
-            | "job-create"
-            | "job-refund"
     );
     ensure!(
         (uid == worker && automatic) || (uid == 0 && (automatic || administrative)),
@@ -37,20 +22,7 @@ pub(super) fn authorize(uid: u32, worker: u32, operation: &str) -> Result<()> {
     );
     Ok(())
 }
-fn answer_time(time: &Value, answer: &Value, current: u64) -> Result<()> {
-    ensure!(
-        uint(&answer["round"])? == 0,
-        "only the single scheduled query is supported"
-    );
-    let start = uint(&time["start"])?;
-    let end = uint(&time["end"])?;
-    let observed = uint(&answer["observed_at"])?;
-    ensure!(
-        observed >= start && observed < end && observed <= current && current < end,
-        "answer outside scheduled query or delivery deadline"
-    );
-    Ok(())
-}
+
 pub(super) fn request(
     chain: &Chain,
     key: &str,
@@ -58,6 +30,7 @@ pub(super) fn request(
     request: &mut Value,
     max_fee: u64,
 ) -> Result<()> {
+    authorize(0, 0, operation)?;
     ensure!(
         request["node_key"] == key,
         "signer wallet identity mismatch"
@@ -99,41 +72,6 @@ pub(super) fn request(
         return Ok(());
     }
     operator::validate_request(chain, key, operation, request)?;
-    if operation == "attested-answer" {
-        let record = &request["job_record"];
-        chain.check_job(record)?;
-        ensure!(
-            request["job_id"] == record["job_id"],
-            "answer job transaction identity differs"
-        );
-        let answer = &request["answer"];
-        protocol::fields(answer, &["round", "observed_at", "values"], &[])?;
-        answer_time(&record["manifest"]["time"], answer, crate::config::now())?;
-        let values = answer["values"]
-            .as_array()
-            .context("answer values missing")?;
-        ensure!(
-            (1..=3).contains(&values.len())
-                && Some(values.len()) == record["manifest"]["sources"].as_array().map(Vec::len),
-            "answer source count differs"
-        );
-    }
-    if operation == "attested-claim" {
-        ensure!(
-            uint(&request["observed_daa_score"])? <= uint(&consensus["virtualDaaScore"])?,
-            "future stake maturity score"
-        );
-        let raw = hex::decode(text(&request["answer_hex"])?)?;
-        let envelope = crate::attested::ProofEnvelope::decode(&raw)?;
-        ensure!(
-            hex::encode(envelope.answer.node) == key,
-            "claim answer belongs to another node"
-        );
-        ensure!(
-            serde_json::to_value(envelope)? == request["receipt"]["envelope"],
-            "claim receipt statement differs"
-        );
-    }
     Ok(())
 }
 pub(super) fn prepared(
@@ -145,29 +83,6 @@ pub(super) fn prepared(
     operator::attach_input_proofs(prepared, request)?;
     operator::validate_prepared(prepared)?;
     operator::validate_inputs(chain, prepared)?;
-    if request["operation"] == "attested-answer" {
-        let raw = hex::decode(text(&prepared["transaction"]["payload"])?)?;
-        let envelope = crate::attested::ProofEnvelope::decode(&raw)?;
-        ensure!(
-            hex::encode(envelope.answer.node) == request["node_key"]
-                && hex::encode(envelope.answer.job) == request["job_id"]
-                && envelope.answer.round == uint(&request["answer"]["round"])?
-                && envelope.answer.observed_at == uint(&request["answer"]["observed_at"])?
-                && serde_json::to_value(&envelope.answer.values)? == request["answer"]["values"],
-            "signed answer differs from requested statement"
-        );
-        ensure!(
-            serde_json::to_value(&envelope)? == prepared["envelope"]
-                && hex::encode(envelope.digest()?) == prepared["answer_hash"],
-            "signed proof metadata differs"
-        );
-    }
-    if request["operation"] == "attested-claim" {
-        ensure!(
-            prepared["transaction"]["payload"] == request["answer_hex"],
-            "claim changed the published answer"
-        );
-    }
     let fee = uint(&prepared["fee_sompi"])?;
     ensure!(
         fee > 0 && fee <= max_fee && fee <= uint(&request["max_fee_sompi"])?,
@@ -196,33 +111,30 @@ mod tests {
     }
     #[test]
     fn peer_and_operation_permissions_are_not_caller_controlled() {
-        for operation in [
-            "attested-claim",
-            "attested-answer",
-            "fifty-receipt",
-            "fifty-admit",
-            "fifty-activate",
-        ] {
+        for operation in ["fifty-receipt", "fifty-admit", "fifty-activate"] {
             assert!(authorize(996, 996, operation).is_ok());
             assert!(authorize(997, 996, operation).is_err());
         }
         for operation in [
             "send-kas",
             "send-token",
-            "attested-withdraw",
-            "attested-register",
-            "attested-reclaim",
             "stake-v5-register",
             "stake-v5-topup",
             "stake-v5-withdraw-partial",
             "stake-v5-withdraw",
             "stake-v5-reclaim",
-            "job-create",
         ] {
             assert!(authorize(996, 996, operation).is_err());
             assert!(authorize(0, 996, operation).is_ok());
         }
         for operation in [
+            "attested-answer",
+            "attested-claim",
+            "attested-register",
+            "attested-withdraw",
+            "attested-reclaim",
+            "job-create",
+            "job-refund",
             "sign-digest",
             "sign-report",
             "init",
@@ -301,29 +213,6 @@ mod tests {
         let chain = Chain::new(Arc::new(FundingRpc(false_live)), Path::new("/unused"));
         assert!(super::prepared(&chain, &request, &mut signed.clone(), 10_000_000).is_err());
         assert!(super::prepared(&chain, &request, &mut signed.clone(), 1).is_err());
-        Ok(())
-    }
-    #[test]
-    fn answer_time_matches_single_query_boundaries() -> Result<()> {
-        let time = json!({"start":1000,"end":1300});
-        answer_time(&time, &json!({"round":0,"observed_at":1000}), 1000)?;
-        answer_time(&time, &json!({"round":0,"observed_at":1299}), 1299)?;
-        for (round, observed, current) in [
-            (1, 1000, 1000),
-            (0, 999, 1000),
-            (0, 1300, 1300),
-            (0, 1100, 1099),
-            (0, 1000, 1300),
-        ] {
-            assert!(
-                answer_time(
-                    &time,
-                    &json!({"round":round,"observed_at":observed}),
-                    current
-                )
-                .is_err()
-            );
-        }
         Ok(())
     }
 }

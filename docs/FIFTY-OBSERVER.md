@@ -1,4 +1,4 @@
-# Öffentlicher Fifty-Scanner ohne Wallet
+# Öffentlicher Fifty2-Scanner ohne Wallet
 
 Ein unabhängiger Beobachter liest dieselbe akzeptierte Chain wie die Betreiber-Node. Er besitzt weder Wallet noch Signerzugang. `--observe` deaktiviert Signierung, Veröffentlichung und Wiederholung vorhandener Outboxtransaktionen. Der Beobachter benötigt eine eigene beschreibbare SQLite-Datei; das ist kein Schreibzugriff auf die Blockchain.
 
@@ -21,3 +21,5 @@ Der Leser ruft das neue Binary mit `--job-builder REQUEST.json` auf:
 Der Leser öffnet keinen Writer und keine Wallet. Er prüft aktuellen synchronisierten RPC, ausgewählten Chainanker, aktuelle UTXOs, gepinnte Vertragsprogramme, kanonische Genesisbindung, Quellenmanifest, Journal, Hashbaum und Median erneut. Ein veralteter/fehlender Jobkopf führt zu einem Fehler, bis der Scanner den Nachfolger nachgewiesen hat.
 
 Der Beobachter aktiviert keine Jobs und zahlt keine Gebühren. Diese Tätigkeiten übernehmen finanzierte Betreiber-Nodes. Ist nur der Beobachter aktiv, bleibt ein neuer Job im Zustand0.
+
+Diese Fassung entdeckt ausschließlich `oracle-fifty-atomic/2`. Andere Vertragsprofile werden nicht als Fifty2 umgedeutet.

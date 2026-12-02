@@ -4,10 +4,10 @@ mod evidence;
 mod fifty;
 mod fifty_archive;
 mod fifty_repair;
+mod lineage;
 mod observations;
 mod outbox;
 mod reorg;
-mod rewards;
 mod scan;
 mod schema;
 use anyhow::{Context, Result, bail, ensure};
@@ -86,12 +86,21 @@ impl Store {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(10))?;
         let mut counts = json!({});
-        for table in ["jobs", "reports", "wallet_cells", "wallet_transactions"] {
-            counts[table] = json!(db.query_row(
-                &format!("SELECT count(*) FROM {table}"),
-                [],
-                |row| row.get::<_, i64>(0)
-            )?);
+        for table in [
+            "jobs",
+            "fifty_heads",
+            "reports",
+            "wallet_cells",
+            "wallet_transactions",
+        ] {
+            counts[if table == "fifty_heads" {
+                "fifty_jobs"
+            } else {
+                table
+            }] = json!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
+                    .get::<_, i64>(0))?
+            );
         }
         let cursor: Option<String> = db
             .query_row("SELECT value FROM metadata WHERE key='cursor'", [], |row| {
@@ -117,11 +126,14 @@ impl Store {
                 continue;
             }
             if table == "collected_rounds" {
-                counts[table] = json!(db.query_row(
-                    "SELECT count(*) FROM collected_rounds",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )?);
+                counts[if table == "fifty_heads" {
+                    "fifty_jobs"
+                } else {
+                    table
+                }] = json!(
+                    db.query_row("SELECT count(*) FROM collected_rounds", [], |row| row
+                        .get::<_, i64>(0))?
+                );
                 continue;
             }
             let mut states = json!({});
@@ -178,7 +190,7 @@ impl Store {
         let populated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')", [], |r| r.get(0))?;
         ensure!(
             application == 0x4f524134 || application == 0 && !populated,
-            "database belongs to an earlier protocol; archive it and use a fresh stake-attestation database"
+            "compatible_node_database_required_keep_existing_history"
         );
         db.execute_batch("PRAGMA application_id=1330790708")?;
         db.execute_batch("PRAGMA foreign_keys=ON")?;
@@ -280,12 +292,18 @@ impl Store {
     }
     pub fn counts(&self) -> Result<Value> {
         let mut v = json!({});
-        for t in ["jobs", "reports", "wallet_cells", "wallet_transactions"] {
-            v[t] = json!(
-                self.db
-                    .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r
-                        .get::<_, i64>(0))?
-            );
+        for t in [
+            "jobs",
+            "fifty_heads",
+            "reports",
+            "wallet_cells",
+            "wallet_transactions",
+        ] {
+            v[if t == "fifty_heads" { "fifty_jobs" } else { t }] = json!(self.db.query_row(
+                &format!("SELECT count(*) FROM {t}"),
+                [],
+                |r| r.get::<_, i64>(0)
+            )?);
         }
         Ok(v)
     }

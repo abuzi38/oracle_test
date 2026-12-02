@@ -253,8 +253,7 @@ fn run() -> Result<()> {
             {
                 return print(&oracle_node::fifty_cli::run(&input)?);
             }
-            let compiler = job_compiler()?;
-            return print(&oracle_node::job_builder::run(&input, &compiler)?);
+            anyhow::bail!("unsupported legacy job builder; only Fifty2 operations are available");
         }
         _ => {}
     }
@@ -265,12 +264,6 @@ fn run() -> Result<()> {
         &args.config,
         args.command == Command::Run,
     )?;
-    if let Command::JobPayment(id) = &args.command {
-        oracle_node::config::hex32(&json!(id))?;
-        let head = Store::read_reward_head(&Config::database_path(&args.config)?, id)?
-            .context("canonical payment state is not available for this job")?;
-        return print(&head);
-    }
     let config = Config::load(&args.config)?;
     if args.command == Command::Status {
         let mut status = Store::read_status(&config.database)?;
@@ -317,23 +310,14 @@ fn run() -> Result<()> {
             )?);
         }
         Command::StakeDeposit(amount) => {
-            if args.stake_profile == 5 {
-                let amount = oracle_node::wallet::stake::positive_token_amount(amount)?;
-                let store = Store::open(&config.database, config.storage.clone())?;
-                return print_submission(&oracle_node::wallet::stake_v5::execute(
-                    &chain,
-                    &store,
-                    &Wallet::new(&config.wallet),
-                    &config,
-                    "stake-v5-register",
-                    Some(amount),
-                )?);
-            }
-            let amount = oracle_node::wallet::stake::token_amount(amount)?;
+            let amount = oracle_node::wallet::stake::positive_token_amount(amount)?;
             let store = Store::open(&config.database, config.storage.clone())?;
-            let wallet = Wallet::new(&config.wallet);
             return print_submission(&oracle_node::wallet::stake::deposit(
-                &chain, &store, &wallet, &config, amount,
+                &chain,
+                &store,
+                &Wallet::new(&config.wallet),
+                &config,
+                amount,
             )?);
         }
         Command::ReceiptBalance => {
@@ -356,21 +340,12 @@ fn run() -> Result<()> {
             )?);
         }
         Command::StakeWithdraw => {
-            if args.stake_profile == 5 {
-                let store = Store::open(&config.database, config.storage.clone())?;
-                return print_submission(&oracle_node::wallet::stake_v5::execute(
-                    &chain,
-                    &store,
-                    &Wallet::new(&config.wallet),
-                    &config,
-                    "stake-v5-withdraw",
-                    None,
-                )?);
-            }
             let store = Store::open(&config.database, config.storage.clone())?;
-            let wallet = Wallet::new(&config.wallet);
             return print_submission(&oracle_node::wallet::stake::withdraw(
-                &chain, &store, &wallet, &config,
+                &chain,
+                &store,
+                &Wallet::new(&config.wallet),
+                &config,
             )?);
         }
         Command::StakeTopup(amount) | Command::StakeWithdrawPartial(amount) => {
@@ -391,7 +366,7 @@ fn run() -> Result<()> {
             )?);
         }
         Command::Prepare(path) => {
-            let mut request = request(path)?;
+            let request = request(path)?;
             let requested_fee = oracle_node::config::uint(&request["max_fee_sompi"])?;
             ensure!(
                 requested_fee > 0 && requested_fee <= config.max_fee_sompi,
@@ -405,36 +380,17 @@ fn run() -> Result<()> {
                 [
                     "send-kas",
                     "send-token",
-                    "attested-register",
-                    "attested-withdraw",
-                    "attested-reclaim",
                     "stake-v5-register",
                     "stake-v5-topup",
                     "stake-v5-withdraw-partial",
                     "stake-v5-withdraw",
                     "stake-v5-reclaim",
-                    "attested-claim",
-                    "attested-answer",
-                    "job-create",
-                    "job-refund"
                 ]
                 .contains(&operation.as_str()),
                 "unsupported operator preparation"
             );
-            if operation == "attested-claim" {
-                let consensus = chain.state()?;
-                request["observed_daa_score"] =
-                    oracle_node::config::uint(&consensus["virtualDaaScore"])?
-                        .to_string()
-                        .into();
-            }
-            if operation == "job-create" || operation == "job-refund" {
-                request["compiler_path"] = config
-                    .compiler
-                    .to_str()
-                    .context("compiler path is not UTF-8")?
-                    .into();
-            }
+            let store = Store::open(&config.database, config.storage.clone())?;
+            operator::ensure_v5_only(&config, &store)?;
             let wallet = Wallet::new(&config.wallet);
             let identity = wallet.info()?;
             operator::validate_request(
@@ -452,13 +408,18 @@ fn run() -> Result<()> {
                 oracle_node::config::uint(&prepared["fee_sompi"])? <= config.max_fee_sompi,
                 "prepared fee exceeds the configured operator budget"
             );
-            let store = Store::open(&config.database, config.storage.clone())?;
             store.save_wallet_transaction(&prepared, "prepared")?;
             return print(&prepared);
         }
         Command::Submit(path) => {
             let prepared = request(path)?;
             let store = Store::open(&config.database, config.storage.clone())?;
+            operator::ensure_v5_only(&config, &store)?;
+            ensure!(
+                !operator::legacy_financial_payload(&prepared),
+                "{}",
+                operator::LEGACY_RECOVERY
+            );
             let txid = prepared["txid"]
                 .as_str()
                 .context("transaction identity missing")?;
@@ -504,20 +465,6 @@ fn run() -> Result<()> {
 }
 
 /// An operator-selected compiler is still checked against its pinned hash before use.
-fn job_compiler() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("ORACLE_NODE_COMPILER") {
-        return Ok(path.into());
-    }
-    let executable = std::env::current_exe()?;
-    if let Some(parent) = executable.parent() {
-        let compiler = parent.join("silverc");
-        if compiler.is_file() {
-            return Ok(compiler);
-        }
-    }
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("bin/silverc"))
-}
-
 fn process_lock(database: &Path) -> Result<std::fs::File> {
     if let Some(parent) = database.parent() {
         fs::create_dir_all(parent)?;

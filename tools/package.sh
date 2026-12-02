@@ -22,7 +22,7 @@ trap 'rm -rf "$STAGING"' EXIT HUP INT TERM
 SOURCE_NAME="oracle-node-$VERSION-source"
 BINARY_NAME="oracle-node-$VERSION-linux-x86_64"
 mkdir -p "$STAGING/$SOURCE_NAME/bin" "$STAGING/$BINARY_NAME/bin" "$STAGING/$BINARY_NAME/tools"
-REVIEW_DOCS='GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md STAKE-INCREMENTS-DESIGN.md STAKE-INCREMENTS-CONTRACT-DESIGN.md STAKE-INCREMENTS-RUNTIME-DESIGN.md STAKE-INCREMENTS-ACCEPTANCE.md STORAGE-SCANNER-REVIEW.md WALLET-RECLAIM-REVIEW.md'
+REVIEW_DOCS='GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md'
 for ITEM in Cargo.toml Cargo.lock rust-toolchain.toml .cargo .gitattributes .gitignore .github README.md LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh src tests contracts docs docker tools vendor third_party packages; do
   cp -R "$ITEM" "$STAGING/$SOURCE_NAME/"
 done

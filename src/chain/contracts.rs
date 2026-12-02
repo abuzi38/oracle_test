@@ -1,26 +1,12 @@
 //! Deterministic covenant reconstruction and inspectable version-pinned sources.
-use crate::{
-    config::{text, uint},
-    protocol,
-};
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use crate::config::text;
+use anyhow::{Result, ensure};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
-};
 pub const TOKEN_ID: &str = "bc25bca8b5a69315aac8513a8d44cf61fb8a91fe6b87d20be718e38fed42039e";
 pub const TEMPLATE: &str = "9703112ee6e3555107cd168858992b77d3b74f655205b2b463b1f9ec2ec73cf7";
 pub const PROFILE: &str = "kcc20-final-argent-soluni504e/1";
 pub const COMPILER_SHA: &str = "10b8f3d5515f334bd4531485b4f2397a352313f54cc750a8194597918d7d2467";
-const JOB: &[u8] = include_bytes!("../../contracts/templates/jobs/oracle_job.sil");
-const PLEDGE: &[u8] = include_bytes!("../../contracts/templates/jobs/oracle_pledge.sil");
 const TOKEN_PROFILE: &[u8] = include_bytes!("../../contracts/vendor/kcc20/upstream-profile.json");
 const TOKEN_ARTIFACT: &[u8] =
     include_bytes!("../../contracts/vendor/kcc20/upstream-token-artifact.json");
@@ -42,71 +28,12 @@ pub fn contract_sources() -> Vec<ContractSource> {
         ("fifty-v2-consumer-argent", "contracts/fifty-v2/contracts/fifty_consumer.ag", include_bytes!("../../contracts/fifty-v2/contracts/fifty_consumer.ag").as_slice(), "Fifty2 caller authority and anchor recovery"),
         ("fifty-v2-reader-argent", "contracts/fifty-v2/contracts/closed_reader.ag", include_bytes!("../../contracts/fifty-v2/contracts/closed_reader.ag").as_slice(), "Read finalized Fifty2 result before anchor recovery"),
         (
-            "fifty-job-argent",
-            "contracts/fifty/contracts/oracle_fifty.ag",
-            include_bytes!("../../contracts/fifty/contracts/oracle_fifty.ag").as_slice(),
-            "Atomic fifty-answer job, exact weighted median and two KAS admission reward",
-        ),
-        (
-            "fifty-pledge-argent",
-            "contracts/fifty/contracts/job_pledge.ag",
-            include_bytes!("../../contracts/fifty/contracts/job_pledge.ag").as_slice(),
-            "Exactly 210 SOLUNI client pledge and atomic authorized refund",
-        ),
-        (
-            "fifty-consumer-argent",
-            "contracts/fifty/contracts/fifty_consumer.ag",
-            include_bytes!("../../contracts/fifty/contracts/fifty_consumer.ag").as_slice(),
-            "Caller authority binding and atomic oracle result consumption",
-        ),
-        (
-            "fifty-reader-argent",
-            "contracts/fifty/contracts/closed_reader.ag",
-            include_bytes!("../../contracts/fifty/contracts/closed_reader.ag").as_slice(),
-            "Read immutable finalized oracle result",
-        ),
-        (
-            "job",
-            "contracts/templates/jobs/oracle_job.sil",
-            JOB,
-            "Owner-authorized job refund after end time",
-        ),
-        (
-            "client-pledge",
-            "contracts/templates/jobs/oracle_pledge.sil",
-            PLEDGE,
-            "2100-token client pledge and protected native refund",
-        ),
-        (
             "kcc20",
             "contracts/vendor/kcc20/KCC20.upstream.sil",
             include_bytes!("../../contracts/vendor/kcc20/KCC20.upstream.sil").as_slice(),
             "Pinned KCC20 token conservation and ownership",
         ),
-        (
-            "governance-payment-argent",
-            "contracts/attested/attested_payment.ag",
-            include_bytes!("../../contracts/attested/attested_payment.ag").as_slice(),
-            "Argent source: fixed once-per-key job payment and creator refund",
-        ),
-        (
-            "governance-stake-argent",
-            "contracts/attested/attested_stake.ag",
-            include_bytes!("../../contracts/attested/attested_stake.ag").as_slice(),
-            "Argent source: locked node pledge, 864000-DAA maturity and withdrawal",
-        ),
-        (
-            "governance-payment",
-            "contracts/attested/payment-build/sil/Payment.sil",
-            include_bytes!("../../contracts/attested/payment-build/sil/Payment.sil").as_slice(),
-            "Generated payment covenant: 1 KAS claim with signed job answer",
-        ),
-        (
-            "governance-stake",
-            "contracts/attested/stake-build/sil/Stake.sil",
-            include_bytes!("../../contracts/attested/stake-build/sil/Stake.sil").as_slice(),
-            "Generated stake covenant: real SOLUNI lock and chain-age proof",
-        ),
+
     ]
     .into_iter()
     .map(|(id, path, source, role)| ContractSource {
@@ -137,154 +64,6 @@ pub fn address(script: &[u8]) -> Result<String> {
         return Ok(Address::new(Prefix::Mainnet, Version::PubKey, &script[1..33]).to_string());
     }
     anyhow::bail!("ordinary P2SH or P2PK required")
-}
-fn byte_arg(v: &[u8], fixed: bool) -> Value {
-    let dim = if fixed {
-        json!({"kind":"fixed","value":v.len()})
-    } else {
-        json!({"kind":"dynamic"})
-    };
-    json!({"kind":"array","data":{"type_ref":{"base":"byte","array_dims":[dim]},"values":v.iter().map(|b|json!({"kind":"byte","data":b})).collect::<Vec<_>>()}})
-}
-fn num(v: u64, temporal: bool) -> Value {
-    json!({"kind":if temporal{"temporal"}else{"int"},"data":v})
-}
-pub struct Contracts {
-    compiler: PathBuf,
-    cache: Mutex<BTreeMap<String, Vec<u8>>>,
-}
-impl Contracts {
-    pub fn new(compiler: &Path) -> Self {
-        Self {
-            compiler: compiler.into(),
-            cache: Mutex::new(BTreeMap::new()),
-        }
-    }
-    fn compile(&self, name: &str, source: &[u8], args: Value) -> Result<Vec<u8>> {
-        let key = format!("{}:{}", name, args);
-        if let Some(v) = self.cache.lock().unwrap().get(&key) {
-            return Ok(v.clone());
-        }
-        ensure!(
-            hex::encode(Sha256::digest(std::fs::read(&self.compiler)?)) == COMPILER_SHA,
-            "pinned compiler unavailable or changed"
-        );
-        let tmp = tempfile::tempdir()?;
-        let input = tmp.path().join(name);
-        let constructor = tmp.path().join("args.json");
-        let output = tmp.path().join("artifact.json");
-        std::fs::write(&input, source)?;
-        std::fs::write(&constructor, serde_json::to_vec(&args)?)?;
-        let mut child = Command::new(&self.compiler)
-            .arg(&input)
-            .arg("--constructor-args")
-            .arg(&constructor)
-            .arg("-o")
-            .arg(&output)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            // The parent waits for completion; an unread pipe can fill and block
-            // the compiler. Diagnostics never contain untrusted compiler output.
-            .stderr(Stdio::null())
-            .spawn()?;
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "covenant compilation failed");
-                break;
-            }
-            if start.elapsed() > Duration::from_secs(30) {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("covenant compilation timed out");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(output)?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 1024 * 1024, "compiler output exceeds bound");
-        let artifact: Value = serde_json::from_slice(&bytes)?;
-        let code = artifact["bytecode"]
-            .as_array()
-            .context("bytecode required")?
-            .iter()
-            .map(|v| Ok(u8::try_from(uint(v)?)?))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(code.len() <= 65536, "compiled covenant exceeds bound");
-        let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= 256 {
-            cache.clear();
-        }
-        cache.insert(key, code.clone());
-        Ok(code)
-    }
-    pub fn job_programs(&self, m: &Value) -> Result<Vec<Vec<u8>>> {
-        protocol::validate(m)?;
-        ensure!(
-            m["v"] == 2 && m["net"] == "kaspa-mainnet",
-            "only deployed OJ/2 jobs supported"
-        );
-        ensure!(
-            m["pledge"]
-                == json!({"profile":PROFILE,"token_id":TOKEN_ID,"decimals":8,"extension":"00".repeat(32)}),
-            "job token profile differs"
-        );
-        ensure!(
-            hex::encode(Sha256::digest(JOB))
-                == "81b1aa85438a204f9e1c521237b3efd324a85ace0f810bc7f9f712028fb8518f"
-                && hex::encode(Sha256::digest(PLEDGE))
-                    == "be562ec8ee9d11b26bb951b72bdaf0bbc14a81166a63d47f39f0076309804261",
-            "job/pledge source differs"
-        );
-        let raw = protocol::canonical(m)?;
-        let mut h = Sha256::new();
-        h.update(b"ORAKEL-JOB\0v2\0");
-        h.update(&raw);
-        let commitment = h.finalize();
-        let key = hex::decode(text(&m["owner"])?)?;
-        let t = &m["time"];
-        let end = uint(&t["end"])? * 1000;
-        let gate = self.compile(
-            "oracle_pledge.sil",
-            PLEDGE,
-            json!([
-                byte_arg(&key, true),
-                byte_arg(&commitment, true),
-                num(end, true),
-                byte_arg(&hex::decode(TOKEN_ID)?, true),
-                byte_arg(&hex::decode(TEMPLATE)?, true),
-                num(1, false),
-                num(3885, false),
-                byte_arg(&[0; 32], true),
-                num(8, false)
-            ]),
-        )?;
-        let job = self.compile(
-            "oracle_job.sil",
-            JOB,
-            json!([
-                byte_arg(&key, true),
-                byte_arg(&raw, false),
-                byte_arg(&commitment, true),
-                num(
-                    m["sources"].as_array().context("sources required")?.len() as u64,
-                    false
-                ),
-                num(uint(&t["start"])? * 1000, true),
-                num(end, true),
-                num(uint(&t["step"])? * 1000, false),
-                num(end, true),
-                byte_arg(&script_hash(&gate), true)
-            ]),
-        )?;
-        Ok(vec![
-            job,
-            gate.clone(),
-            token_program(2100 * 100_000_000, &script_hash(&gate), 3)?,
-        ])
-    }
 }
 pub fn token_program(amount: u64, owner: &[u8], scheme: u8) -> Result<Vec<u8>> {
     ensure!(

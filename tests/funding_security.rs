@@ -94,7 +94,7 @@ fn native_registration_and_withdrawal_reuse_real_signed_lock_outputs() -> Result
     let funding = json!({"outpoint":{"transactionId":"11".repeat(32),"index":0},"utxoEntry":{"amount":"1000000000","blockDaaScore":"100","isCoinbase":false,"scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")}}});
     let token = json!({"outpoint":{"transactionId":"22".repeat(32),"index":0},"amount_raw":"800000000000","utxoEntry":{"amount":"100000000","blockDaaScore":"100","isCoinbase":false,"covenantId":TOKEN_ID,"scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&token_program(800000000000,&key_bytes,0)?))}}});
     let registration = json!({"node_key":key,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"amount_raw":"700000000000","funding_utxos":[funding],"token_utxos":[token],"fee_rate_milli":"1200","max_fee_sompi":"10000000"});
-    let mut locked = wallet.call("attested-register", registration.clone())?;
+    let mut locked = wallet.call("stake-v5-register", registration.clone())?;
     attach_input_proofs(&mut locked, &registration)?;
     validate_prepared(&locked)?;
     let output = |index: usize| {
@@ -105,7 +105,7 @@ fn native_registration_and_withdrawal_reuse_real_signed_lock_outputs() -> Result
     stake["gate"] = output(0);
     stake["token"] = output(1);
     let withdrawal = json!({"node_key":key,"network_id":registration["network_id"],"stake":stake,"funding_utxos":[output(3)],"fee_rate_milli":"1200","max_fee_sompi":"10000000"});
-    let mut returned = wallet.call("attested-withdraw", withdrawal.clone())?;
+    let mut returned = wallet.call("stake-v5-withdraw", withdrawal.clone())?;
     attach_input_proofs(&mut returned, &withdrawal)?;
     validate_prepared(&returned)?;
     assert_eq!(returned["vm_checked"], true);

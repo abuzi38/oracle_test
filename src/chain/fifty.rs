@@ -1,6 +1,8 @@
 //! Atomic-profile validation on the same authoritative accepted-chain snapshot.
 use super::*;
-use crate::fifty::{ChainCell, FiftyAdapter};
+use crate::fifty::ChainCell;
+#[cfg(test)]
+use crate::fifty::FiftyAdapter;
 use kaspa_consensus_core::tx::Transaction;
 impl Chain {
     /// A serialized public cell is an archive hint until the own indexed node proves it.
@@ -42,15 +44,12 @@ impl Chain {
         Ok(found)
     }
     pub(crate) fn fifty_updates(&self, store: &Store, events: &[Value]) -> Result<Vec<Value>> {
-        let legacy = FiftyAdapter::embedded()?;
         let current = crate::fifty_v2::embedded()?;
-        let profiles = [
-            (crate::fifty_manifest::PROFILE, &legacy),
-            (crate::fifty_manifest::PROFILE_V2, &current),
-        ];
+        let profiles = [(crate::fifty_manifest::PROFILE_V2, &current)];
         let mut heads: BTreeMap<String, Value> = store
             .fifty_heads_for_events(events)?
             .into_iter()
+            .filter(|r| r["record"]["manifest"]["profile"] == crate::fifty_manifest::PROFILE_V2)
             .map(|r| Ok((text(&r["job_id"])?.to_owned(), r["record"].clone())))
             .collect::<Result<_>>()?;
         let mut updates = vec![];
@@ -111,11 +110,7 @@ impl Chain {
                 }
                 let adapter = crate::fifty::adapter_for_cell(&previous)?;
                 let previous_view = adapter.validate_job(&previous)?;
-                let profile = if legacy.validate_job(&previous).is_ok() {
-                    crate::fifty_manifest::PROFILE
-                } else {
-                    crate::fifty_manifest::PROFILE_V2
-                };
+                let profile = crate::fifty_manifest::PROFILE_V2;
                 record["profile"] = json!(profile);
                 let mut next = adapter
                     .derive_job_successor(&previous, &tx, daa)
@@ -332,15 +327,8 @@ mod profile_tests {
     #[test]
     fn profile_specific_genesis_and_reclaimed_terminal_result_survive_archive_and_reorg()
     -> Result<()> {
-        for profile in [
-            crate::fifty_manifest::PROFILE,
-            crate::fifty_manifest::PROFILE_V2,
-        ] {
-            let adapter = if profile == crate::fifty_manifest::PROFILE {
-                FiftyAdapter::embedded()?
-            } else {
-                crate::fifty_v2::embedded()?
-            };
+        for profile in [crate::fifty_manifest::PROFILE_V2] {
+            let adapter = crate::fifty_v2::embedded()?;
             let manifest = crate::fifty_manifest::make_manifest(
                 &json!({"profile":profile,"name":"profile fixture","query_at":1_900_000_000,"sources":[{"url":"https://api.example.com/value","select":{"kind":"pointer","path":"/value"},"as":"json","stamp":null}]}),
                 &hex::encode(owner()),
@@ -417,10 +405,6 @@ mod profile_tests {
                     funding: funding(9),
                 },
             );
-            if profile == crate::fifty_manifest::PROFILE {
-                assert!(reclaim.is_err());
-                continue;
-            }
             let reclaim = reclaim?;
             let updates = chain.fifty_updates(&store, &[event(&reclaim.transaction, 259)])?;
             assert_eq!(updates.len(), 1);
@@ -453,7 +437,7 @@ mod profile_tests {
         Ok(())
     }
     #[test]
-    fn live_cells_use_exact_pinned_v4_or_v5_script_and_never_reinterpret_state() -> Result<()> {
+    fn live_cells_use_exact_pinned_v5_script_and_never_reinterpret_state() -> Result<()> {
         struct RowRpc(Value);
         impl rpc::Rpc for RowRpc {
             fn call(&self, method: &str, _: &Value) -> Result<Value> {
@@ -461,17 +445,10 @@ mod profile_tests {
                 Ok(json!({"entries":[self.0]}))
             }
         }
-        let origin = crate::attested::Outpoint {
+        let origin = crate::covenant_common::Outpoint {
             txid: [7; 32],
             index: 0,
         };
-        let old = crate::attested::StakeState::new(
-            crate::governance::network_id("kaspa-mainnet"),
-            owner(),
-            crate::attested::MIN_STAKE,
-            origin,
-        )?
-        .to_state()?;
         let new = crate::stake_v5::StakeState::new(
             crate::governance::network_id("kaspa-mainnet"),
             owner(),
@@ -479,10 +456,10 @@ mod profile_tests {
             origin,
         )?
         .to_state()?;
-        for (adapter, state, other) in [
-            (FiftyAdapter::embedded()?, old.clone(), new.clone()),
-            (crate::fifty_v2::embedded()?, new, old),
-        ] {
+        let mut malformed = new.clone();
+        malformed.remove("genesisAtoms");
+        {
+            let (adapter, state, other) = (crate::fifty_v2::embedded()?, new, malformed);
             let output =
                 adapter
                     .builder()?

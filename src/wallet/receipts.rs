@@ -2,7 +2,6 @@
 //! reclaim is performed by stake withdrawal or the worker.
 use super::{Wallet, operator, stake, state::WalletState, submission};
 use crate::{
-    attested,
     chain::Chain,
     config::{Config, uint},
     storage::Store,
@@ -29,7 +28,7 @@ pub(super) fn fee_rate(chain: &Chain) -> Result<u64> {
         .context("fee rate overflow")
 }
 
-fn bytes<const N: usize>(state: &attested::State, name: &str) -> Result<[u8; N]> {
+fn bytes<const N: usize>(state: &crate::covenant_common::State, name: &str) -> Result<[u8; N]> {
     match state.get(name) {
         Some(ArtifactValue::Bytes(v)) => v
             .as_slice()
@@ -40,7 +39,7 @@ fn bytes<const N: usize>(state: &attested::State, name: &str) -> Result<[u8; N]>
 }
 /// Extract only immutable public contract claims; the caller must validate
 /// their canonical script/CID and obtain current independent RPC proofs.
-pub(crate) fn from_fifty(payload: &Value, state: &attested::State) -> Result<Value> {
+pub(crate) fn from_fifty(payload: &Value, state: &crate::covenant_common::State) -> Result<Value> {
     ensure!(
         state.get("receipt") == Some(&ArtifactValue::Bool(true)),
         "not a receipt"
@@ -52,22 +51,7 @@ pub(crate) fn from_fifty(payload: &Value, state: &attested::State) -> Result<Val
             json!({"state":state,"stake_identity":{"protocol":5,"network_id":hex::encode(bytes::<32>(state,"network")?),"node_key":hex::encode(bytes::<32>(state,"nodeKey")?),"amount_raw":u64::from_le_bytes(bytes(state,"totalAtoms")?).to_string(),"birth_daa":u64::from_le_bytes(bytes(state,"birthDaa")?).to_string(),"genesis_atoms":u64::try_from(*genesis)?.to_string(),"genesis_author":{"transactionId":origin.transaction_id.to_string(),"index":origin.index}}}),
         );
     }
-    let amount = match state.get("lockedAtoms") {
-        Some(ArtifactValue::Int(n)) => u64::try_from(*n)?,
-        _ => anyhow::bail!("receipt amount missing"),
-    };
-    let origin: crate::fifty::Origin =
-        serde_json::from_value(payload["fifty_origin"]["stake_origin"].clone())?;
-    let stake = attested::StakeState {
-        node: bytes(state, "nodeKey")?,
-        network: bytes(state, "network")?,
-        amount_atoms: amount,
-        origin_author: attested::Outpoint::from_native(origin),
-        birth_daa: u64::from_le_bytes(bytes(state, "birthDaa")?),
-    };
-    Ok(
-        json!({"stake":stake,"job_id":hex::encode(bytes::<32>(state,"jobId")?),"answer_hash":hex::encode(bytes::<32>(state,"answerHash")?),"round":u64::from_le_bytes(bytes(state,"round")?).to_string()}),
-    )
+    anyhow::bail!("unsupported receipt profile; only V5 receipts are supported")
 }
 
 pub fn validate_v5_reclaim(request: &Value, node: &str) -> Result<()> {
@@ -78,7 +62,8 @@ pub fn validate_v5_reclaim(request: &Value, node: &str) -> Result<()> {
             && identity.birth_daa > 0,
         "v5 receipt owner/network/birth differs"
     );
-    let state: attested::State = serde_json::from_value(request["receipt"]["state"].clone())?;
+    let state: crate::covenant_common::State =
+        serde_json::from_value(request["receipt"]["state"].clone())?;
     let mut expected = identity.to_state()?;
     expected.insert("receipt".into(), ArtifactValue::Bool(true));
     for (name, width) in [("jobId", 32), ("answerHash", 32), ("round", 8)] {
@@ -120,16 +105,12 @@ pub fn validate_v5_reclaim(request: &Value, node: &str) -> Result<()> {
 
 fn request_for(node: &str, receipt: &Value) -> Value {
     let mut request = json!({"node_key":node,"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"receipt":receipt});
-    if receipt["stake_identity"]["protocol"] == 5 {
-        request["stake"] = receipt["stake_identity"].clone();
-        request["receipt"]
-            .as_object_mut()
-            .unwrap()
-            .remove("stake_identity");
-        request["operation"] = json!("stake-v5-reclaim");
-    } else {
-        request["operation"] = json!("attested-reclaim");
-    }
+    request["stake"] = receipt["stake_identity"].clone();
+    request["receipt"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stake_identity");
+    request["operation"] = json!("stake-v5-reclaim");
     request
 }
 
@@ -144,57 +125,43 @@ fn live(chain: &Chain, store: &Store, node: &str) -> Result<Vec<Value>> {
             .map(|row| row["payload"].clone()),
     );
     for payload in &evidence {
-        if payload["envelope"].is_object() {
-            let request = json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"receipt":{"envelope":payload["envelope"],"utxo":{}}});
-            if let Ok((stake, state)) = attested::builder::reclaim_state(
-                &request,
-                hex::decode(node)?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid node"))?,
-            ) {
-                let builder = attested::artifacts()?;
-                let output = builder.builder()?.genesis_output(
-                    attested::STAKE_ACTOR,
-                    state,
-                    attested::RECEIPT_CARRIER,
+        if payload["stake_state"]["protocol"] != 5 {
+            continue;
+        }
+        if payload["receipt"]["state"].is_object() {
+            let state: crate::covenant_common::State =
+                serde_json::from_value(payload["receipt"]["state"].clone())?;
+            if payload["stake_state"]["node_key"] == node {
+                let output = crate::stake_v5::artifacts()?.builder()?.genesis_output(
+                    crate::stake_v5::STAKE_ACTOR,
+                    state.clone(),
+                    crate::stake_v5::RECEIPT_CARRIER,
                 )?;
                 let address = crate::chain::contracts::address(output.script_public_key.script())?;
                 hints.insert(
-                    (address, serde_json::to_string(&stake)?),
-                    json!({"envelope":payload["envelope"],"stake_identity":stake}),
+                    (address, serde_json::to_string(&payload["stake_state"])?),
+                    json!({"state":state,"stake_identity":payload["stake_state"]}),
                 );
             }
         }
         if payload["fifty_origin"].is_object() {
-            let states: Vec<(u32, String, attested::State)> =
+            let states: Vec<(u32, String, crate::covenant_common::State)> =
                 serde_json::from_value(payload["next_states"].clone())?;
             for (_, actor, state) in states {
-                if actor != attested::STAKE_ACTOR
+                if actor != crate::stake_v5::STAKE_ACTOR
                     || state.get("receipt") != Some(&ArtifactValue::Bool(true))
                 {
                     continue;
                 }
                 let descriptor = from_fifty(payload, &state)?;
-                if descriptor["stake_identity"]["protocol"] == 5 {
-                    if descriptor["stake_identity"]["node_key"] != node {
-                        continue;
-                    }
-                } else if descriptor["stake"]["node"] != serde_json::to_value(hex::decode(node)?)? {
+                if descriptor["stake_identity"]["node_key"] != node {
                     continue;
                 }
-                let output = if descriptor["stake_identity"]["protocol"] == 5 {
-                    crate::stake_v5::artifacts()?.builder()?.genesis_output(
-                        crate::stake_v5::STAKE_ACTOR,
-                        state,
-                        crate::stake_v5::RECEIPT_CARRIER,
-                    )?
-                } else {
-                    attested::artifacts()?.builder()?.genesis_output(
-                        attested::STAKE_ACTOR,
-                        state,
-                        attested::RECEIPT_CARRIER,
-                    )?
-                };
+                let output = crate::stake_v5::artifacts()?.builder()?.genesis_output(
+                    crate::stake_v5::STAKE_ACTOR,
+                    state,
+                    crate::stake_v5::RECEIPT_CARRIER,
+                )?;
                 hints.insert(
                     (
                         crate::chain::contracts::address(output.script_public_key.script())?,
@@ -206,13 +173,7 @@ fn live(chain: &Chain, store: &Store, node: &str) -> Result<Vec<Value>> {
         }
     }
     let mut found = BTreeMap::new();
-    for ((address, _identity), mut descriptor) in hints {
-        // Legacy descriptors retain no extra fields in the request boundary.
-        if descriptor["stake_identity"]["protocol"] != 5
-            && let Some(map) = descriptor.as_object_mut()
-        {
-            map.remove("stake_identity");
-        }
+    for ((address, _identity), descriptor) in hints {
         let rows = chain
             .rpc
             .call("getUtxosByAddresses", &json!({"addresses":[address]}))?;
@@ -253,13 +214,14 @@ fn live(chain: &Chain, store: &Store, node: &str) -> Result<Vec<Value>> {
 }
 
 pub fn balance(chain: &Chain, store: &Store, wallet: &Wallet, config: &Config) -> Result<Value> {
+    operator::ensure_v5_only(config, store)?;
     let state = WalletState::new(wallet)?;
     let receipts = live(chain, store, &state.node_key)?;
     let sum = (receipts.len() as u64)
-        .checked_mul(attested::RECEIPT_CARRIER)
+        .checked_mul(crate::stake_v5::RECEIPT_CARRIER)
         .context("receipt balance overflow")?;
     Ok(
-        json!({"node_key":state.node_key,"profile":"pinned-v4-and-v5-receipts-including-fifty-exact64","discovery":"local journal hints independently verified against current RPC; not a complete external history scan","receipt_count":receipts.len(),"receipt_carrier_sompi":sum.to_string(),"receipts":receipts,"reserved_inputs":store.reserved_inputs()?,"separate_kas_fee_funding_required":true,"max_fee_sompi":config.max_fee_sompi.to_string(),"fee_quote":"actual fee is calculated and ceiling-checked before explicit reclaim signing","reclaim_spends_answer_proof":true,"may_prevent_unpaid_reward":true,"broadcast":false}),
+        json!({"node_key":state.node_key,"profile":"pinned-v5-fifty2-receipts","discovery":"local journal hints independently verified against current RPC; not a complete external history scan","receipt_count":receipts.len(),"receipt_carrier_sompi":sum.to_string(),"receipts":receipts,"reserved_inputs":store.reserved_inputs()?,"separate_kas_fee_funding_required":true,"max_fee_sompi":config.max_fee_sompi.to_string(),"fee_quote":"actual fee is calculated and ceiling-checked before explicit reclaim signing","reclaim_spends_answer_proof":true,"may_prevent_unpaid_reward":true,"broadcast":false}),
     )
 }
 
@@ -280,6 +242,7 @@ pub fn reclaim(
         id == format!("{txid}:{index}"),
         "noncanonical receipt identity"
     );
+    operator::ensure_v5_only(config, store)?;
     let state = WalletState::new(wallet)?;
     let mut pending = vec![];
     for row in store.wallet_transactions(Some(&["prepared", "submitted"]))? {

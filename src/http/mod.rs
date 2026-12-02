@@ -62,10 +62,17 @@ impl HttpWorker {
             limits,
         })
     }
-    pub fn collect(&self, manifest: &Value, round_index: u64, now: Option<u64>) -> Result<Value> {
+    #[cfg(test)]
+    pub(crate) fn collect(
+        &self,
+        manifest: &Value,
+        round_index: u64,
+        now: Option<u64>,
+    ) -> Result<Value> {
         self.collect_cancellable(manifest, round_index, now, &Cancellation::default())
     }
-    pub fn collect_cancellable(
+    #[cfg(test)]
+    pub(crate) fn collect_cancellable(
         &self,
         manifest: &Value,
         round_index: u64,
@@ -73,9 +80,9 @@ impl HttpWorker {
         cancellation: &Cancellation,
     ) -> Result<Value> {
         ensure!(!cancellation.is_cancelled(), "collection cancelled");
-        crate::protocol::validate(manifest)?;
+        crate::protocol::validate_collection(manifest)?;
         let job = manifest;
-        let hash = crate::protocol::job_hash(job)?;
+        let hash = hex::encode(Sha256::digest(crate::protocol::canonical(job)?));
         self.collect_validated(job, round_index, now, cancellation, &hash, None)
     }
     fn collect_validated(

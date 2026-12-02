@@ -1,6 +1,12 @@
 //! Accepted-chain Fifty heads and immutable, shared-reservation admission outbox.
 use super::*;
 impl Store {
+    /// A retry must identify an authentic current-profile job, never just carry
+    /// a mutable profile label. Unknown legacy bytes remain reserved evidence.
+    pub fn fifty_payload_supported(&self, payload: &Value) -> bool {
+        crate::wallet::operator::fifty_payload_supported(payload)
+    }
+
     pub fn read_fifty_head(path: &Path, id: &str) -> Result<Option<Value>> {
         crate::config::hex32(&json!(id))?;
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -362,7 +368,10 @@ impl Store {
                 serde_json::from_value(payload["next_states"].clone())?;
             for (index, actor, state) in next {
                 let cell = crate::fifty::ChainCell::from_tx(&tx, index, 0, actor, state)?;
-                crate::fifty::adapter_for_cell(&cell)?;
+                if crate::fifty::adapter_for_cell(&cell).is_err() {
+                    // Historical unsupported cells remain immutable evidence, never active inputs.
+                    continue;
+                }
                 let raw = canonical(&serde_json::to_value(cell)?)?;
                 let count: i64 =
                     self.db

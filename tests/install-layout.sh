@@ -66,7 +66,7 @@ from pathlib import Path
 p=Path(sys.argv[1]);v=json.loads(p.read_text());v['registration']=None;p.write_text(json.dumps(v))
 OLD
 if env PATH="$SUITE/mock-bin:/usr/bin:/bin" sh "$PACKAGE/install.sh" --prefix "$PORTABLE" --software-only > "$SUITE/old-profile.out" 2>&1; then fail 'Old registration configuration was silently adopted'; fi
-grep 'Recover the old stake' "$SUITE/old-profile.out" >/dev/null
+grep 'incompatible configuration or journal storage' "$SUITE/old-profile.out" >/dev/null
 cmp "$PORTABLE/bin/oracle-node" "$SUITE/old-binary"
 cmp "$PORTABLE/state/wallet.json" "$SUITE/expected/state/wallet.json"
 cp "$SUITE/expected/config.json" "$PORTABLE/config.json"
@@ -267,6 +267,24 @@ FEES
     cp "$INSTALL_FIXTURE/expected-config" "$CONFIG"
     rm "$SIGNER_DB" "$CREDENTIAL"
     passed 'worker 50m/signer 25m mismatch preserves both binaries, policy, wallet and journals before staging'
+    cp "$NODE" "$INSTALL_FIXTURE/v4-node-sentinel"
+    cp "$SIGNER" "$INSTALL_FIXTURE/v4-signer-sentinel"
+    python3 - "$CONFIG" <<'UNSUPPORTEDSTAKE'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]);v=json.loads(p.read_text());v['governance_registration']={'protocol':4};p.write_text(json.dumps(v))
+UNSUPPORTEDSTAKE
+    cp "$CONFIG" "$INSTALL_FIXTURE/unsupported-stake-config"
+    : > "$INSTALL_FIXTURE/commands"
+    if system_install --software-only; then fail 'Unsupported active stake profile was adopted'; fi
+    grep 'only V5 stake is supported' "$INSTALL_FIXTURE/output" >/dev/null
+    cmp "$NODE" "$INSTALL_FIXTURE/v4-node-sentinel"
+    cmp "$SIGNER" "$INSTALL_FIXTURE/v4-signer-sentinel"
+    cmp "$CONFIG" "$INSTALL_FIXTURE/unsupported-stake-config"
+    for FILE in wallet.json attested-v4.sqlite3 attested-v4.sqlite3-wal credentials.json wallet.json.stake.lock; do cmp "$STATE/$FILE" "$INSTALL_FIXTURE/expected-state/$FILE"; done
+    test ! -s "$INSTALL_FIXTURE/commands"
+    cp "$INSTALL_FIXTURE/expected-config" "$CONFIG"
+    passed 'unsupported active stake profile rejected before binary staging while historical V5 journals and wallet remain unchanged'
     cp "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node" "$INSTALL_FIXTURE/original-node"
     printf '%s\n' 'existing executable must survive rejected upgrade' > "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node"
     cp "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node" "$INSTALL_FIXTURE/node-sentinel"
@@ -276,7 +294,7 @@ from pathlib import Path
 p=Path(sys.argv[1]);v=json.loads(p.read_text());v['registration']=None;p.write_text(json.dumps(v))
 OLDCFG
     if system_install --software-only; then fail 'Managed old configuration was silently adopted'; fi
-    grep 'Recover the old stake' "$INSTALL_FIXTURE/output" >/dev/null
+    grep 'incompatible configuration or journal storage' "$INSTALL_FIXTURE/output" >/dev/null
     cmp "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node" "$INSTALL_FIXTURE/node-sentinel"
     cp "$INSTALL_FIXTURE/expected-config" "$CONFIG"
     mv "$CONFIG" "$INSTALL_FIXTURE/missing-config"

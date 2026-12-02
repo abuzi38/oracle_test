@@ -233,16 +233,16 @@ fn stake_preparation_rejects_wrong_owner_network_amount_or_supplied_program() {
     use oracle_node::wallet::operator::validate_request;
     let (chain, rpc) = chain(fixture(vec![]));
     let request = json!({"node_key":KEY,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"amount_raw":"700000000000"});
-    validate_request(&chain, KEY, "attested-register", &request).unwrap();
+    validate_request(&chain, KEY, "stake-v5-register", &request).unwrap();
     for (field, value) in [
         ("node_key", json!("22".repeat(32))),
         ("network_id", json!("00".repeat(32))),
-        ("amount_raw", json!("1")),
+        ("amount_raw", json!("0")),
         ("redeem_script_hex", json!("51")),
     ] {
         let mut bad = request.clone();
         bad[field] = value;
-        assert!(validate_request(&chain, KEY, "attested-register", &bad).is_err());
+        assert!(validate_request(&chain, KEY, "stake-v5-register", &bad).is_err());
     }
     for old in [
         "register",

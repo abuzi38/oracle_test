@@ -270,10 +270,7 @@ fn wallet_bridge_finalizes_unactivated_job_atomically() -> Result<()> {
 
 #[test]
 fn wallet_bridge_combines_three_token_and_three_kas_inputs() -> Result<()> {
-    for profile in [
-        crate::fifty_manifest::PROFILE,
-        crate::fifty_manifest::PROFILE_V2,
-    ] {
+    for profile in [crate::fifty_manifest::PROFILE] {
         let (mut r, k) = create(PLEDGE_ATOMS / 3)?;
         r["manifest"]["profile"] = json!(profile);
         let mut tokens = vec![];
@@ -406,5 +403,26 @@ fn wallet_bridge_carrier_shortfall_selects_next_cash_input() -> Result<()> {
         &json!({"operation":"fifty-finalize","prepared":prepared,"signed_tx_json":serde_json::to_string(&signed)?}),
     )?;
     assert_eq!(result["vm_verified"], true);
+    Ok(())
+}
+
+#[test]
+fn only_pinned_fifty2_is_available() -> Result<()> {
+    let capabilities = run(&json!({"operation":"fifty-capabilities"}))?;
+    assert_eq!(capabilities["profile"], crate::fifty_manifest::PROFILE);
+    assert_eq!(
+        capabilities["supported_profiles"],
+        json!(["oracle-fifty-atomic/2"])
+    );
+    assert_eq!(capabilities["stake_protocol"], 5);
+    assert!(
+        run(&json!({"operation":"fifty-capabilities","profile":"oracle-fifty-atomic/1"})).is_err()
+    );
+    let (mut request, _) = create(PLEDGE_ATOMS)?;
+    request["manifest"]["profile"] = json!("oracle-fifty-atomic/1");
+    assert!(run(&request).is_err());
+    request["manifest"]["profile"] = json!(crate::fifty_manifest::PROFILE);
+    request["contract_profile"] = json!("fifty-v1");
+    assert!(run(&request).is_err());
     Ok(())
 }

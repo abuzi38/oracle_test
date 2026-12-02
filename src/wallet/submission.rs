@@ -9,6 +9,11 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 pub fn submit_once(chain: &Chain, store: &Store, prepared: &Value, ceiling: u64) -> Result<Value> {
+    ensure!(
+        !operator::legacy_financial_payload(prepared),
+        "{}",
+        operator::LEGACY_RECOVERY
+    );
     let txid = text(&prepared["txid"])?;
     let known = store
         .wallet_transactions(None)?

@@ -269,8 +269,8 @@ pub fn source_validate(s: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub fn validate(j: &Value) -> Result<()> {
-    validate_with_limit(j, 4096)
+pub fn validate(_j: &Value) -> Result<()> {
+    anyhow::bail!("legacy paid/V4 job wire profile removed; use the pinned Fifty2 manifest")
 }
 /// Internal synthetic collection metadata; never an OJOB wire manifest.
 pub(crate) fn validate_collection(j: &Value) -> Result<()> {
@@ -281,12 +281,18 @@ fn validate_with_limit(j: &Value, max_bytes: usize) -> Result<()> {
     fields(
         j,
         &[
-            "v", "name", "net", "owner", "time", "output", "sources", "budget", "nonce", "pledge",
-            "payment", "policy",
+            "v", "profile", "name", "net", "owner", "time", "output", "sources", "nonce", "policy",
         ],
         &[],
     )?;
-    crate::job_builder::validate_payment(j)?;
+    ensure!(
+        j["profile"] == "oracle-http-collection/1" && j["net"] == "kaspa-mainnet",
+        "internal collection profile required"
+    );
+    ensure!(
+        j["output"] == json!({"type":"json","unit":"value"}),
+        "exact JSON source values required"
+    );
     ensure!(
         hex32(&j["nonce"])? != "0".repeat(64),
         "nonzero nonce required"
@@ -322,14 +328,17 @@ fn validate_with_limit(j: &Value, max_bytes: usize) -> Result<()> {
         ensure!(unique.insert(canonical(s)?), "duplicate source");
     }
     fields(&j["policy"], &["min", "aggregate", "fresh"], &[])?;
-    let b = &j["budget"];
-    fields(b, &["sompi", "nodes", "report", "reserve"], &[])?;
-    let total = money(&b["sompi"])? as u128;
-    let report = money(&b["report"])? as u128;
-    let reserve = money(&b["reserve"])? as u128;
-    let nodes = integer(&b["nodes"], 1, 100000)? as u128;
     ensure!(step >= end - start, "exactly one query required");
-    ensure!(total >= nodes * report + reserve, "insufficient budget");
+    ensure!(
+        j["policy"] == json!({"min":sources.len(),"aggregate":"none","fresh":false}),
+        "independent JSON sources required"
+    );
+    ensure!(
+        sources
+            .iter()
+            .all(|source| source["as"] == "json" && source["select"]["kind"] == "pointer"),
+        "JSON field selection required"
+    );
     ensure!(canonical(j)?.len() <= max_bytes, "manifest profile limit");
     Ok(())
 }

@@ -76,11 +76,11 @@ def run(argv, data=None):
 
 
 UPGRADE_HELP = (
-    'Update blocked: existing configuration or journals predate stake-attestation protocol 4. '
-    'Keep the previous executable, the same wallet key/encrypted credentials and complete journals. '
-    'Recover the old stake with that matching previous release (--stake-withdraw) and confirm recovery first. '
-    'Archive old financial journals outside active state, then explicitly select a fresh '
-    'attested-v4.sqlite3 and signer-attested-v4.sqlite3 with the SAME wallet. '
+    'Update blocked: incompatible configuration or journal storage. '
+    'Existing executables, wallet keys, encrypted credentials and complete journals must remain intact. '
+    'Restore the matching configuration and journal set, then review the installation before updating. '
+    'Current V5 journals retain their existing attested-v4.sqlite3 and signer-attested-v4.sqlite3 filenames. '
+    'Never create a fresh database or reset reservations to bypass this check. '
     'This check never replaces a wallet, rewrites a database or moves funds.'
 )
 
@@ -103,7 +103,7 @@ def check_update(config_path):
     worker = json.loads(path.read_bytes())
     require(isinstance(worker, dict) and 'registration' not in worker, UPGRADE_HELP)
     registration = worker.get('governance_registration')
-    require(registration is None or isinstance(registration, dict) and registration.get('protocol') in (4, 5), UPGRADE_HELP)
+    require(registration is None or isinstance(registration, dict) and type(registration.get('protocol')) is int and registration.get('protocol') == 5, 'Active stake configuration is unsupported: only V5 stake is supported. Existing wallet, keys and journals were left unchanged.')
     name = worker.get('database')
     require(isinstance(name, str) and name, UPGRADE_HELP)
     database = pathlib.Path(name)

@@ -96,12 +96,12 @@ fn signer_transport_preserves_request_and_typed_funding_failure() {
         b"{\"ok\":false,\"code\":\"insufficient_funding\",\"error\":\"rejected\"}\n".to_vec(),
     );
     let error = wallet
-        .call("attested-answer", json!({"job":"synthetic"}))
+        .call("fifty-receipt", json!({"job":"synthetic"}))
         .unwrap_err();
     assert!(error.downcast_ref::<InsufficientFunding>().is_some());
     assert_eq!(
         handle.join().unwrap(),
-        json!({"operation":"attested-answer","job":"synthetic"})
+        json!({"operation":"fifty-receipt","job":"synthetic"})
     );
 }
 
@@ -125,7 +125,7 @@ fn signer_transport_accepts_only_framed_success_responses() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let (wallet, handle) = exchange(root.path(), response.to_vec());
-        let result = wallet.call("sign-report", json!({}));
+        let result = wallet.call("send-kas", json!({}));
         assert_eq!(result.is_ok(), accepted);
         if let Err(error) = result {
             assert!(!error.to_string().contains("secret-must-not-leak"));
@@ -140,7 +140,7 @@ fn unsafe_socket_directory_is_rejected_before_connection() {
     let (wallet, value) = descriptor(root.path());
     let _listener = UnixListener::bind(value["signer_socket"].as_str().unwrap()).unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(wallet.call("attested-answer", json!({})).is_err());
+    assert!(wallet.call("fifty-receipt", json!({})).is_err());
 }
 
 #[test]

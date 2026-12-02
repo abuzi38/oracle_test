@@ -50,7 +50,7 @@ python3 "$PROJECT/tools/manage-signer.py" --check-update "$CONFIG"
 # Never reinterpret an old in-prefix/other-profile installation as a fresh wallet.
 if [ ! -e "$CONFIG" ]; then
     for LEGACY in "$PREFIX/config.json" "$PREFIX/state/wallet.json" "$PREFIX/state/attested-v4.sqlite3" "$PREFIX/state/jobs.sqlite3" "$TEST_ROOT/etc/oracle-node/config.json" "$PROJECT/.local/installation/config.json" "$PROJECT/.local/installation/state"; do
-        [ ! -e "$LEGACY" ] && [ ! -L "$LEGACY" ] || fail 'An earlier installation was found. Recover its stake with the matching old release, preserve the same wallet and archive journals outside active state before an explicit current-protocol setup.'
+        [ ! -e "$LEGACY" ] && [ ! -L "$LEGACY" ] || fail 'An earlier installation was found. Preserve its wallet, credentials and complete journals; restore the matching configuration and review the existing layout before installation.'
     done
 fi
 # No installed code path may redirect an update into runtime data.

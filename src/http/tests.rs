@@ -260,7 +260,7 @@ fn parallel_sources_share_a_configurable_node_wide_budget() {
 }
 // Exercise source isolation directly while retaining the public all-sources success rule.
 fn collect_sources_independently(worker: &HttpWorker, job: &Value) -> Value {
-    crate::protocol::validate(job).unwrap();
+    crate::protocol::validate_collection(job).unwrap();
     let started = Instant::now();
     let rows: Vec<_> = job["sources"]
         .as_array()
@@ -401,7 +401,7 @@ fn authorized_header_query_and_cookie_credentials_stay_out_of_observations() {
         {"ref":"secret","in":"query","name":"api_key"},
         {"ref":"secret","in":"cookie","name":"session"}
     ]);
-    let hash = crate::protocol::job_hash(&job).unwrap();
+    let hash = hex::encode(Sha256::digest(crate::protocol::canonical(&job).unwrap()));
     let worker = HttpWorker::with_transport(json!({"secret":{"value":"account:private-secret","hosts":["api.example.com"],"job_hashes":[hash],"public_response":true}}), fixture(br#"{"price":"1.2300","private":"exclude me"}"#.to_vec(), "identity", 0)).unwrap();
     let request = worker.prepare(&job["sources"][0]).unwrap();
     assert_eq!(request.method, "POST");
@@ -553,9 +553,9 @@ fn fifty_large_valid_manifest_collects_without_expanding_legacy_wire_limits() ->
         assert!(crate::protocol::canonical(&synthetic)?.len() > 4096);
         assert!(crate::protocol::validate(&synthetic).is_err());
         assert!(crate::protocol::pack_job(&synthetic).is_err());
-        assert!(
-            crate::protocol::extract_bytes(&synthetic, 0, br#"{"price":12.3400}"#, 1800000000)
-                .is_err()
+        assert_eq!(
+            crate::protocol::extract_bytes(&synthetic, 0, br#"{"price":12.3400}"#, 1800000000)?["value"],
+            "12.3400"
         );
         let f = fixture(br#"{"price":12.3400}"#.to_vec(), "identity", 0);
         let worker = HttpWorker::with_transport(json!({}), f.clone())?;
@@ -563,7 +563,6 @@ fn fifty_large_valid_manifest_collects_without_expanding_legacy_wire_limits() ->
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
         assert_eq!(result["selected_value"], "12.3400");
         assert_eq!(result["manifest_hash"], crate::fifty_manifest::hash(&m)?);
-        assert!(worker.collect(&synthetic, 0, Some(1800000000)).is_err());
         let mut oversized = m.clone();
         for i in 6..10 {
             oversized["sources"][0]["headers"][format!("X-Public-Fixture-{i}")] =
@@ -578,15 +577,15 @@ fn fifty_large_valid_manifest_collects_without_expanding_legacy_wire_limits() ->
         );
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     }
-    let legacy_settings = json!({"name":settings["name"],"query_at":settings["query_at"],"sources":settings["sources"]});
+    let transport_settings = json!({"name":settings["name"],"query_at":settings["query_at"],"sources":settings["sources"]});
     assert!(
         crate::job_builder::make_manifest(
-            &legacy_settings,
+            &transport_settings,
             old["owner"].as_str().unwrap(),
             1800000000,
             &"33".repeat(32)
         )
-        .is_err()
+        .is_ok()
     );
     Ok(())
 }

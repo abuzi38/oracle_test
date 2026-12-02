@@ -3,18 +3,16 @@ mod authorization;
 mod confirmation;
 mod fifty;
 mod limits;
-mod rewards;
 pub use limits::ScanLimits;
 pub mod contracts;
 pub mod rpc;
 mod scanner;
 use crate::{
     config::{hex32, now, text, uint},
-    protocol,
     storage::Store,
 };
 use anyhow::{Context, Result, ensure};
-use contracts::{Contracts, PROFILE, TOKEN_ID, address, spk};
+use contracts::{TOKEN_ID, address, spk};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -75,7 +73,6 @@ struct CachedBlock {
 
 pub struct Chain {
     pub rpc: Arc<dyn rpc::Rpc>,
-    pub contracts: Contracts,
     pub network: String,
     origins: BTreeMap<String, Value>,
     cache: BTreeMap<String, CachedBlock>,
@@ -89,13 +86,12 @@ impl Chain {
     }
     pub fn with_limits(
         rpc: Arc<dyn rpc::Rpc>,
-        compiler: &std::path::Path,
+        _compiler: &std::path::Path,
         limits: ScanLimits,
     ) -> Result<Self> {
         limits.validate()?;
         Ok(Self {
             rpc,
-            contracts: Contracts::new(compiler),
             network: "kaspa-mainnet".into(),
             origins: BTreeMap::new(),
             cache: BTreeMap::new(),

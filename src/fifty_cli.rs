@@ -31,19 +31,14 @@ fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
     let profile = r["manifest"]["profile"]
         .as_str()
         .context("manifest profile required")?;
-    let adapter = if profile == crate::fifty_manifest::PROFILE_V2 {
-        crate::fifty_v2::embedded()?
-    } else {
-        FiftyAdapter::embedded()?
-    };
+    ensure!(
+        profile == crate::fifty_manifest::PROFILE,
+        "unsupported Fifty profile; only Fifty2 is available"
+    );
+    let adapter = crate::fifty_v2::embedded()?;
     if let Some(selected) = r.get("contract_profile").and_then(Value::as_str) {
         ensure!(
-            selected
-                == if profile == crate::fifty_manifest::PROFILE_V2 {
-                    "fifty-v2"
-                } else {
-                    "fifty-v1"
-                },
+            selected == "fifty-v2",
             "manifest and selected pinned contract differ"
         );
     }
@@ -259,13 +254,7 @@ fn prepare(r: &Value) -> Result<(Value, PreparedTransaction, u64, u64)> {
         .get("max_fee_sompi")
         .map(protocol::money)
         .transpose()?
-        .unwrap_or(
-            if r["manifest"]["profile"] == crate::fifty_manifest::PROFILE_V2 {
-                50_000_000
-            } else {
-                25_000_000
-            },
-        );
+        .unwrap_or(50_000_000);
     ensure!(
         ceiling > 0 && ceiling <= i64::MAX as u64,
         "invalid fee ceiling"
@@ -542,10 +531,11 @@ fn public_cell(cell: &ChainCell) -> Value {
 fn capabilities(r: &Value) -> Result<Value> {
     let profile = r
         .get("profile")
-        .and_then(Value::as_str)
+        .map(|value| value.as_str().context("profile must be text"))
+        .transpose()?
         .unwrap_or(crate::fifty_manifest::PROFILE);
     ensure!(
-        profile == crate::fifty_manifest::PROFILE || profile == crate::fifty_manifest::PROFILE_V2,
+        profile == crate::fifty_manifest::PROFILE,
         "unsupported pinned profile"
     );
     let mut operations = vec![
@@ -558,7 +548,7 @@ fn capabilities(r: &Value) -> Result<Value> {
     if profile == crate::fifty_manifest::PROFILE_V2 {
         operations.push("fifty-prepare-anchor-reclaim");
     }
-    let mut output = json!({"profile":profile,"supported_profiles":[crate::fifty_manifest::PROFILE,crate::fifty_manifest::PROFILE_V2],"stake_protocol":if profile==crate::fifty_manifest::PROFILE_V2{5}else{4},"ready":true,"operations":operations,"source_policy":crate::fifty_manifest::SOURCE_POLICY,"broadcast":false});
+    let mut output = json!({"profile":profile,"supported_profiles":[crate::fifty_manifest::PROFILE],"stake_protocol":5,"ready":true,"operations":operations,"source_policy":crate::fifty_manifest::SOURCE_POLICY,"broadcast":false});
     if r["require_live_head"] == true {
         let check = (|| -> Result<()> {
             let path = std::path::Path::new(

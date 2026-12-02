@@ -19,11 +19,12 @@ done
 SOURCE="$STAGING/oracle-node-$VERSION-source"
 BINARY="$STAGING/oracle-node-$VERSION-linux-x86_64"
 for ITEM in Cargo.lock vendor/argent-runtime/Cargo.toml vendor/argent-artifact/Cargo.toml docs/CONTRACT-SECURITY.md tools/check-package.sh tests/install-layout.sh; do test -f "$SOURCE/$ITEM"; done
-for ITEM in GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md STAKE-INCREMENTS-DESIGN.md STAKE-INCREMENTS-CONTRACT-DESIGN.md STAKE-INCREMENTS-RUNTIME-DESIGN.md STAKE-INCREMENTS-ACCEPTANCE.md STORAGE-SCANNER-REVIEW.md WALLET-RECLAIM-REVIEW.md; do
+for ITEM in GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md; do
   test -f "$SOURCE/$ITEM" && test -f "$BINARY/$ITEM"
   cmp "$SOURCE/$ITEM" "$BINARY/$ITEM"
 done
 for ROOT in "$SOURCE" "$BINARY"; do
+  test ! -e "$ROOT/contracts/attested" && test ! -e "$ROOT/contracts/fifty" && test ! -e "$ROOT/contracts/templates"
   for PROFILE in stake-v5 fifty-v2; do
     test -f "$ROOT/contracts/$PROFILE/provenance.json"
     (cd "$ROOT/contracts/$PROFILE" && sha256sum -c SHA256SUMS)
@@ -38,8 +39,6 @@ test -x "$BINARY/bin/oracle-signer"
 test "$("$BINARY/bin/oracle-signer" --version)" = "oracle-signer $VERSION"
 "$BINARY/bin/oracle-node" --contracts > "$STAGING/contracts.json"
 cmp "$BINARY/contracts.json" "$STAGING/contracts.json"
-"$BINARY/bin/oracle-node" --contract-source governance-stake > "$STAGING/stake.sil"
-cmp "$BINARY/contracts/attested/stake-build/sil/Stake.sil" "$STAGING/stake.sil"
 "$BINARY/bin/oracle-node" --contract-source stake-v5 > "$STAGING/stake-v5.sil"
 cmp "$BINARY/contracts/stake-v5/build/sil/Stake.sil" "$STAGING/stake-v5.sil"
 "$BINARY/bin/oracle-node" --contract-source fifty-v2-job-argent > "$STAGING/fifty-v2-job.ag"

@@ -1,9 +1,9 @@
 # Oracle Node 4
 
-Version: **4.1.0-preview.1**, Linux x86_64, Rust 1.94.0.
+Version: **4.1.0-preview.2**, Linux x86_64, Rust 1.94.0.
 
-Diese Vorschau ergänzt StakeV5 und das Jobprofil `oracle-fifty-atomic/2`.
-Bestehende V4-Stakes und Fifty1-Jobs bleiben unterstützt. Installation und Update
+Diese Vorschau unterstützt ausschließlich StakeV5 und das Jobprofil `oracle-fifty-atomic/2`.
+V4-Stake, Fifty1 und deren alte Zahlungswege sind entfernt. Installation und Update
 verwenden dieselben geschützten Wallet-, Signer- und Journalpfade; eine Installation
 überträgt keine Mittel in neue Verträge. Die vollständigen Regeln stehen in
 [Grenzen und Abläufe](GRENZEN-UND-ABLAEUFE.md), die lokalen Prüfnachweise in
@@ -24,7 +24,7 @@ Das Zahlenformat enthält bis zu 64 signifikante Stellen und adjustierte Exponen
 | Verzeichnis | Verantwortung |
 | --- | --- |
 | `src/fifty/` | Echte native Vertragsbuilder, EXACT64, Journal und Node-Hashbaum |
-| `contracts/fifty/` | Gepinnte Vertragsquellen und eingebundene Artefakte |
+| `contracts/stake-v5/`, `contracts/fifty-v2/` | Gepinnte Vertragsquellen und eingebundene Artefakte |
 | `src/fifty_manifest.rs`, `src/fifty_cli.rs` | Öffentliches Manifest und Offline-Builderschnittstelle |
 | `src/chain/`, `src/storage/` | Akzeptierter DAG-Scan, Herkunft, aktuelle Zustände, Reorgs und SQLite-Journale |
 | `src/daemon/` | Abfragen, dauerhafte Auswahl, Veröffentlichungen und Wiederanlauf |
@@ -33,7 +33,7 @@ Das Zahlenformat enthält bis zu 64 signifikante Stellen und adjustierte Exponen
 | `tools/`, `docker/` | Installation, Updates, Dienste und Releasepakete |
 | `tests/`, `docs/` | Ablaufprüfungen und Betriebsanleitungen |
 
-Die bisherigen Protokollmodule sind für vorhandene Wallet-/Journaloperationen und Regressionstests enthalten. Alte Jobs werden nicht als Fifty-Jobs umgedeutet. Die historische Beschreibung der Vorgängerversion steht in [LEGACY-NODE.md](docs/LEGACY-NODE.md).
+Alte Vertragsprogramme und ihre Kompatibilitätspfade sind entfernt. Vorhandene V5-Journale bleiben erhalten; ihre historischen `v4`-Dateinamen sind keine aktive V4-Unterstützung. [Upgrade](docs/UPGRADE.md) beschreibt den sicheren Austausch.
 
 ## Installation und Wallet
 
@@ -43,8 +43,8 @@ Aus dem geprüften Binärpaket:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf oracle-node-4.1.0-preview.1-linux-x86_64.tar.gz
-cd oracle-node-4.1.0-preview.1-linux-x86_64
+tar -xzf oracle-node-4.1.0-preview.2-linux-x86_64.tar.gz
+cd oracle-node-4.1.0-preview.2-linux-x86_64
 sudo sh install.sh
 ```
 
@@ -60,21 +60,18 @@ sudo -u oracle-node2 /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node
 ```
 
 KAS und SOLUNI an die angezeigte Adresse senden und mit `--wallet-balance` prüfen.
-Für neues flexibles Pfand die V5-Auswahl bei jeder Pfandoperation ausdrücklich angeben:
+Pfandoperationen verwenden standardmäßig V5:
 
 ```sh
 # Finanzielle Verwaltungsbefehle der verwalteten Installation:
-sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-deposit 3000
-sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-topup 4000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-deposit 3000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-topup 4000
 ```
 
-Ohne Profilwahl bleibt V4 der kompatible Standard. Bestehende V4-Pfänder behalten ihre
-ursprüngliche Hinterlegungszeit. Nur ein rechtzeitig vor Jobgenesis entstandenes und
-strikt mehr als 864.000 DAA-Schritte altes Pfand berechtigt zur Aufnahme. Danach startet
-`sudo systemctl enable --now oracle-node2.service` die automatische Verarbeitung.
+Nur ein rechtzeitig vor Jobgenesis entstandenes und strikt mehr als 864.000 DAA-Schritte altes V5-Pfand berechtigt zur Aufnahme. Danach startet `sudo systemctl enable --now oracle-node2.service` die automatische Verarbeitung.
 **Optionale spätere Auszahlungen gehören nicht zur Einrichtung.** Teilentnahme erfolgt
-mit `--stake-profile v5 --stake-withdraw-amount 1000`, Vollentnahme mit
-`--stake-profile v5 --stake-withdraw`, jeweils als derselbe Root-Verwaltungsbefehl
+mit `--stake-withdraw-amount 1000`, Vollentnahme mit
+`--stake-withdraw`, jeweils als derselbe Root-Verwaltungsbefehl
 mit derselben Konfiguration. Eine Entnahme kann die Antwortberechtigung aufheben;
 auch eine Teilentnahme startet die Reife des gesamten Restpfands neu.
 Auszahlungen benötigen eigenes KAS-Gebührenfunding. `--receipt-balance` zeigt die

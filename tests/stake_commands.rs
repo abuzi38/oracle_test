@@ -116,7 +116,15 @@ struct Setup {
 fn setup(amounts: &[u64], outcome: Outcome) -> Result<Setup> {
     let root = tempfile::tempdir()?;
     let wallet = Wallet::new(&root.path().join("synthetic-wallet.json"));
-    let info = wallet.init()?;
+    std::fs::write(
+        &wallet.path,
+        serde_json::to_vec(&json!({"network":"kaspa-mainnet","private_key":"31".repeat(32)}))?,
+    )?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wallet.path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let info = wallet.info()?;
     let key = info["node_key"].as_str().unwrap();
     let tokens=amounts.iter().enumerate().map(|(n,whole)|json!({"asset":"soluni504e","amount_raw":(whole*SCALE).to_string(),"outpoint":{"transactionId":format!("{:02x}",n+30).repeat(32),"index":0},"utxoEntry":{"amount":"100000000","blockDaaScore":"100","isCoinbase":false,"covenantId":TOKEN_ID,"scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&token_program(whole*SCALE,&hex::decode(key).unwrap(),0).unwrap()))}}})).collect::<Vec<_>>();
     let funding = json!({"asset":"kas","outpoint":{"transactionId":"11".repeat(32),"index":0},"utxoEntry":{"amount":"1000000000","blockDaaScore":"100","isCoinbase":false,"covenantId":null,"scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")}}});
@@ -236,7 +244,7 @@ fn rejected_deposit_is_manually_repriced_with_the_same_complete_input_set() -> R
     let s = setup(&[7000], Outcome::Unknown)?;
     let identity = s.wallet.info()?;
     let request = json!({"node_key":identity["node_key"],"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"amount_raw":"700000000000","token_utxos":s.index.tokens,"funding_utxos":[s.funding],"fee_rate_milli":"1000","minimum_relay_fee_rate_milli":"1000","max_fee_sompi":"100000000"});
-    let mut old = s.wallet.call("attested-register", request.clone())?;
+    let mut old = s.wallet.call("stake-v5-register", request.clone())?;
     attach_input_proofs(&mut old, &request)?;
     validate_prepared(&old)?;
     s.store.save_wallet_transaction(&old, "prepared")?;
@@ -299,7 +307,13 @@ fn direct_cli_syntax_and_decimal_stake_amounts_are_explicit() -> Result<()> {
         .stake_profile,
         5
     );
-    assert!(Arguments::parse(["--stake-topup", "1"].map(str::to_owned)).is_err());
+    assert!(Arguments::parse(["--stake-topup", "1"].map(str::to_owned)).is_ok());
+    assert!(
+        Arguments::parse(["--stake-profile", "v4", "--stake-withdraw"].map(str::to_owned))
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported")
+    );
     assert_eq!(stake::positive_token_amount("0.00000001")?, 1);
     assert!(stake::positive_token_amount("0").is_err());
     assert!(stake::positive_token_amount("92233720368.54775808").is_err());
@@ -320,10 +334,12 @@ fn direct_cli_syntax_and_decimal_stake_amounts_are_explicit() -> Result<()> {
         Arguments::parse(["--stake-withdraw"].map(str::to_owned))?.command,
         Command::StakeWithdraw
     );
-    assert_eq!(stake::token_amount("7000")?, 7000 * SCALE);
-    assert_eq!(stake::token_amount("7000.00000001")?, 7000 * SCALE + 1);
+    assert_eq!(stake::positive_token_amount("7000")?, 7000 * SCALE);
+    assert_eq!(
+        stake::positive_token_amount("7000.00000001")?,
+        7000 * SCALE + 1
+    );
     for invalid in [
-        "6999",
         "-7000",
         "7000.",
         "7000.000000001",
@@ -331,7 +347,7 @@ fn direct_cli_syntax_and_decimal_stake_amounts_are_explicit() -> Result<()> {
         "NaN",
         "18446744073709551615",
     ] {
-        assert!(stake::token_amount(invalid).is_err(), "{invalid}");
+        assert!(stake::positive_token_amount(invalid).is_err(), "{invalid}");
     }
     assert!(Arguments::parse(["--stake-deposit"].map(str::to_owned)).is_err());
     assert!(
@@ -508,8 +524,19 @@ fn explicit_receipt_balance_and_reclaim_survive_independent_stake_withdrawal() -
         .find(|r| r["utxoEntry"]["scriptPublicKey"]["scriptPublicKey"] == format!("20{node}ac"))
         .unwrap()
         .clone();
-    let request = json!({"node_key":node,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"stake":descriptor,"job_id":"42".repeat(32),"answer":{"round":0,"observed_at":2000000000,"values":[{"status":"ok","value_json":"123"}]},"funding_utxos":[funding],"fee_rate_milli":"100000","max_fee_sompi":"100000000"});
-    let mut prepared = s.wallet.call("attested-answer", request.clone())?;
+    let payload = [
+        b"ORAKEL-JOB-ANSWER\0v2\0".as_slice(),
+        &oracle_node::governance::network_id("kaspa-mainnet"),
+        &[0x42; 32],
+        hex::decode(&node)?.as_slice(),
+        &[0u8; 8],
+        b"synthetic fixture",
+    ]
+    .concat();
+    let request = json!({"node_key":node,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"stake":descriptor,"job_id":"42".repeat(32),"round":"0","payload_hex":hex::encode(payload),"funding_utxos":[funding],"fee_rate_milli":"100000","max_fee_sompi":"100000000"});
+    let key = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[0x31; 32])?;
+    let mut prepared = oracle_node::stake_v5::builder::build("stake-v5-attest", &request, &key)?;
+    prepared["stake_operation"] = json!("stake-v5-attest");
     attach_input_proofs(&mut prepared, &request)?;
     validate_prepared(&prepared)?;
     s.store.save_wallet_transaction(&prepared, "prepared")?;
@@ -629,5 +656,70 @@ fn symlink_or_publicly_readable_stake_lock_is_rejected_without_touching_wallet_s
         assert_eq!(std::fs::read(&target)?, b"preserve");
         assert!(s.store.wallet_transactions(None)?.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn unsupported_pending_stake_profiles_stop_without_unlocking_or_signing() -> Result<()> {
+    for payload in [
+        json!({"operation":"attested-register"}),
+        json!({"stake_state":{"protocol":4}}),
+        json!({"stake_state":{"protocol":"5"}}),
+        json!({"manifest":{"profile":"oracle-fifty-atomic/1"}}),
+        json!({"fifty_origin":{}}),
+    ] {
+        let s = setup(&[7000], Outcome::Accept)?;
+        let mut payload = payload;
+        payload["txid"] = json!("99".repeat(32));
+        payload["inputs"] = json!([{"txid":s.funding["outpoint"]["transactionId"],"index":0}]);
+        s.store.save_wallet_transaction(&payload, "prepared")?;
+        let rows = s.store.wallet_transactions(None)?;
+        let reservations = s.store.reserved_inputs()?;
+        let keyfile = std::fs::read(&s.wallet.path)?;
+        assert!(
+            deposit(&s, 7000)
+                .unwrap_err()
+                .to_string()
+                .contains("only V5")
+        );
+        assert_eq!(s.store.wallet_transactions(None)?, rows);
+        assert_eq!(s.store.reserved_inputs()?, reservations);
+        assert_eq!(std::fs::read(&s.wallet.path)?, keyfile);
+        assert!(s.rpc.sends.lock().unwrap().is_empty());
+        assert_eq!(*s.index.calls.lock().unwrap(), 0);
+    }
+    Ok(())
+}
+#[test]
+fn unsupported_wallet_operations_fail_before_opening_any_key_file() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let wallet = Wallet::new(&root.path().join("absent-wallet.json"));
+    for operation in [
+        "attested-register",
+        "attested-answer",
+        "attested-withdraw",
+        "attested-reclaim",
+        "job-create",
+        "job-refund",
+    ] {
+        assert!(
+            wallet
+                .call(operation, json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported wallet operation")
+        );
+    }
+    assert!(!wallet.path.exists());
+    Ok(())
+}
+#[test]
+fn current_v5_journal_names_do_not_imply_an_unsupported_active_stake_profile() -> Result<()> {
+    let mut s = setup(&[1], Outcome::Accept)?;
+    assert!(oracle_node::wallet::operator::ensure_v5_only(&s.config, &s.store).is_ok());
+    s.config.governance_registration = json!({"protocol":4});
+    assert!(oracle_node::wallet::operator::ensure_v5_only(&s.config, &s.store).is_err());
+    s.config.governance_registration = Value::Null;
+    assert_eq!(deposit(&s, 1)?["stake"]["protocol"], 5);
     Ok(())
 }

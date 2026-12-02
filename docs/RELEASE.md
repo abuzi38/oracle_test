@@ -1,9 +1,9 @@
-# Oracle Node 4 — 4.1.0-preview.1
+# Oracle Node 4 — 4.1.0-preview.2
 
-This preview adds the pinned `oracle-fifty-atomic/2` job profile and StakeV5.
-Existing V4 stakes and Fifty1 jobs remain supported. Software installation does
-not migrate funds or change an existing on-chain contract. New V5 wallet stake
-operations require explicit `--stake-profile v5`; new jobs select profile `/2`.
+This release supports only the pinned `oracle-fifty-atomic/2` job profile and
+StakeV5. V4 stake, Fifty1 and old paid-job execution are removed. Wallet stake
+operations default to V5; new manifests default to profile `/2`. Updating software
+does not migrate or refund existing funds. Existing V5 wallet identity, signature history and reservations remain intact.
 
 StakeV5 accepts any positive token amount and supports top-ups and partial or
 full withdrawal. Every amount change restarts maturity for the entire remaining

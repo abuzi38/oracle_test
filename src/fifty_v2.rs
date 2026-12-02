@@ -1,4 +1,4 @@
-//! New additive-stake job profile; legacy artifacts are never replaced.
+//! Current pinned additive-stake job profile and terminal-anchor recovery.
 use crate::fifty::{
     CALLER, ChainCell, FiftyAdapter, FundingInput, JOB, KAS, Origin, PreparedTransaction, Slot,
 };

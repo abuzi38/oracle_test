@@ -1,10 +1,7 @@
-#[path = "support/attested_job.rs"]
-mod attested_job;
 use anyhow::{Result, bail};
 use oracle_node::{
     chain::{Chain, Reorganization, rpc::Rpc},
     config::now,
-    storage::Store,
 };
 use serde_json::{Value, json};
 use std::{
@@ -288,55 +285,4 @@ fn reorg_proofs_and_confirmation_support_mass_bounded_transactions_above_old_cou
             .is_confirmed(&json!({"txid":hash(77),"transaction":{"outputs":vec![output;70]}}))
             .unwrap()
     );
-}
-
-#[test]
-fn transient_validation_rpc_preserves_cursor_and_the_same_accepted_job_is_discovered_on_retry() {
-    use oracle_node::chain::RetryableJobValidation;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    struct FlakyUtxos {
-        inner: Arc<Fixture>,
-        fail: AtomicBool,
-    }
-    impl Rpc for FlakyUtxos {
-        fn call(&self, method: &str, request: &Value) -> Result<Value> {
-            if method == "getUtxosByAddresses" && self.fail.swap(false, Ordering::SeqCst) {
-                bail!("synthetic temporary RPC outage");
-            }
-            self.inner.call(method, request)
-        }
-    }
-    let compiler = std::env::var_os("ORACLE_NODE_COMPILER")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/bin/silverc").into());
-    let time = now();
-    let (_manifest, job_body, id, entries) = attested_job::job(time, 22, &compiler).unwrap();
-    let a = hash(1);
-    let b = hash(2);
-    let mut body = block(&b, &a, true);
-    body["transactions"] = json!([job_body]);
-    let mut inner = fixture(
-        json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[b],"acceptedTransactionIds":[{"acceptingBlockHash":b,"acceptedTransactionIds":[id]}]}),
-        BTreeMap::from([(b.clone(), body)]),
-    );
-    Arc::get_mut(&mut inner).unwrap().utxos = json!({"entries":entries});
-    let rpc = Arc::new(FlakyUtxos {
-        inner,
-        fail: AtomicBool::new(true),
-    });
-    let store = Store::open(Path::new(":memory:"), None).unwrap();
-    store.set_cursor(&a).unwrap();
-    let before = store.recovery_snapshot().unwrap();
-    let mut chain = Chain::new(rpc, &compiler);
-    let scan = chain.scan_events(Some(&a)).unwrap();
-    let error = chain.validate_job(&scan.events[0]).unwrap_err();
-    assert!(error.downcast_ref::<RetryableJobValidation>().is_some());
-    assert_eq!(store.recovery_snapshot().unwrap(), before);
-    let scan = chain
-        .scan_events(store.get_cursor().unwrap().as_deref())
-        .unwrap();
-    let job = chain.validate_job(&scan.events[0]).unwrap();
-    store.apply_scan(&json!({"cursor":scan.cursor,"scan_anchors":scan.anchors,"scan_anchor_details":scan.details,"jobs":[job],"now":time})).unwrap();
-    assert_eq!(store.jobs().unwrap()[0]["job_id"], id);
-    assert_eq!(store.get_cursor().unwrap().as_deref(), Some(b.as_str()));
 }

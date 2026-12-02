@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, str::FromStr};
-pub const PROFILE: &str = "oracle-fifty-atomic/1";
-pub const PROFILE_V2: &str = "oracle-fifty-atomic/2";
+pub const PROFILE: &str = "oracle-fifty-atomic/2";
+pub const PROFILE_V2: &str = PROFILE;
 pub const SOURCE_POLICY: &str = "random-successful-source";
 pub fn validate(manifest: &Value) -> Result<()> {
     protocol::fields(
@@ -23,8 +23,7 @@ pub fn validate(manifest: &Value) -> Result<()> {
         &[],
     )?;
     ensure!(
-        (manifest["profile"] == PROFILE || manifest["profile"] == PROFILE_V2)
-            && manifest["network"] == "kaspa-mainnet",
+        manifest["profile"] == PROFILE && manifest["network"] == "kaspa-mainnet",
         "unsupported fifty profile/network"
     );
     ensure!(
@@ -61,8 +60,8 @@ pub fn make_manifest(settings: &Value, key: &str, nonce: &str) -> Result<Value> 
     protocol::fields(settings, &["name", "query_at", "sources"], &["profile"])?;
     let profile = settings
         .get("profile")
-        .unwrap_or(&Value::Null)
-        .as_str()
+        .map(|value| value.as_str().context("profile must be text"))
+        .transpose()?
         .unwrap_or(PROFILE);
     let manifest = json!({"profile":profile,"network":"kaspa-mainnet","name":settings["name"],"owner":key,"nonce":nonce,"query_at":settings["query_at"],"sources":settings["sources"],"source_policy":SOURCE_POLICY});
     validate(&manifest)?;
@@ -73,7 +72,7 @@ pub fn hash(manifest: &Value) -> Result<String> {
     Ok(hex::encode(Sha256::digest(protocol::canonical(manifest)?)))
 }
 /// Transport-only representation for the existing verified JSON extractor.
-/// Its legacy payment fields never become a fifty on-chain job or payment.
+/// Contains no payment, pledge, or monetary budget fields.
 pub fn legacy_collection_manifest(manifest: &Value) -> Result<Value> {
     validate(manifest)?;
     crate::job_builder::make_collection_manifest(

@@ -205,6 +205,7 @@ pub fn execute_with_reader(
         .contains(&operation),
         "unsupported stake-v5 command"
     );
+    super::operator::ensure_v5_only(config, store)?;
     let _lock = stake::operator_lock(wallet)?;
     chain.state()?;
     let identity = WalletState::new(wallet)?;

@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use argent_runtime::state;
 use kaspa_consensus_core::tx::{ScriptPublicKey, Transaction, UtxoEntry};
-use oracle_node::{governance as gov, wallet::Wallet};
+use oracle_node::{stake_v5 as gov, wallet::Wallet};
 use serde_json::{Value, json};
 
 fn token(key: [u8; 32], amount: u64, tag: u8) -> Result<Value> {
@@ -12,7 +12,7 @@ fn token(key: [u8; 32], amount: u64, tag: u8) -> Result<Value> {
     let entry = builder.covenant_utxo(
         gov::TOKEN_ACTOR,
         owned,
-        gov::REWARD,
+        gov::CARRIER,
         500_000_000,
         false,
         Some(oracle_node::chain::contracts::TOKEN_ID.parse()?),
@@ -58,26 +58,26 @@ fn production_stake_combines_two_and_three_inputs_and_preserves_change() -> Resu
     let info = wallet.init()?;
     let key = info["node_key"].as_str().unwrap();
     let node: [u8; 32] = hex::decode(key)?.try_into().unwrap();
-    let funding = json!({"outpoint":{"transactionId":"01".repeat(32),"index":0},"utxoEntry":{"amount":(10*gov::REWARD).to_string(),"scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")},"blockDaaScore":"500000000","isCoinbase":false}});
+    let funding = json!({"outpoint":{"transactionId":"01".repeat(32),"index":0},"utxoEntry":{"amount":(10*gov::CARRIER).to_string(),"scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")},"blockDaaScore":"500000000","isCoinbase":false}});
     for pieces in [vec![5000, 3000], vec![2000, 2500, 3500], vec![5000, 2000]] {
         let tokens = pieces
             .iter()
             .enumerate()
             .map(|(i, n)| token(node, n * 100_000_000, 20 + i as u8))
             .collect::<Result<Vec<_>>>()?;
-        let request = json!({"node_key":key,"network_id":hex::encode(gov::network_id("kaspa-mainnet")),"amount_raw":gov::MIN_STAKE.to_string(),"token_utxos":tokens,"funding_utxos":[funding.clone()],"fee_rate_milli":"1000","max_fee_sompi":"100000000"});
+        let request = json!({"node_key":key,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"amount_raw":gov::TIER_ATOMS.to_string(),"token_utxos":tokens,"funding_utxos":[funding.clone()],"fee_rate_milli":"1000","max_fee_sompi":"100000000"});
         let prepared = wallet
-            .call("attested-register", request)
+            .call("stake-v5-register", request)
             .with_context(|| format!("register fragments {pieces:?}"))?;
         let tx = check(&prepared)?;
         assert_eq!(tx.inputs.len(), pieces.len() + 1);
         assert_eq!(
             prepared["stake_state"]["amount_raw"],
-            gov::MIN_STAKE.to_string()
+            gov::TIER_ATOMS.to_string()
         );
-        assert_eq!(tx.outputs[1].value, pieces.len() as u64 * gov::REWARD);
+        assert_eq!(tx.outputs[1].value, pieces.len() as u64 * gov::CARRIER);
         let gate_hash = &tx.outputs[0].script_public_key.script()[2..34];
-        let locked = state! {amount:gov::MIN_STAKE as i64,owner:gate_hash.to_vec(),owner_scheme:3u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]};
+        let locked = state! {amount:gov::TIER_ATOMS as i64,owner:gate_hash.to_vec(),owner_scheme:3u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]};
         let arts = gov::artifacts()?;
         let builder = arts.builder()?;
         let expected = builder.covenant_utxo(
@@ -89,20 +89,20 @@ fn production_stake_combines_two_and_three_inputs_and_preserves_change() -> Resu
             Some(oracle_node::chain::contracts::TOKEN_ID.parse()?),
         )?;
         assert_eq!(tx.outputs[1].script_public_key, expected.script_public_key);
-        let change = pieces.iter().sum::<u64>() * 100_000_000 - gov::MIN_STAKE;
+        let change = pieces.iter().sum::<u64>() * 100_000_000 - gov::TIER_ATOMS;
         if change > 0 {
             let owned = state! {amount:change as i64,owner:node,owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]};
             let expected = builder.covenant_utxo(
                 gov::TOKEN_ACTOR,
                 owned,
-                gov::REWARD,
+                gov::CARRIER,
                 0,
                 false,
                 Some(oracle_node::chain::contracts::TOKEN_ID.parse()?),
             )?;
             assert_eq!(tx.outputs.len(), 4);
             assert_eq!(tx.outputs[2].script_public_key, expected.script_public_key);
-            assert_eq!(tx.outputs[2].value, gov::REWARD);
+            assert_eq!(tx.outputs[2].value, gov::CARRIER);
         } else {
             assert_eq!(tx.outputs.len(), 3);
         }
@@ -117,8 +117,8 @@ fn production_stake_combines_two_and_three_inputs_and_preserves_change() -> Resu
             .enumerate()
             .map(|(i, n)| token(node, n * 100_000_000, 30 + i as u8))
             .collect::<Result<Vec<_>>>()?;
-        let request = json!({"node_key":key,"network_id":hex::encode(gov::network_id("kaspa-mainnet")),"amount_raw":gov::MIN_STAKE.to_string(),"token_utxos":tokens,"funding_utxos":[funding.clone()],"fee_rate_milli":"1000","max_fee_sompi":"100000000"});
-        assert!(wallet.call("attested-register", request).is_err());
+        let request = json!({"node_key":key,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"amount_raw":gov::TIER_ATOMS.to_string(),"token_utxos":tokens,"funding_utxos":[funding.clone()],"fee_rate_milli":"1000","max_fee_sompi":"100000000"});
+        assert!(wallet.call("stake-v5-register", request).is_err());
     }
     Ok(())
 }

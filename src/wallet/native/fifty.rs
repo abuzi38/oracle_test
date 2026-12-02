@@ -235,7 +235,10 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
                 }
                 _ => return Err("fifty stake birth metadata missing".into()),
             };
-            if r.stake.state.contains_key("totalAtoms") {
+            if !r.stake.state.contains_key("totalAtoms") {
+                return Err("only V5 stake state is supported".into());
+            }
+            {
                 let st = &r.stake.state;
                 let amount = |name: &str| -> Result<u64> {
                     match st.get(name) {
@@ -254,7 +257,7 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
                     node: key.x_only_public_key().0.serialize(),
                     amount_atoms: amount("totalAtoms")?,
                     genesis_atoms: genesis,
-                    origin_author: crate::attested::Outpoint::from_native(r.stake_origin),
+                    origin_author: crate::covenant_common::Outpoint::from_native(r.stake_origin),
                     birth_daa: if stored == 0 {
                         r.stake.utxo.block_daa_score
                     } else {

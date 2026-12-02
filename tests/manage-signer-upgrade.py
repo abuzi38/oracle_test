@@ -52,9 +52,9 @@ def app_id(path, value):
         db.execute('PRAGMA application_id=' + str(value))
 
 
-for profile in (None, {'protocol': 4}, {'protocol': 5}):
+for profile in (None, {'protocol': 5}):
     case('retain current journals with profile ' + str(profile), profile)
-for profile in ({'protocol': 3}, {'protocol': 6}, {'protocol': '5'}, {}, []):
+for profile in ({'protocol': 4}, {'protocol': 3}, {'protocol': 6}, {'protocol': '5'}, {'protocol': 5.0}, {}, []):
     case('reject unsupported profile ' + str(profile), profile, False)
 case('v5 still rejects old populated worker journal', {'protocol': 5}, False,
      lambda r, c, w, s: app_id(w, 0))
@@ -70,4 +70,6 @@ case('v5 still rejects legacy registration field', {'protocol': 5}, False,
      lambda r, c, w, s: c.write_text(json.dumps({'database': str(w), 'registration': None, 'governance_registration': {'protocol': 5}})))
 case('v5 still rejects symlink configuration', {'protocol': 5}, False,
      lambda r, c, w, s: (c.rename(r / 'real-config.json'), c.symlink_to(r / 'real-config.json')))
-print('15 isolated signer update-guard checks passed; all fixture bytes preserved')
+case('wallet format metadata is not an active stake profile', None, True,
+     lambda r, c, w, s: (r / 'wallet.json').write_text(json.dumps({'protocol':4,'public_only':True})))
+print('17 isolated signer update-guard checks passed; all fixture bytes preserved')

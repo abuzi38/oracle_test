@@ -230,8 +230,10 @@ impl Config {
             ensure!(storage.is_object(), "storage must be an object");
         }
         ensure!(
-            v["governance_registration"].is_null() || v["governance_registration"].is_object(),
-            "governance_registration must be an object or null"
+            v["governance_registration"].is_null()
+                || v["governance_registration"].is_object()
+                    && v["governance_registration"]["protocol"] == 5,
+            "governance_registration must be a V5 stake descriptor or null"
         );
         if let Some(fifty) = v.get("fifty") {
             crate::protocol::fields(fifty, &[], &["enabled", "fee_sompi"])?;

@@ -168,7 +168,7 @@ fn root_operator_preserves_worker_files_and_root_signer_peer() -> Result<()> {
         let mut line = Vec::new();
         BufReader::new(stream.try_clone()?).read_until(b'\n', &mut line)?;
         ensure!(
-            serde_json::from_slice::<Value>(&line)?["operation"] == "attested-withdraw",
+            serde_json::from_slice::<Value>(&line)?["operation"] == "stake-v5-withdraw",
             "wrong fixture operation"
         );
         stream.write_all(b"{\"ok\":true,\"result\":{\"root_peer\":true}}\n")?;
@@ -183,7 +183,7 @@ fn root_operator_preserves_worker_files_and_root_signer_peer() -> Result<()> {
         let config = Config::load(&config_path)?;
         Wallet::new(&config.wallet).require_managed()?;
         ensure!(
-            Wallet::new(&config.wallet).call("attested-withdraw", json!({"synthetic":true}))?["root_peer"]
+            Wallet::new(&config.wallet).call("stake-v5-withdraw", json!({"synthetic":true}))?["root_peer"]
                 == true,
             "root peer not accepted"
         );

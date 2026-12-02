@@ -51,13 +51,4 @@ impl Chain {
         }
         Ok(result)
     }
-    pub fn check_job(&self, record: &Value) -> Result<()> {
-        hex32(&record["job_id"])?;
-        self.state()?;
-        self.utxos(
-            &self.contracts.job_programs(&record["manifest"])?,
-            text(&record["job_id"])?,
-        )?;
-        Ok(())
-    }
 }

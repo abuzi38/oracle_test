@@ -113,30 +113,6 @@ fn wallet_rpc_failure_keeps_cursor_and_all_state_then_recovers_without_signing()
     assert!(node.store.wallet_transactions(None)?.is_empty());
     Ok(())
 }
-#[test]
-fn reward_identity_failure_discards_candidate_cache_and_recovers_from_fresh_bytes() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let (mut node, rpc) = setup(root.path(), false)?;
-    let head = json!({"payment_id":hash(70),"job_txid":hash(70),"paid_keys":[],"closed":false,"utxo":{"outpoint":{"transactionId":hash(70),"index":3}}});
-    node.store.set_cursor(&hash(0))?;
-    node.store.apply_scan(&json!({"cursor":hash(1),"scan_anchors":[hash(1)],"accepted_txids":[hash(70)],"reward_updates":[{"payment_id":hash(70),"txid":hash(70),"anchor":hash(1),"previous":null,"next":head}]}))?;
-    let before = node.store.recovery_snapshot()?;
-    rpc.bad_body.store(true, Ordering::Relaxed);
-    let error = node.discover(now()).unwrap_err();
-    assert!(format!("{error:#}").contains("discovery phase: reward_tracking"));
-    assert!(
-        format!("{error:#}").contains("accepted payment transaction ID differs"),
-        "{error:#}"
-    );
-    assert_eq!(node.store.recovery_snapshot()?, before);
-    rpc.bad_body.store(false, Ordering::Relaxed);
-    assert_eq!(node.discover(now())?, 0);
-    assert_eq!(node.store.get_cursor()?, Some(hash(2)));
-    assert_eq!(node.store.reward_head(&hash(70))?, Some(head));
-    assert!(node.store.reward_claims()?.is_empty());
-    assert!(node.store.wallet_transactions(None)?.is_empty());
-    Ok(())
-}
 
 #[test]
 fn accepted_scan_refreshes_an_existing_wallet_observation_without_blocking_discovery() -> Result<()>

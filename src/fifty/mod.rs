@@ -1,4 +1,4 @@
-//! The immutable fifty-node profile. Pure builders: no keys, network or wallet IO.
+//! The pinned Fifty2 profile. Pure builders: no keys, network or wallet IO.
 use anyhow::{Context, Result, bail, ensure};
 use argent_artifact::Artifact;
 use argent_runtime::{
@@ -301,14 +301,10 @@ fn token_state(amount: i64, owner: Vec<u8>, scheme: u8) -> State {
 }
 fn stake_atoms(state: &State) -> Result<i64> {
     ensure!(
-        !(state.contains_key("lockedAtoms") && state.contains_key("totalAtoms")),
-        "ambiguous stake amount layout"
+        !state.contains_key("lockedAtoms"),
+        "unsupported legacy stake layout"
     );
-    if state.contains_key("totalAtoms") {
-        read(bytes(state, "totalAtoms")?)
-    } else {
-        int(state, "lockedAtoms")
-    }
+    read(bytes(state, "totalAtoms")?)
 }
 fn validate_stake_token(stake: &ChainCell, token: &ChainCell) -> Result<()> {
     ensure!(token.id()?.to_string() == TOKEN, "stake token id");
@@ -403,10 +399,6 @@ use smt::{NodeTree, record_leaf};
 
 /// Select only an exact pinned script/state match; state hints alone never select a program.
 pub fn adapter_for_cell(cell: &ChainCell) -> Result<FiftyAdapter> {
-    let legacy = FiftyAdapter::embedded()?;
-    if legacy.validate_cell(cell).is_ok() {
-        return Ok(legacy);
-    }
     let current = crate::fifty_v2::embedded()?;
     current.validate_cell(cell)?;
     Ok(current)

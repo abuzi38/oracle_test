@@ -306,40 +306,4 @@ impl Chain {
             || out.anchors.len() == self.limits.max_anchors_per_scan;
         Ok(out)
     }
-    pub fn validate_job(&mut self, candidate: &Value) -> Result<Value> {
-        let id = hex32(&candidate["txid"])?;
-        let origin = self
-            .origins
-            .remove(id)
-            .context("job lacks trusted acceptance origin")?;
-        ensure!(
-            origin["anchor"] == candidate["accepting_block"],
-            "job acceptance origin differs"
-        );
-        let manifest =
-            protocol::decode_job(&hex::decode(text(&candidate["transaction"]["payload"])?)?)?;
-        // Unsupported profiles are deterministic payload errors. Once this
-        // deployed profile is valid, compiler/process/provenance failures are
-        // infrastructure failures and cannot authorize skipping an accepted job.
-        ensure!(
-            manifest["v"] == 2 && manifest["net"] == self.network,
-            "unsupported deployed job profile"
-        );
-        ensure!(
-            manifest["pledge"]
-                == json!({"profile":PROFILE,"token_id":TOKEN_ID,"decimals":8,"extension":"00".repeat(32)}),
-            "unsupported deployed token profile"
-        );
-        let programs = self
-            .contracts
-            .job_programs(&manifest)
-            .context(RetryableJobValidation)?;
-        if manifest["payment"].is_object() {
-            crate::governance::genesis_head(&manifest, id, &candidate["transaction"])?;
-        }
-        self.utxos(&programs, id)?;
-        Ok(
-            json!({"job_id":id,"manifest":manifest,"discovered_txid":id,"discovered_anchor":origin["anchor"]}),
-        )
-    }
 }

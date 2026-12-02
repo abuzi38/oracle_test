@@ -1,7 +1,5 @@
 #[cfg(test)]
 extern crate self as oracle_node;
-pub mod attested;
-pub mod attested_consumer;
 pub mod chain;
 pub mod cli;
 pub mod config;
@@ -23,3 +21,5 @@ pub mod fifty;
 
 pub mod fifty_v2;
 pub mod stake_v5;
+
+pub mod covenant_common;

@@ -26,7 +26,6 @@ pub enum Command {
     Submit(PathBuf),
     JobBuilder(PathBuf),
     FiftyBuilder(PathBuf),
-    JobPayment(String),
     Contracts,
     ContractSource(String),
 }
@@ -48,7 +47,7 @@ impl Arguments {
             command: Command::Run,
             observe: false,
             ticks: None,
-            stake_profile: 4,
+            stake_profile: 5,
         };
         let mut seen = BTreeSet::new();
         while let Some(option) = args.next() {
@@ -94,15 +93,14 @@ impl Arguments {
                         .context("SOLUNI504E withdrawal amount required")?,
                 )),
                 "--stake-profile" => {
-                    result.stake_profile = match args
-                        .next()
-                        .context("stake profile v4 or v5 required")?
-                        .as_str()
-                    {
-                        "v4" => 4,
-                        "v5" => 5,
-                        _ => bail!("stake profile must be v4 or v5"),
-                    };
+                    result.stake_profile =
+                        match args.next().context("stake profile v5 required")?.as_str() {
+                            "v4" => bail!(
+                                "V4 stake is unsupported; V5 is the only supported stake profile"
+                            ),
+                            "v5" => 5,
+                            _ => bail!("only stake profile v5 is supported"),
+                        };
                     None
                 }
                 "--prepare-request" => Some(Command::Prepare(
@@ -117,9 +115,9 @@ impl Arguments {
                 "--job-builder" => Some(Command::JobBuilder(
                     args.next().context("JSON input path required")?.into(),
                 )),
-                "--job-payment" => Some(Command::JobPayment(
-                    args.next().context("job genesis transaction ID required")?,
-                )),
+                "--job-payment" => {
+                    bail!("legacy job payments are unsupported; only Fifty2 jobs are supported")
+                }
                 "--config" => {
                     result.config = args.next().context("configuration path required")?.into();
                     None
@@ -152,7 +150,7 @@ impl Arguments {
             "--observe, --once and --ticks are daemon options"
         );
         ensure!(
-            result.stake_profile == 4
+            !seen.contains("--stake-profile")
                 || matches!(
                     result.command,
                     Command::StakeDeposit(_)
@@ -161,13 +159,6 @@ impl Arguments {
                         | Command::StakeWithdraw
                 ),
             "--stake-profile v5 is only for explicit stake commands"
-        );
-        ensure!(
-            !matches!(
-                result.command,
-                Command::StakeTopup(_) | Command::StakeWithdrawPartial(_)
-            ) || result.stake_profile == 5,
-            "installments require explicit --stake-profile v5"
         );
         Ok(result)
     }
@@ -189,14 +180,13 @@ Commands:
   --receipt-reclaim TXID:INDEX  Explicitly return one receipt carrier; spends answer proof
   --stake-deposit AMOUNT   Deposit SOLUNI504E stake; submit once, without request files
   --stake-withdraw         Return the current stake; submit once, without request files
-  --stake-profile v4|v5    Explicit stake profile; default v4, never migrates funds
-  --stake-topup AMOUNT     Add tokens to v5 stake; requires --stake-profile v5
-  --stake-withdraw-amount AMOUNT  Reduce v5 stake; requires --stake-profile v5
+  --stake-profile v5       Optional alias; V5 is the only supported stake profile
+  --stake-topup AMOUNT     Add tokens to v5 stake; V5 is the default profile
+  --stake-withdraw-amount AMOUNT  Reduce v5 stake; V5 is the default profile
   --prepare-request FILE   Prepare and store an operator transaction
   --submit-prepared FILE   Validate and submit an exact stored transaction
   --fifty-builder FILE     Build/validate an atomic fifty-answer job offline
   --job-builder FILE       Build/validate a job without opening the node wallet
-  --job-payment TXID       Read the canonical payment state of a discovered job
   --contracts              List the embedded contracts and source hashes
   --contract-source ID     Print an embedded contract source
   --observe                Discover/store only, without wallet or submission

@@ -69,23 +69,7 @@ fn semantic(request: &Value) -> Result<Option<(String, String)>> {
             )?,
         )));
     }
-    if operation == "attested-reclaim" {
-        let node: [u8; 32] = hex::decode(text(&request["node_key"])?)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid reclaim node"))?;
-        crate::attested::builder::validate_reclaim(request, node)?;
-        let (stake, state) = crate::attested::builder::reclaim_state(request, node)?;
-        let point = &request["receipt"]["utxo"]["outpoint"];
-        return Ok(Some((
-            format!(
-                "attested-reclaim:{}:{}:{}",
-                text(&point["transactionId"])?,
-                uint(&point["index"])?,
-                text(&request["node_key"])?
-            ),
-            hash(&serde_json::json!({"stake":stake,"state":state}))?,
-        )));
-    }
+
     if operation == "fifty-activate" {
         let mut r: crate::fifty::ActivationRequest =
             serde_json::from_value(request["activation"].clone())?;
@@ -130,23 +114,7 @@ fn semantic(request: &Value) -> Result<Option<(String, String)>> {
         let statement = serde_json::json!({"value":hex::encode(value),"stake_origin":origin,"node":request["node_key"]});
         return Ok(Some((key, hash(&statement)?)));
     }
-    if operation != "attested-answer" {
-        return Ok(None);
-    }
-    let answer = &request["answer"];
-    let stake = &request["stake"];
-    let key = format!(
-        "attested-answer:{}:{}:{}:{}",
-        text(&request["network_id"])?,
-        text(&request["job_id"])?,
-        uint(&answer["round"])?,
-        text(&request["node_key"])?
-    );
-    // The canonical origin identifies the immutable stake. Current Gate/Token
-    // outpoints and the first-transition birth field may change after delivery;
-    // they must never permit a second independent statement for this job.
-    let value = serde_json::json!({"answer":answer,"network":request["network_id"],"node":request["node_key"],"stake_protocol":stake["protocol"],"stake_node":stake["node_key"],"stake_network":stake["network_id"],"stake_amount":stake["amount_raw"],"stake_author":stake["genesis_author"],"stake_id":stake["gate"]["utxoEntry"]["covenantId"]});
-    Ok(Some((key, hash(&value)?)))
+    Ok(None)
 }
 /// Reorg repair is confined to the first, uninitialized Gate. Both transactions
 /// consume the identical ordered inputs, so they cannot both become accepted.
@@ -254,33 +222,7 @@ fn first_birth_repair(request: &Value, prepared: &Value) -> Result<bool> {
         }
         return Ok(true);
     }
-    if request["stake"]["birth_daa"] != "0" || prepared["envelope"]["stake"]["gate_birth_daa"] != 0
-    {
-        return Ok(false);
-    }
-    let gate = &request["stake"]["gate"];
-    let token = &request["stake"]["token"];
-    let gate_daa = uint(&gate["utxoEntry"]["blockDaaScore"])?;
-    if gate_daa == 0
-        || uint(&token["utxoEntry"]["blockDaaScore"])? != gate_daa
-        || uint(&prepared["input_utxos"][0]["utxoEntry"]["blockDaaScore"])? == gate_daa
-    {
-        return Ok(false);
-    }
-    let mut points = vec![&gate["outpoint"], &token["outpoint"]];
-    let funding = request["funding_utxos"]
-        .as_array()
-        .context("answer funding required")?;
-    points.extend(funding.iter().map(|u| &u["outpoint"]));
-    let old = prepared["inputs"]
-        .as_array()
-        .context("frozen input identities required")?;
-    if points.len() != old.len() {
-        return Ok(false);
-    }
-    Ok(points.iter().zip(old).all(|(point, old)| {
-        point["transactionId"] == old["txid"] && point["index"] == old["index"]
-    }))
+    Ok(false)
 }
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
@@ -289,7 +231,7 @@ impl Journal {
         let populated:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')",[],|row|row.get(0))?;
         ensure!(
             application == 0x4f535134 || (application == 0 && !populated),
-            "signer_attested_v4_database_required_keep_previous_journal"
+            "compatible_signer_journal_required_keep_existing_history"
         );
         db.execute_batch("PRAGMA application_id=1330860340;")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -297,6 +239,9 @@ impl Journal {
         Ok(Self(db))
     }
     pub fn existing(&self, request: &Value) -> Result<Option<Value>> {
+        super::policy::authorize(0, 0, text(&request["operation"])?)?;
+        // Service::request authenticates the pinned V5/Fifty2 job before this
+        // cache lookup. Journal independently denies removed operations here.
         let exact = self
             .0
             .query_row(
@@ -315,7 +260,7 @@ impl Journal {
                 // Explicit owner reclaim may reprice the same financial
                 // inputs. The intent hash excludes only fee policy fields;
                 // receipt identity/state and every funding proof remain bound.
-                if matches!(text(&request["operation"])?,"attested-reclaim"|"stake-v5-reclaim") && old_intent==intent(request)? { return Ok(None); }
+                if matches!(text(&request["operation"])?,"stake-v5-reclaim") && old_intent==intent(request)? { return Ok(None); }
                 // A competitor may consume the previous job head while leaving
                 // this node's stake, receipt and funding live. The request policy
                 // already proves the replacement canonical head through RPC.
@@ -665,100 +610,25 @@ mod tests {
         );
         Ok(())
     }
-    fn request() -> Value {
-        json!({"operation":"attested-answer","network_id":"network","job_id":"job","node_key":"node","answer":{"round":0,"observed_at":1,"values":["1.000"]},"stake":{"protocol":4,"node_key":"node","network_id":"network","amount_raw":"700000000000","birth_daa":"0","genesis_author":{"transactionId":"origin","index":0},"gate":{"utxoEntry":{"covenantId":"stake-id"}}},"funding_utxos":["a"],"fee_rate_milli":"1000"})
-    }
     #[test]
-    fn exact_frozen_reply_and_changed_head_replay_without_equivocation() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("journal");
+    fn legacy_cached_response_is_preserved_but_never_returned() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("signer-attested-v4.sqlite3");
         let mut journal = Journal::open(&path)?;
-        let original = request();
+        let request = json!({"operation":"attested-answer","node_key":"historical"});
         let prepared =
-            json!({"inputs":[{"txid":"a","index":0}],"transaction":{"payload":"original"}});
-        journal.record(&original, &prepared)?;
-        drop(journal);
-        let journal = Journal::open(&path)?;
-        assert_eq!(journal.existing(&original)?, Some(prepared.clone()));
-        let mut changed = original.clone();
-        changed["funding_utxos"] = json!(["b"]);
-        changed["stake"]["birth_daa"] = json!("123");
-        changed["stake"]["gate"]["outpoint"] = json!({"transactionId":"new-head","index":0});
-        assert_eq!(journal.existing(&changed)?, Some(prepared));
-        changed["answer"]["values"] = json!(["1.001"]);
-        assert!(journal.existing(&changed).is_err());
-        let mut wrong_stake = original;
-        wrong_stake["stake"]["genesis_author"]["transactionId"] = json!("other");
-        assert!(journal.existing(&wrong_stake).is_err());
-        Ok(())
-    }
-    #[test]
-    fn interrupted_commit_releases_no_signature_or_semantic_pin() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("journal");
-        let mut journal = Journal::open(&path)?;
-        let r = request();
-        let prepared =
-            json!({"inputs":[{"txid":"a","index":0}],"transaction":{"payload":"not-released"}});
-        journal.0.execute_batch("CREATE TRIGGER interrupt_commit BEFORE INSERT ON signer_responses BEGIN SELECT RAISE(ABORT,'synthetic crash'); END;")?;
-        assert!(journal.record(&r, &prepared).is_err());
-        drop(journal);
-        let journal = Journal::open(&path)?;
-        assert!(journal.existing(&r)?.is_none());
+            json!({"txid":"11".repeat(32),"inputs":[{"txid":"22".repeat(32),"index":0}]});
+        // Recreate a historical committed cache entry, without authorizing signing.
+        journal.record(&request, &prepared)?;
+        assert!(journal.existing(&request).is_err());
+        let db = Connection::open(path)?;
+        let count: i64 = db.query_row("SELECT count(*) FROM signer_responses", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
         assert_eq!(
-            journal
-                .0
-                .query_row("SELECT count(*) FROM signer_inputs", [], |row| row
-                    .get::<_, i64>(0))?,
-            0
+            db.query_row("SELECT count(*) FROM signer_inputs", [], |r| r
+                .get::<_, i64>(0))?,
+            1
         );
-        Ok(())
-    }
-    #[test]
-    fn input_audit_is_not_a_permanent_reservation_and_manual_amount_can_change() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let mut journal = Journal::open(&temp.path().join("journal"))?;
-        let prepared = json!({"inputs":[{"txid":"a","index":0}]});
-        journal.record(
-            &json!({"operation":"attested-register","amount_raw":"7000"}),
-            &prepared,
-        )?;
-        journal.record(
-            &json!({"operation":"attested-register","amount_raw":"14000"}),
-            &prepared,
-        )?;
-        Ok(())
-    }
-    #[test]
-    fn reorg_can_repair_only_first_birth_with_exactly_the_same_financial_inputs() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let mut journal = Journal::open(&temp.path().join("journal"))?;
-        let mut r = request();
-        r["stake"]["gate"]["outpoint"] = json!({"transactionId":"gate","index":0});
-        r["stake"]["gate"]["utxoEntry"]["blockDaaScore"] = json!("100");
-        r["stake"]["token"] = json!({"outpoint":{"transactionId":"gate","index":1},"utxoEntry":{"blockDaaScore":"100"}});
-        r["funding_utxos"] = json!([{"outpoint":{"transactionId":"fee","index":0}}]);
-        let prepared = json!({"inputs":[{"txid":"gate","index":0},{"txid":"gate","index":1},{"txid":"fee","index":0}],"input_utxos":[r["stake"]["gate"],r["stake"]["token"],r["funding_utxos"][0]],"envelope":{"stake":{"gate_birth_daa":0,"origin_daa":100}},"transaction":{"payload":"first-origin100"}});
-        journal.record(&r, &prepared)?;
-        let mut fee_only = r.clone();
-        fee_only["fee_rate_milli"] = json!("2000");
-        assert_eq!(journal.existing(&fee_only)?, Some(prepared.clone()));
-        let mut repair = r.clone();
-        repair["stake"]["gate"]["utxoEntry"]["blockDaaScore"] = json!("101");
-        repair["stake"]["token"]["utxoEntry"]["blockDaaScore"] = json!("101");
-        assert!(journal.existing(&repair)?.is_none());
-        let mut changed = repair.clone();
-        changed["funding_utxos"][0]["outpoint"]["transactionId"] = json!("different-funding");
-        assert_eq!(journal.existing(&changed)?, Some(prepared.clone()));
-        let mut changed = repair.clone();
-        changed["stake"]["gate"]["outpoint"]["transactionId"] = json!("new-head");
-        assert_eq!(journal.existing(&changed)?, Some(prepared.clone()));
-        let mut changed = repair.clone();
-        changed["stake"]["birth_daa"] = json!("101");
-        assert_eq!(journal.existing(&changed)?, Some(prepared.clone()));
-        let mut changed = repair;
-        changed["stake"]["token"]["utxoEntry"]["blockDaaScore"] = json!("100");
-        assert_eq!(journal.existing(&changed)?, Some(prepared));
         Ok(())
     }
     #[test]

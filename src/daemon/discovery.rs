@@ -39,53 +39,23 @@ impl Daemon {
                 return Err(error.context("discovery phase: accepted_chain"));
             }
         };
-        let mut jobs = vec![];
-        for event in &scan.events {
-            if event["transaction"]["payload"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("4f4a4f4202"))
-            {
-                match self.chain.validate_job(event) {
-                    Ok(record) => {
-                        let t = &record["manifest"]["time"];
-                        let deadline = t["deadline"].as_u64().unwrap_or(uint(&t["step"])?.min(120));
-                        if time <= uint(&t["end"])? + deadline {
-                            jobs.push(record)
-                        }
-                    }
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::chain::RetryableJobValidation>()
-                            .is_some() =>
-                    {
-                        return Err(error.context("discovery phase: job_validation"));
-                    }
-                    Err(_) => crate::logging::event("invalid_job_skipped"),
-                }
-            }
-        }
+        let jobs: Vec<Value> = vec![];
         let fifty_updates = self
             .chain
             .fifty_updates(&self.store, &scan.events)
             .context("discovery phase: fifty_tracking")?;
-        let reward_spends = self
-            .chain
-            .reward_spends(&self.store, &scan.events)
-            .context("discovery phase: reward_tracking")?;
-        let reward_updates = self
-            .chain
-            .reward_updates(&self.store, &scan.events, &jobs)
-            .context("discovery phase: reward_tracking")?;
+        let reward_spends: Vec<Value> = vec![];
+        let reward_updates: Vec<Value> = vec![];
         let deltas = if let Some(w) = &self.wallet_state {
             w.deltas(&self.chain, &self.store, &scan.events)
                 .context("discovery phase: wallet_delta")?
         } else {
             json!({"upserts":[],"spent":[],"hints":[],"local_effect":false})
         };
-        let before = uint(&self.store.counts().context("discovery phase: commit")?["jobs"])?;
+        let before = uint(&self.store.counts().context("discovery phase: commit")?["fifty_jobs"])?;
         let accepted: Vec<_> = scan.events.iter().map(|e| e["txid"].clone()).collect();
         self.store.apply_scan(&json!({"cursor":scan.cursor,"jobs":jobs,"fifty_updates":fifty_updates,"fifty_events":scan.events,"reward_updates":reward_updates,"reward_spends":reward_spends,"wallet_upserts":deltas["upserts"],"wallet_spent":deltas["spent"],"accepted_txids":accepted,"scan_anchors":scan.anchors,"scan_anchor_details":scan.details,"local_effect":deltas["local_effect"],"wallet_hints":deltas["hints"],"now":time})).context("discovery phase: commit")?;
-        let after = uint(&self.store.counts().context("discovery phase: commit")?["jobs"])?;
+        let after = uint(&self.store.counts().context("discovery phase: commit")?["fifty_jobs"])?;
         self.discovery_more = scan.more;
         self.discovery_healthy = true;
         Ok(after.saturating_sub(before) as usize)

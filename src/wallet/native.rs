@@ -341,18 +341,6 @@ pub(crate) fn run_with_key(r: &Value, k: &Keypair) -> Result<Value> {
                     e.to_string().into()
                 }
             }),
-        "attested-register" | "attested-answer" | "attested-claim" | "attested-withdraw"
-        | "attested-reclaim" => crate::attested::builder::build(txt(&r["operation"])?, r, k)
-            .map_err(|e| {
-                if e.downcast_ref::<crate::wallet::InsufficientFunding>()
-                    .is_some()
-                {
-                    Box::new(crate::wallet::InsufficientFunding) as Box<dyn std::error::Error>
-                } else {
-                    e.to_string().into()
-                }
-            }),
-        "job-create" | "job-refund" => job_builder::build(r, k),
         "fifty-admit" | "fifty-receipt" | "fifty-activate" => fifty::build(r, k),
         _ => Err("unsupported wallet operation".into()),
     }
@@ -360,8 +348,6 @@ pub(crate) fn run_with_key(r: &Value, k: &Keypair) -> Result<Value> {
 
 #[path = "native/fifty.rs"]
 pub(crate) mod fifty;
-#[path = "native/job_builder.rs"]
-mod job_builder;
 #[path = "native/transfer.rs"]
 mod transfer;
 

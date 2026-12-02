@@ -96,7 +96,7 @@ fn extract_validated_bytes(
     target: u64,
     collection: bool,
 ) -> Result<Value> {
-    if collection {
+    if collection || j["profile"] == "oracle-http-collection/1" {
         validate_collection(j)?;
     } else {
         validate(j)?;

@@ -34,3 +34,16 @@ fn unsafe_sources_unknown_controls_and_duplicates_fail() -> anyhow::Result<()> {
     assert!(make_manifest(&settings(), KEY, &"00".repeat(32)).is_err());
     Ok(())
 }
+
+#[test]
+fn legacy_fifty1_is_not_a_supported_manifest() -> anyhow::Result<()> {
+    let manifest = make_manifest(&settings(), KEY, &"22".repeat(32))?;
+    assert_eq!(manifest["profile"], "oracle-fifty-atomic/2");
+    let mut legacy = manifest.clone();
+    legacy["profile"] = json!("oracle-fifty-atomic/1");
+    assert!(validate(&legacy).is_err());
+    let mut request = settings();
+    request["profile"] = json!("oracle-fifty-atomic/1");
+    assert!(make_manifest(&request, KEY, &"22".repeat(32)).is_err());
+    Ok(())
+}

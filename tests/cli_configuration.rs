@@ -31,9 +31,11 @@ fn command_parser_keeps_process_controls_explicit() {
             .command,
         Command::JobBuilder("/tmp/request.json".into())
     );
-    assert_eq!(
-        args(&["--job-payment", &"01".repeat(32)]).unwrap().command,
-        Command::JobPayment("01".repeat(32))
+    assert!(
+        args(&["--job-payment", &"01".repeat(32)])
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported")
     );
     for invalid in [
         vec!["--ticks", "0"],

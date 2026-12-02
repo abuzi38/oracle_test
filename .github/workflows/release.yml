@@ -46,23 +46,6 @@ jobs:
           package = tomllib.loads((root / 'Cargo.toml').read_text())['package']
           assert package['version'].startswith('4.'), 'Only Node4 may use this release pipeline'
           assert package['rust-version'] == '1.94.0'
-          provenance = json.loads((root / 'contracts/fifty/source-provenance.json').read_text())
-          assert provenance['compiler'] == {
-              'repository': 'https://github.com/argent-lang/argent',
-              'revision': '9a9f4b107116d0b259fae629f200fa3b663e7e9d',
-              'silverscript_revision': '3ed973335b59269293564805cc2c58a14595ec03',
-              'kaspa_revision': 'a41a333b08848f41bf737b72592e463a6011b8ac',
-          }
-          for name, proof in provenance['files'].items():
-              path = root / 'contracts/fifty' / name
-              # Upstream also inventories its lab/docs, which are not shipped here.
-              if name.startswith(('contracts/', 'artifacts/', 'vendor/')):
-                  assert path.is_file(), str(path)
-                  data = path.read_bytes()
-                  assert len(data) == proof['bytes']
-                  assert hashlib.sha256(data).hexdigest() == proof['sha256'], str(path)
-          for name in ('oracle_fifty.ag', 'job_pledge.ag', 'fifty_consumer.ag', 'closed_reader.ag'):
-              assert (root / 'contracts/fifty/contracts' / name).is_file()
       - name: Additive stake and Fifty2 pinned artifacts
         shell: python
         run: |
@@ -115,13 +98,14 @@ jobs:
       - name: Repeat scheduling and failure isolation
         run: |
           for iteration in 1 2 3; do
-            cargo +1.94.0 test --locked --lib daemon::tests
+            cargo +1.94.0 test --locked --test daemon_scan_events
             cargo +1.94.0 test --locked --lib http::
           done
       - name: Release executable and packages
         run: |
           cargo +1.94.0 build --locked --release --bins
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python3 tests/v5-only-release.py target/release/oracle-node
           sh tools/package.sh "$RUNNER_TEMP/oracle-release"
           sh tools/check-package.sh "$RUNNER_TEMP/oracle-release"
       - name: Privileged installer paths in isolated fixtures

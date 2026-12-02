@@ -40,8 +40,6 @@ impl FiftyWorker {
                         let worker = (|| -> Result<Executor> {
                             Ok(Executor {
                                 store: Store::open(&config.database, config.storage.clone())?,
-                                rewards: rewards::Rewards::new(&config, false)?
-                                    .context("Fifty wallet unavailable")?,
                                 wallet: Wallet::new(&config.wallet),
                                 identity: WalletState::new(&Wallet::new(&config.wallet))?,
                                 http: HttpWorker::with_limits(
@@ -120,7 +118,6 @@ struct Executor {
     config: Config,
     wallet: Wallet,
     identity: WalletState,
-    rewards: rewards::Rewards,
     http: HttpWorker,
     token: Cancellation,
     after: Option<String>,
@@ -141,6 +138,7 @@ impl Executor {
         result
     }
     fn advance(&mut self) -> Result<()> {
+        wallet_reconcile::reconcile(&self.store, &self.chain)?;
         self.chain.state()?;
         // Retry frozen bytes before spending any further stake/funding cells.
         for row in self.store.fifty_transactions()? {
@@ -151,6 +149,10 @@ impl Executor {
                 continue;
             }
             let payload = &row["payload"];
+            if !self.store.fifty_payload_supported(payload) {
+                crate::logging::event("unsupported_legacy_fifty_outbox_preserved");
+                continue;
+            }
             let id = text(&row["txid"])?;
             ensure!(
                 uint(&payload["fee_sompi"])? <= self.config.max_fee_sompi,
@@ -190,6 +192,9 @@ impl Executor {
         for row in jobs {
             if self.token.is_cancelled() {
                 return Ok(());
+            }
+            if row["record"]["manifest"]["profile"] != crate::fifty_manifest::PROFILE_V2 {
+                continue;
             }
             if row["status"] != "ready" || self.cooldown.contains_key(text(&row["job_id"])?) {
                 continue;
@@ -402,7 +407,7 @@ impl Executor {
     /// exclusive inputs. All variants stay archived; no APIs or new funding.
     fn prepare_fifty_retry(&self, row: &Value) -> Result<Value> {
         let frozen = &row["payload"];
-        let fresh = reconcile::refresh_report_inputs(&self.chain, frozen)?;
+        let fresh = input_refresh::refresh_report_inputs(&self.chain, frozen)?;
         if fresh["input_utxos"] == frozen["input_utxos"] {
             return Ok(row.clone());
         }
@@ -565,47 +570,23 @@ impl Executor {
         Ok(())
     }
     fn stake(&self, job: &ChainCell) -> Result<(ChainCell, ChainCell, TransactionOutpoint)> {
-        if crate::fifty_v2::embedded()?.validate_job(job).is_ok() {
-            let mut rows = crate::wallet::stake::live_v5_stakes(
-                &self.chain,
-                &self.config,
-                &self.store,
-                &self.identity.node_key,
-            )?;
-            ensure!(
-                rows.len() == 1,
-                "exactly one canonical V5 stake required for automatic Fifty2 execution"
-            );
-            let descriptor = rows.remove(0);
-            let state = crate::stake_v5::builder::stake_from_descriptor(&descriptor)?;
-            ensure!(
-                state.amount_atoms >= crate::stake_v5::TIER_ATOMS,
-                "V5 stake has no full voting tier"
-            );
-            let (outpoint, utxo) = crate::wallet::native::entry(&descriptor["gate"])
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let stake = ChainCell {
-                actor: STAKE.into(),
-                state: state.to_state()?,
-                outpoint,
-                utxo,
-            };
-            let (outpoint, utxo) = crate::wallet::native::entry(&descriptor["token"])
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            let artifacts = crate::stake_v5::artifacts()?;
-            let token = ChainCell {
-                actor: TOKEN_ACTOR.into(),
-                state: crate::stake_v5::builder::locked_token_state(&artifacts.builder()?, &state)?,
-                outpoint,
-                utxo,
-            };
-            return Ok((stake, token, state.origin_author.native()?));
-        }
-        let descriptor = self
-            .rewards
-            .current_stake(&self.chain, &self.store)?
-            .context("no canonical wallet stake")?;
-        let state = crate::attested::builder::stake_from_descriptor(&descriptor)?;
+        crate::fifty_v2::embedded()?.validate_job(job)?;
+        let mut rows = crate::wallet::stake::live_v5_stakes(
+            &self.chain,
+            &self.config,
+            &self.store,
+            &self.identity.node_key,
+        )?;
+        ensure!(
+            rows.len() == 1,
+            "exactly one canonical V5 stake required for automatic Fifty2 execution"
+        );
+        let descriptor = rows.remove(0);
+        let state = crate::stake_v5::builder::stake_from_descriptor(&descriptor)?;
+        ensure!(
+            state.amount_atoms >= crate::stake_v5::TIER_ATOMS,
+            "V5 stake has no full voting tier"
+        );
         let (outpoint, utxo) = crate::wallet::native::entry(&descriptor["gate"])
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let stake = ChainCell {
@@ -616,16 +597,14 @@ impl Executor {
         };
         let (outpoint, utxo) = crate::wallet::native::entry(&descriptor["token"])
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let artifacts = crate::attested::artifacts()?;
-        let builder = artifacts.builder()?;
+        let artifacts = crate::stake_v5::artifacts()?;
         let token = ChainCell {
             actor: TOKEN_ACTOR.into(),
-            state: crate::attested::builder::locked_token_state(&builder, &state)?,
+            state: crate::stake_v5::builder::locked_token_state(&artifacts.builder()?, &state)?,
             outpoint,
             utxo,
         };
-        let origin = state.origin_author.native()?;
-        Ok((stake, token, origin))
+        Ok((stake, token, state.origin_author.native()?))
     }
     fn receipt(&self, job: &ChainCell, value: &[u8; 41]) -> Result<Option<ChainCell>> {
         use sha2::{Digest, Sha256};
@@ -715,8 +694,6 @@ impl Executor {
         Ok((primary, selected))
     }
 }
-#[cfg(test)]
-use crate::fifty::FiftyAdapter;
 #[cfg(test)]
 #[path = "fifty_tests.rs"]
 mod tests;

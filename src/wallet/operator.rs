@@ -191,56 +191,6 @@ pub fn validate_request(
                 );
             }
         }
-        "attested-register" | "attested-answer" | "attested-withdraw" | "attested-claim"
-        | "attested-reclaim" => {
-            crate::attested::artifacts()?;
-            ensure!(
-                request.get("redeem_script_hex").is_none() && request.get("answer_hash").is_none(),
-                "attested programs are reconstructed internally"
-            );
-            if operation == "attested-register" {
-                ensure!(
-                    crate::protocol::money(&request["amount_raw"])? >= crate::attested::MIN_STAKE,
-                    "stake amount below minimum"
-                );
-            }
-            if operation == "attested-reclaim" {
-                crate::attested::builder::validate_reclaim(
-                    request,
-                    hex::decode(node_key)?
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid node key"))?,
-                )?;
-            }
-
-            ensure!(
-                request["network_id"]
-                    == hex::encode(crate::governance::network_id("kaspa-mainnet")),
-                "attested network differs"
-            );
-            if ["attested-answer", "attested-claim", "attested-withdraw"].contains(&operation) {
-                let stake = crate::attested::builder::stake_from_descriptor(&request["stake"])?;
-                ensure!(
-                    hex::encode(stake.node) == node_key
-                        && hex::encode(stake.network) == request["network_id"],
-                    "stake node or network differs"
-                );
-            }
-        }
-        "job-create" => {
-            crate::protocol::validate(&request["manifest"])?;
-            crate::job_builder::validate_payment(&request["manifest"])?;
-            ensure!(
-                request["manifest"]["owner"] == node_key,
-                "job creator key differs"
-            );
-        }
-        "job-refund" => {
-            let manifest = &request["record"]["internal_state"]["manifest"];
-            crate::protocol::validate(manifest)?;
-            crate::job_builder::validate_payment(manifest)?;
-            ensure!(manifest["owner"] == node_key, "refund creator key differs");
-        }
         _ => anyhow::bail!("unsupported operator operation"),
     }
     Ok(())
@@ -252,4 +202,122 @@ pub fn validate_prepared(prepared: &Value) -> Result<()> {
     input_points(prepared)?;
     super::native::verify_prepared(prepared)
         .map_err(|_| anyhow::anyhow!("frozen transaction validation failed"))
+}
+
+/// Stop unsupported active configuration or unresolved old financial intent.
+/// Historical journal records remain intact and are not interpreted as live funds.
+pub fn ensure_v5_only(config: &crate::config::Config, store: &crate::storage::Store) -> Result<()> {
+    let registration = &config.governance_registration;
+    ensure!(
+        registration.is_null() || registration["protocol"] == 5,
+        "{}",
+        LEGACY_RECOVERY
+    );
+    for row in store.wallet_transactions(Some(&["prepared", "submitted"]))? {
+        ensure!(
+            !legacy_financial_payload(&row["payload"]),
+            "{}",
+            LEGACY_RECOVERY
+        );
+    }
+    Ok(())
+}
+pub const LEGACY_RECOVERY: &str = "unsupported stake/job profile; only V5 stake and Fifty2 jobs are supported; existing keys, journals and reservations are retained";
+pub fn legacy_financial_payload(payload: &Value) -> bool {
+    let unsupported_operation = |value: &Value| {
+        value.as_str().is_some_and(|op| {
+            op.starts_with("attested-") || matches!(op, "job-create" | "job-refund")
+        })
+    };
+    let old_profile = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|profile| profile != "oracle-fifty-atomic/2")
+    };
+    let has_fifty = payload["fifty_activation_request"].is_object()
+        || payload["fifty_receipt_request"].is_object()
+        || payload["fifty_origin"].is_object()
+        || payload["next_states"]
+            .as_array()
+            .is_some_and(|states| states.iter().any(|state| state[1] == crate::fifty::JOB));
+    has_fifty && !fifty_payload_supported(payload)
+        || unsupported_operation(&payload["operation"])
+        || unsupported_operation(&payload["stake_operation"])
+        || unsupported_operation(&payload["stake_request"]["operation"])
+        || payload["stake_state"].is_object() && payload["stake_state"]["protocol"] != 5
+        || payload["stake_request"]["stake"].is_object()
+            && payload["stake_request"]["stake"]["protocol"] != 5
+        || old_profile(&payload["profile"])
+        || old_profile(&payload["manifest"]["profile"])
+        || old_profile(&payload["internal_state"]["manifest"]["profile"])
+        || payload["envelope"].is_object()
+        || payload["fifty_origin"].is_object() && payload["stake_state"]["protocol"] != 5
+}
+
+/// Authenticate frozen Fifty evidence against the actual pinned output scripts.
+/// Labels alone cannot authorize an old signed covenant transaction for replay.
+pub fn fifty_payload_supported(payload: &Value) -> bool {
+    let validate = || -> Result<()> {
+        let adapter = crate::fifty_v2::embedded()?;
+        let mut job_proved = false;
+        for field in ["fifty_activation_request", "fifty_receipt_request"] {
+            if !payload[field].is_null() {
+                let job: crate::fifty::ChainCell =
+                    serde_json::from_value(payload[field]["job"].clone())?;
+                adapter.validate_job(&job)?;
+                job_proved = true;
+            }
+        }
+        let tx: kaspa_consensus_core::tx::Transaction =
+            crate::chain::rpc::to_native_transaction(&payload["transaction"])?.try_into()?;
+        let states: Vec<(u32, String, crate::covenant_common::State)> =
+            serde_json::from_value(payload["next_states"].clone())?;
+        ensure!(!states.is_empty(), "Fifty output state proof missing");
+        if payload["fifty_activation_request"].is_object() {
+            let request: crate::fifty::ActivationRequest =
+                serde_json::from_value(payload["fifty_activation_request"].clone())?;
+            ensure!(
+                tx.inputs
+                    .first()
+                    .is_some_and(|input| input.previous_outpoint == request.job.outpoint),
+                "activation job input differs"
+            );
+        }
+        let expected_indices: BTreeSet<u32> = tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| output.covenant.is_some())
+            .map(|(index, _)| index as u32)
+            .collect();
+        let mut proved_indices = BTreeSet::new();
+        let builder = adapter.builder()?;
+        for (index, actor, state) in states {
+            ensure!(
+                expected_indices.contains(&index) && proved_indices.insert(index),
+                "Fifty state index missing, duplicate or not covenant-bound"
+            );
+            let output = tx
+                .outputs
+                .get(index as usize)
+                .context("Fifty output missing")?;
+            let expected = builder.genesis_output(actor.as_str(), state.clone(), output.value)?;
+            ensure!(
+                expected.script_public_key == output.script_public_key,
+                "Fifty output profile differs"
+            );
+            if actor == crate::fifty::JOB {
+                let cell = crate::fifty::ChainCell::from_tx(&tx, index, 0, actor, state)?;
+                adapter.validate_job(&cell)?;
+                job_proved = true;
+            }
+        }
+        ensure!(
+            proved_indices == expected_indices,
+            "Fifty covenant output proof omitted"
+        );
+        ensure!(job_proved, "Fifty2 job proof missing");
+        Ok(())
+    };
+    validate().is_ok()
 }

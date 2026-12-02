@@ -36,10 +36,8 @@ a key or move funds. An already encrypted managed wallet does not need another
 key migration or `--wallet-init` during an update.
 
 Wallet encryption and on-chain contract compatibility are separate questions.
-A compatible current v4 stake remains valid with its original birth. Earlier
-incompatible programs, including Preview12, require a separately planned
-financial transition; changing software or retaining the same wallet address
-does not upgrade a deployed covenant. Follow [UPGRADE.md](UPGRADE.md).
+Only StakeV5 and Fifty2 operations are available in this release. Retaining a
+wallet address does not change deployed contracts. Follow [UPGRADE.md](UPGRADE.md).
 
 Enable the local signer and worker after verifying their configuration and
 unchanged identity. Explicit operator transfers and stake changes require root;

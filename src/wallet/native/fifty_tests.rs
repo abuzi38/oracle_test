@@ -88,6 +88,29 @@ fn validate_public_input_api(prepared: &Value) -> anyhow::Result<()> {
     );
     crate::wallet::operator::validate_inputs(&chain, prepared)
 }
+fn reject_cached_before_rpc(payload: &Value) -> anyhow::Result<()> {
+    struct NoRpc;
+    impl crate::chain::rpc::Rpc for NoRpc {
+        fn call(&self, _method: &str, _params: &Value) -> anyhow::Result<Value> {
+            panic!("unsupported frozen profile must stop before any RPC")
+        }
+    }
+    let chain =
+        crate::chain::Chain::new(std::sync::Arc::new(NoRpc), std::path::Path::new("/unused"));
+    let store = crate::storage::Store::open(std::path::Path::new(":memory:"), None)?;
+    store.save_wallet_transaction(payload, "prepared")?;
+    let reservations = store.reserved_inputs()?;
+    let rows = store.wallet_transactions(None)?;
+    assert!(
+        crate::wallet::submission::submit_once(&chain, &store, payload, 50_000_000)
+            .unwrap_err()
+            .to_string()
+            .contains("only V5")
+    );
+    assert_eq!(store.reserved_inputs()?, reservations);
+    assert_eq!(store.wallet_transactions(None)?, rows);
+    Ok(())
+}
 fn split_funding(request: &Value, key: &Keypair, field: &str, tag: u8) -> anyhow::Result<()> {
     let mut request = request.clone();
     let mut primary: FundingInput = serde_json::from_value(request[field]["funding"].clone())?;
@@ -139,7 +162,13 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
     let network = crate::governance::network_id("kaspa-mainnet");
     // Synthetic public chain cells. No credential files, RPC or broadcasts.
     let stake_origin = point(90);
-    let stake_state = state! {receipt:false,birthDaa:vec![0;8],jobId:vec![0;32],answerHash:vec![0;32],round:vec![0;8],network:network.to_vec(),nodeKey:node.to_vec(),tokenId:hex::decode(fifty::TOKEN)?,tokenTemplateHash:hex::decode(fifty::TEMPLATE)?,tokenPrefixLen:1i64,tokenSuffixLen:3885i64,tokenExtension:vec![0;32],tokenDecimals:8i64,lockedAtoms:fifty::STAKE_ATOMS};
+    let stake_state = crate::stake_v5::StakeState::new(
+        network,
+        node,
+        fifty::STAKE_ATOMS as u64,
+        crate::covenant_common::Outpoint::from_native(stake_origin),
+    )?
+    .to_state()?;
     let gate = adapter
         .builder()?
         .genesis_output(fifty::STAKE, stake_state.clone(), fifty::KAS)?;
@@ -200,7 +229,7 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
         manifest,
         funding: funding(93, &key),
     };
-    let activated = build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation signing")?;
+    let activated = build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation signing")?;
     assert!(
         !activated["input_addresses"]
             .as_array()
@@ -208,9 +237,47 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
             .is_empty()
     );
     validate_public_input_api(&activated)?;
+    assert!(crate::wallet::operator::fifty_payload_supported(&activated));
+    assert!(!crate::wallet::operator::legacy_financial_payload(
+        &activated
+    ));
+    let mut stale_activation = activated.clone();
+    let mut stale_request: ActivationRequest =
+        serde_json::from_value(stale_activation["fifty_activation_request"].clone())?;
+    stale_request.job.utxo.script_public_key = p2pk(&node);
+    stale_activation["fifty_activation_request"] = serde_json::to_value(stale_request)?;
+    stale_activation["profile"] = json!("oracle-fifty-atomic/2");
+    assert!(!crate::wallet::operator::fifty_payload_supported(
+        &stale_activation
+    ));
+    reject_cached_before_rpc(&stale_activation)?;
+    let mut stale_output = activated.clone();
+    stale_output["transaction"]["outputs"][0]["scriptPublicKey"]["scriptPublicKey"] =
+        json!(hex::encode(p2pk(&node).script()));
+    assert!(!crate::wallet::operator::fifty_payload_supported(
+        &stale_output
+    ));
+    reject_cached_before_rpc(&stale_output)?;
+    for mode in 0..3 {
+        let mut omitted = activated.clone();
+        let states = omitted["next_states"].as_array_mut().unwrap();
+        if mode == 0 {
+            states.retain(|row| row[1] != fifty::JOB);
+        } else if mode == 1 {
+            states.push(states[0].clone());
+        } else {
+            let mut r: ActivationRequest =
+                serde_json::from_value(omitted["fifty_activation_request"].clone())?;
+            r.job.outpoint.index += 1;
+            omitted["fifty_activation_request"] = serde_json::to_value(r)?;
+        }
+        assert!(!crate::wallet::operator::fifty_payload_supported(&omitted));
+        reject_cached_before_rpc(&omitted)?;
+    }
+
     assert!(activated["fifty_activation_request"].is_object());
     split_funding(
-        &json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),
+        &json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),
         &key,
         "activation",
         98,
@@ -219,10 +286,10 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
     reaccepted_activation.job.utxo.block_daa_score = BIRTH + 9;
     reaccepted_activation.pledge.utxo.block_daa_score = BIRTH + 9;
     reaccepted_activation.token.utxo.block_daa_score = BIRTH + 9;
-    let changed_activation=build(&json!({"operation":"fifty-activate","activation":reaccepted_activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation reacceptance signing")?;
+    let changed_activation=build(&json!({"operation":"fifty-activate","activation":reaccepted_activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation reacceptance signing")?;
     validate_public_input_api(&changed_activation)?;
     assert_ne!(changed_activation["txid"], activated["txid"]);
-    let restored_activation=build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("restored activation signing")?;
+    let restored_activation=build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("restored activation signing")?;
     assert_eq!(restored_activation["transaction"], activated["transaction"]);
     let mut active = unpack(&activated, BIRTH + 11)?;
     let job = active.remove(0);
@@ -235,7 +302,7 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
         value: fifty::parse_decimal("-123.4567890123456789")?,
         funding: funding(94, &key),
     };
-    let request = json!({"operation":"fifty-receipt","receipt":receipt,"node_key":hex::encode(node),"max_fee_sompi":"25000000"});
+    let request = json!({"operation":"fifty-receipt","receipt":receipt,"node_key":hex::encode(node),"max_fee_sompi":"50000000"});
     let mut redirect = request.clone();
     let mut changed = receipt.clone();
     changed.funding.change_script = p2pk(&[2; 32]);
@@ -281,7 +348,7 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
         funding: funding(95, &key),
         current_daa: BIRTH + fifty::WAIT + 2,
     };
-    let admission_request = json!({"operation":"fifty-admit","admission":admission,"node_key":hex::encode(node),"max_fee_sompi":"25000000"});
+    let admission_request = json!({"operation":"fifty-admit","admission":admission,"node_key":hex::encode(node),"max_fee_sompi":"50000000"});
     let paid = build(&admission_request, &key)
         .map_err(|e| anyhow::anyhow!(e.to_string()))
         .context("admission signing")?;
@@ -306,18 +373,39 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
                 && c.state.get("receipt") == Some(&argent_runtime::ArtifactValue::Bool(true))
         })
         .context("preserved receipt")?;
+    for current in [&published, &paid] {
+        assert!(crate::wallet::operator::fifty_payload_supported(current));
+        assert!(!crate::wallet::operator::legacy_financial_payload(current));
+        let mut stale = current.clone();
+        stale["transaction"]["outputs"][0]["scriptPublicKey"]["scriptPublicKey"] =
+            json!(hex::encode(p2pk(&node).script()));
+        assert!(!crate::wallet::operator::fifty_payload_supported(&stale));
+        reject_cached_before_rpc(&stale)?;
+    }
+    let mut mixed_request = published.clone();
+    mixed_request["fifty_activation_request"] =
+        stale_activation["fifty_activation_request"].clone();
+    assert!(!crate::wallet::operator::fifty_payload_supported(
+        &mixed_request
+    ));
+    reject_cached_before_rpc(&mixed_request)?;
     let mut descriptor = crate::wallet::receipts::from_fifty(&published, &kept_receipt.state)?;
     descriptor["utxo"] = proof(&kept_receipt.outpoint, &kept_receipt.utxo);
+    let identity = descriptor
+        .as_object_mut()
+        .unwrap()
+        .remove("stake_identity")
+        .unwrap();
     let funding = funding(97, &key);
-    let reclaim_request = json!({"operation":"attested-reclaim","node_key":hex::encode(node),"network_id":hex::encode(network),"receipt":descriptor,"funding_utxos":[proof(&funding.outpoint,&funding.utxo)],"fee_rate_milli":"100000","max_fee_sompi":"25000000"});
+    let reclaim_request = json!({"operation":"stake-v5-reclaim","node_key":hex::encode(node),"network_id":hex::encode(network),"receipt":descriptor,"stake":identity,"funding_utxos":[proof(&funding.outpoint,&funding.utxo)],"fee_rate_milli":"100000","max_fee_sompi":"50000000"});
     let mut reclaimed =
-        crate::attested::builder::build("attested-reclaim", &reclaim_request, &key)?;
+        crate::stake_v5::builder::build("stake-v5-reclaim", &reclaim_request, &key)?;
     crate::wallet::operator::attach_input_proofs(&mut reclaimed, &reclaim_request)?;
     crate::wallet::operator::validate_prepared(&reclaimed)?;
     validate_public_input_api(&reclaimed)?;
     let tx: Transaction =
         crate::chain::rpc::to_native_transaction(&reclaimed["transaction"])?.try_into()?;
-    assert_eq!(tx.outputs[0].value, crate::attested::RECEIPT_CARRIER);
+    assert_eq!(tx.outputs[0].value, crate::stake_v5::RECEIPT_CARRIER);
     assert_eq!(tx.outputs[0].script_public_key, p2pk(&node));
     assert!(tx.outputs.iter().all(|o| o.covenant.is_none()));
     assert_eq!(
@@ -335,14 +423,17 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
     .enumerate()
     {
         match bad.0 {
-            0 => bad.1["receipt"]["stake"]["node"] = json!(vec![0; 32]),
-            1 => bad.1["receipt"]["stake"]["origin_author"]["index"] = json!(999),
+            0 => bad.1["stake"]["node_key"] = json!("00".repeat(32)),
+            1 => bad.1["stake"]["genesis_author"]["index"] = json!(999),
             2 => bad.1["receipt"]["utxo"]["utxoEntry"]["covenantId"] = json!(hex::encode([3; 32])),
-            3 => bad.1["receipt"]["answer_hash"] = json!(hex::encode([4; 32])),
+            3 => {
+                bad.1["receipt"]["state"]["answerHash"] =
+                    serde_json::to_value(argent_runtime::ArtifactValue::Bytes(vec![4; 32]))?
+            }
             _ => bad.1["max_fee_sompi"] = json!("1"),
         }
         assert!(
-            crate::attested::builder::build("attested-reclaim", &bad.1, &key).is_err(),
+            crate::stake_v5::builder::build("stake-v5-reclaim", &bad.1, &key).is_err(),
             "reclaim rejection {}",
             bad.0
         );

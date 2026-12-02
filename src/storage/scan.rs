@@ -275,11 +275,8 @@ impl Store {
             for update in reward_updates.iter().chain(&reward_spends) {
                 ensure!(accepted.contains(field(update,"txid")?) && anchors.as_ref().is_some_and(|a|a.iter().any(|anchor|update["anchor"]==*anchor)),"reward update lacks accepted scan origin");
             }
-            self.adopt_accepted_report_variants(&accepted)?;
             self.adopt_accepted_fifty_variants(&accepted)?;
-            self.apply_reward_updates(&reward_updates)?;
-            self.apply_reward_spends(&reward_spends)?;
-            self.reconcile_reward_attempts()?;
+            ensure!(reward_updates.is_empty() && reward_spends.is_empty(), "legacy reward updates unsupported; Fifty2 required");
             self.confirm_accepted(&accepted, cursor, anchors.is_some())?;
             if let Some(anchors) = &anchors
                 && !anchors.is_empty() {
@@ -598,7 +595,6 @@ impl Store {
                 .filter(|(t, _)| retained.contains(t))
                 .collect();
             self.set_confirmation_anchors(&markers)?;
-            self.prune_reward_history()?;
             Ok(removed)
         })?;
         if self.db.total_changes() != before_changes {

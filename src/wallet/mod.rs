@@ -177,6 +177,23 @@ impl Wallet {
         Ok(envelope["result"].clone())
     }
     pub fn call(&self, operation: &str, values: Value) -> Result<Value> {
+        ensure!(
+            matches!(
+                operation,
+                "info"
+                    | "send-kas"
+                    | "send-token"
+                    | "stake-v5-register"
+                    | "stake-v5-topup"
+                    | "stake-v5-withdraw-partial"
+                    | "stake-v5-withdraw"
+                    | "stake-v5-reclaim"
+                    | "fifty-activate"
+                    | "fifty-receipt"
+                    | "fifty-admit"
+            ),
+            "unsupported wallet operation"
+        );
         ensure!(values.is_object(), "wallet request object required");
         let mut request = values;
         request["operation"] = operation.into();

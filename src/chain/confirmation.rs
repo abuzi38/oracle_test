@@ -2,6 +2,10 @@
 use super::*;
 impl Chain {
     pub fn submit(&self, prepared: &Value) -> Result<String> {
+        ensure!(
+            !crate::wallet::operator::legacy_financial_payload(prepared),
+            "unsupported legacy transaction; journals and reservations retained"
+        );
         let expected = hex32(&prepared["txid"])?;
         ensure!(
             prepared["transaction"].is_object(),
