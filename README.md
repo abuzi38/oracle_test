@@ -66,14 +66,17 @@ Für neues flexibles Pfand die V5-Auswahl bei jeder Pfandoperation ausdrücklich
 # Finanzielle Verwaltungsbefehle der verwalteten Installation:
 sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-deposit 3000
 sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-topup 4000
-sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-withdraw-amount 1000
-sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-withdraw
 ```
 
 Ohne Profilwahl bleibt V4 der kompatible Standard. Bestehende V4-Pfänder behalten ihre
 ursprüngliche Hinterlegungszeit. Nur ein rechtzeitig vor Jobgenesis entstandenes und
 strikt mehr als 864.000 DAA-Schritte altes Pfand berechtigt zur Aufnahme. Danach startet
 `sudo systemctl enable --now oracle-node2.service` die automatische Verarbeitung.
+**Optionale spätere Auszahlungen gehören nicht zur Einrichtung.** Teilentnahme erfolgt
+mit `--stake-profile v5 --stake-withdraw-amount 1000`, Vollentnahme mit
+`--stake-profile v5 --stake-withdraw`, jeweils als derselbe Root-Verwaltungsbefehl
+mit derselben Konfiguration. Eine Entnahme kann die Antwortberechtigung aufheben;
+auch eine Teilentnahme startet die Reife des gesamten Restpfands neu.
 Auszahlungen benötigen eigenes KAS-Gebührenfunding. `--receipt-balance` zeigt die
 rückholbaren **0,5 KAS je Antwortbeleg**; `--receipt-reclaim TXID:INDEX` fordert einen
 Beleg ausdrücklich zurück. Dieser Carrier ist weder Gebühr noch Teil der 2-KAS-Vergütung.
