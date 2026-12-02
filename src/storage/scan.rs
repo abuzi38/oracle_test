@@ -549,6 +549,7 @@ impl Store {
             };
             for r in self.wallet_transactions(Some(&["confirmed", "expired"]))? {
                 if r["status"] == "expired" || final_tx(r["txid"].as_str()) {
+                    self.retain_stake_descriptor(&r["payload"])?;
                     self.db.execute(
                         "DELETE FROM wallet_transactions WHERE txid=?",
                         [field(&r, "txid")?],
@@ -572,6 +573,7 @@ impl Store {
                     if now >= integer(&t["start"])? + integer(&r["round_index"])? * step + deadline
                         && (r["status"] == "expired" || final_tx(tx))
                     {
+                        self.retain_stake_descriptor(&r["payload"])?;
                         self.db.execute(
                             "DELETE FROM reports WHERE job_id=? AND round_index=?",
                             params![id, integer(&r["round_index"])?],

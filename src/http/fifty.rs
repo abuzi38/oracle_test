@@ -43,7 +43,7 @@ impl HttpWorker {
         // a recurring interval or silently expiring before discovery.
         transport["time"]["start"] = json!(now);
         transport["time"]["end"] = json!(now.checked_add(300).context("query time overflow")?);
-        crate::protocol::validate(&transport)?;
+        crate::protocol::validate_collection(&transport)?;
         let hash = crate::fifty_manifest::hash(manifest)?;
         let mut result =
             self.collect_validated(&transport, 0, Some(now), cancellation, &hash, Some(1))?;

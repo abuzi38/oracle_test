@@ -293,6 +293,26 @@ fn rejected_deposit_is_manually_repriced_with_the_same_complete_input_set() -> R
 #[test]
 fn direct_cli_syntax_and_decimal_stake_amounts_are_explicit() -> Result<()> {
     assert_eq!(
+        Arguments::parse(
+            ["--stake-profile", "v5", "--stake-topup", "0.00000001"].map(str::to_owned)
+        )?
+        .stake_profile,
+        5
+    );
+    assert!(Arguments::parse(["--stake-topup", "1"].map(str::to_owned)).is_err());
+    assert_eq!(stake::positive_token_amount("0.00000001")?, 1);
+    assert!(stake::positive_token_amount("0").is_err());
+    assert!(stake::positive_token_amount("92233720368.54775808").is_err());
+    assert_eq!(
+        Arguments::parse(["--receipt-balance"].map(str::to_owned))?.command,
+        Command::ReceiptBalance
+    );
+    assert_eq!(
+        Arguments::parse(["--receipt-reclaim", "abc:2"].map(str::to_owned))?.command,
+        Command::ReceiptReclaim("abc:2".into())
+    );
+    assert!(Arguments::parse(["--receipt-reclaim"].map(str::to_owned)).is_err());
+    assert_eq!(
         Arguments::parse(["--stake-deposit", "7000"].map(str::to_owned))?.command,
         Command::StakeDeposit("7000".into())
     );
@@ -317,6 +337,235 @@ fn direct_cli_syntax_and_decimal_stake_amounts_are_explicit() -> Result<()> {
     assert!(
         Arguments::parse(["--stake-deposit", "7000", "--stake-withdraw"].map(str::to_owned))
             .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_v5_installments_and_partial_full_withdrawals_use_canonical_live_pairs() -> Result<()> {
+    let s = setup(&[14000], Outcome::Accept)?;
+    let run = |op, amount, reader: &dyn Reader| {
+        oracle_node::wallet::stake_v5::execute_with_reader(
+            &s.chain, &s.store, &s.wallet, &s.config, op, amount, reader,
+        )
+    };
+    assert_eq!(
+        run("stake-v5-register", Some(3000 * SCALE), &s.index)?["status"],
+        "accepted"
+    );
+    let node = s.wallet.info()?["node_key"].as_str().unwrap().to_owned();
+    let live = oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["amount_raw"], "300000000000");
+    let initial_branch = s.rpc.cells.lock().unwrap().clone();
+    let change_script = hex::encode(spk(&token_program(11000 * SCALE, &hex::decode(&node)?, 0)?));
+    let mut token = s
+        .rpc
+        .cells
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r["utxoEntry"]["scriptPublicKey"]["scriptPublicKey"] == change_script)
+        .unwrap()
+        .clone();
+    token["asset"] = json!("soluni504e");
+    token["amount_raw"] = json!((11000 * SCALE).to_string());
+    let index = Index {
+        tokens: vec![token],
+        calls: Mutex::new(0),
+    };
+    assert_eq!(
+        run("stake-v5-topup", Some(4000 * SCALE), &index)?["status"],
+        "accepted"
+    );
+    let live = oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["amount_raw"], "700000000000");
+    assert_eq!(live[0]["genesis_atoms"], "300000000000");
+    let topup_branch = s.rpc.cells.lock().unwrap().clone();
+    // Same conservative demotion used by reorg recovery when scanner anchors
+    // are absent: a consumed ancestor is re-proved by its live descendant.
+    let db = rusqlite::Connection::open(&s.config.database)?;
+    db.execute("UPDATE wallet_transactions SET status='submitted'", [])?;
+    assert_eq!(
+        run("stake-v5-withdraw-partial", Some(6999 * SCALE), &index)?["status"],
+        "accepted"
+    );
+    let live = oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?;
+    assert_eq!(live[0]["amount_raw"], "100000000");
+    let current_branch = s.rpc.cells.lock().unwrap().clone();
+    *s.rpc.cells.lock().unwrap() = initial_branch.clone();
+    db.execute("UPDATE wallet_transactions SET status='submitted'", [])?;
+    let count = s.rpc.sends.lock().unwrap().len();
+    assert!(
+        run("stake-v5-withdraw", None, &index).is_err(),
+        "lost branch cannot authorize a different withdrawal"
+    );
+    assert_eq!(s.rpc.sends.lock().unwrap().len(), count);
+    *s.rpc.cells.lock().unwrap() = current_branch;
+    assert_eq!(
+        run("stake-v5-withdraw", None, &index)?["status"],
+        "accepted"
+    );
+    assert!(
+        oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?
+            .is_empty()
+    );
+    assert_eq!(s.rpc.sends.lock().unwrap().len(), 4);
+    let remaining = s.store.wallet_transactions(Some(&["submitted"]))?;
+    for row in remaining {
+        oracle_node::wallet::submission::submit_once(
+            &s.chain,
+            &s.store,
+            &row["payload"],
+            s.config.max_fee_sompi,
+        )?;
+    }
+    s.store.prune_expired(oracle_node::config::now() as i64)?;
+    assert!(
+        s.store.wallet_transactions(None)?.is_empty(),
+        "final wallet rows actually pruned"
+    );
+    let final_branch = s.rpc.cells.lock().unwrap().clone();
+    *s.rpc.cells.lock().unwrap() = initial_branch;
+    assert_eq!(
+        oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?[0]["amount_raw"],
+        "300000000000",
+        "old amount survives GC for reorg discovery"
+    );
+    *s.rpc.cells.lock().unwrap() = topup_branch;
+    assert_eq!(
+        oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?[0]["amount_raw"],
+        "700000000000",
+        "topup amount survives GC"
+    );
+    *s.rpc.cells.lock().unwrap() = final_branch;
+    assert!(
+        oracle_node::wallet::stake_v5::live_stakes(&s.chain, &s.store, &s.config, &node)?
+            .is_empty()
+    );
+    Ok(())
+}
+#[test]
+fn explicit_v5_one_atom_is_refundable_and_zero_does_not_send() -> Result<()> {
+    let s = setup(&[7000], Outcome::Accept)?;
+    assert!(
+        oracle_node::wallet::stake_v5::execute_with_reader(
+            &s.chain,
+            &s.store,
+            &s.wallet,
+            &s.config,
+            "stake-v5-register",
+            Some(0),
+            &s.index
+        )
+        .is_err()
+    );
+    assert!(s.rpc.sends.lock().unwrap().is_empty());
+    assert_eq!(
+        oracle_node::wallet::stake_v5::execute_with_reader(
+            &s.chain,
+            &s.store,
+            &s.wallet,
+            &s.config,
+            "stake-v5-register",
+            Some(1),
+            &s.index
+        )?["status"],
+        "accepted"
+    );
+    assert_eq!(
+        oracle_node::wallet::stake_v5::execute_with_reader(
+            &s.chain,
+            &s.store,
+            &s.wallet,
+            &s.config,
+            "stake-v5-withdraw",
+            None,
+            &s.index
+        )?["status"],
+        "accepted"
+    );
+    assert_eq!(s.rpc.sends.lock().unwrap().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn explicit_receipt_balance_and_reclaim_survive_independent_stake_withdrawal() -> Result<()> {
+    let s = setup(&[7000], Outcome::Accept)?;
+    deposit(&s, 7000)?;
+    let node = s.wallet.info()?["node_key"].as_str().unwrap().to_owned();
+    let mut descriptor = s.store.wallet_transactions(None)?[0]["payload"]["stake_state"].clone();
+    for field in ["gate", "token"] {
+        descriptor[field]["utxoEntry"]["blockDaaScore"] = json!("500");
+    }
+    let funding = s
+        .rpc
+        .cells
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r["utxoEntry"]["scriptPublicKey"]["scriptPublicKey"] == format!("20{node}ac"))
+        .unwrap()
+        .clone();
+    let request = json!({"node_key":node,"network_id":hex::encode(oracle_node::governance::network_id("kaspa-mainnet")),"stake":descriptor,"job_id":"42".repeat(32),"answer":{"round":0,"observed_at":2000000000,"values":[{"status":"ok","value_json":"123"}]},"funding_utxos":[funding],"fee_rate_milli":"100000","max_fee_sompi":"100000000"});
+    let mut prepared = s.wallet.call("attested-answer", request.clone())?;
+    attach_input_proofs(&mut prepared, &request)?;
+    validate_prepared(&prepared)?;
+    s.store.save_wallet_transaction(&prepared, "prepared")?;
+    oracle_node::wallet::submission::submit_once(
+        &s.chain,
+        &s.store,
+        &prepared,
+        s.config.max_fee_sompi,
+    )?;
+    let balance = oracle_node::wallet::receipts::balance(&s.chain, &s.store, &s.wallet, &s.config)?;
+    assert_eq!(balance["receipt_count"], 1);
+    assert_eq!(balance["receipt_carrier_sompi"], "50000000");
+    assert_eq!(balance["broadcast"], false);
+    oracle_node::wallet::submission::submit_once(
+        &s.chain,
+        &s.store,
+        &prepared,
+        s.config.max_fee_sompi,
+    )?;
+    s.store.prune_expired(oracle_node::config::now() as i64)?;
+    assert!(
+        !s.store
+            .wallet_transactions(None)?
+            .iter()
+            .any(|r| r["txid"] == prepared["txid"]),
+        "receipt wallet row actually pruned"
+    );
+    assert_eq!(
+        oracle_node::wallet::receipts::balance(&s.chain, &s.store, &s.wallet, &s.config)?["receipt_count"],
+        1,
+        "durable receipt hint survives GC"
+    );
+    stake::withdraw(&s.chain, &s.store, &s.wallet, &s.config)?;
+    let after = oracle_node::wallet::receipts::balance(&s.chain, &s.store, &s.wallet, &s.config)?;
+    assert_eq!(
+        after["receipt_count"], 1,
+        "stake withdrawal does not silently reclaim answer proofs"
+    );
+    let id = format!("{}:2", prepared["txid"].as_str().unwrap());
+    let result =
+        oracle_node::wallet::receipts::reclaim(&s.chain, &s.store, &s.wallet, &s.config, &id)?;
+    assert_eq!(result["status"], "accepted");
+    assert!(result["fee_sompi"].as_str().unwrap().parse::<u64>()? > 0);
+    assert_eq!(s.rpc.sends.lock().unwrap().len(), 4);
+    assert_eq!(
+        oracle_node::wallet::receipts::balance(&s.chain, &s.store, &s.wallet, &s.config)?["receipt_count"],
+        0
+    );
+    assert_eq!(
+        oracle_node::wallet::receipts::reclaim(&s.chain, &s.store, &s.wallet, &s.config, &id)?["status"],
+        "confirmed"
+    );
+    assert_eq!(
+        s.rpc.sends.lock().unwrap().len(),
+        4,
+        "accepted retry cannot spend twice"
     );
     Ok(())
 }

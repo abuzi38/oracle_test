@@ -1,8 +1,6 @@
 //! Reconstruct pinned fifty-node contracts inside the protected wallet process.
 use super::*;
-use crate::fifty::{
-    ActivationRequest, AdmissionRequest, ChainCell, FiftyAdapter, FundingInput, ReceiptRequest,
-};
+use crate::fifty::{ActivationRequest, AdmissionRequest, ChainCell, FundingInput, ReceiptRequest};
 
 fn owns(key: &str, stake: &ChainCell, funding: &FundingInput) -> anyhow::Result<()> {
     let node = hex::decode(key)?;
@@ -32,10 +30,29 @@ pub(crate) fn proof(point: &TransactionOutpoint, entry: &UtxoEntry) -> Value {
     row
 }
 
+fn extra_funding(request: &Value, key: &str) -> anyhow::Result<Vec<FundingInput>> {
+    let extra: Vec<FundingInput> = match request.get("fifty_extra_funding") {
+        None | Some(Value::Null) => vec![],
+        Some(value) => serde_json::from_value(value.clone())?,
+    };
+    for input in &extra {
+        funding_owner(key, input)?;
+    }
+    Ok(extra)
+}
+
 /// Independent identity and fixed-artifact validation before a key is used.
 pub(crate) fn validate(request: &Value, key: &str) -> anyhow::Result<ChainCell> {
     anyhow::ensure!(request["node_key"] == key, "wallet identity differs");
-    let adapter = FiftyAdapter::embedded()?;
+    let job: ChainCell = serde_json::from_value(if request["operation"] == "fifty-activate" {
+        request["activation"]["job"].clone()
+    } else if request["operation"] == "fifty-admit" {
+        request["admission"]["job"].clone()
+    } else {
+        request["receipt"]["job"].clone()
+    })?;
+    let adapter = crate::fifty::adapter_for_cell(&job)?;
+    let extra = extra_funding(request, key)?;
     if request["operation"] == "fifty-activate" {
         let r: ActivationRequest = serde_json::from_value(request["activation"].clone())?;
         funding_owner(key, &r.funding)?;
@@ -44,7 +61,7 @@ pub(crate) fn validate(request: &Value, key: &str) -> anyhow::Result<ChainCell> 
             view.network == crate::governance::network_id("kaspa-mainnet"),
             "fifty job network differs"
         );
-        adapter.prepare_activation(&r)?;
+        adapter.prepare_activation_funded(&r, &extra)?;
         return Ok(r.job);
     }
     let (job, stake, funding, origin) = if request["operation"] == "fifty-admit" {
@@ -72,8 +89,9 @@ pub(crate) fn validate(request: &Value, key: &str) -> anyhow::Result<ChainCell> 
 
 pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
     let owner = hex::encode(key.x_only_public_key().0.serialize());
-    validate(request, &owner).map_err(|e| e.to_string())?;
-    let adapter = FiftyAdapter::embedded().map_err(|e| e.to_string())?;
+    let job = validate(request, &owner).map_err(|e| e.to_string())?;
+    let adapter = crate::fifty::adapter_for_cell(&job).map_err(|e| e.to_string())?;
+    let extra = extra_funding(request, &owner).map_err(|e| e.to_string())?;
     let mut fee_override = None;
     for _ in 0..8 {
         let mut prepared = if request["operation"] == "fifty-activate" {
@@ -81,19 +99,19 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
             if let Some(fee) = fee_override {
                 r.funding.fee = fee;
             }
-            adapter.prepare_activation(&r)
+            adapter.prepare_activation_funded(&r, &extra)
         } else if request["operation"] == "fifty-admit" {
             let mut r: AdmissionRequest = serde_json::from_value(request["admission"].clone())?;
             if let Some(fee) = fee_override {
                 r.funding.fee = fee;
             }
-            adapter.prepare_admission(&r)
+            adapter.prepare_admission_funded(&r, &extra)
         } else {
             let mut r: ReceiptRequest = serde_json::from_value(request["receipt"].clone())?;
             if let Some(fee) = fee_override {
                 r.funding.fee = fee;
             }
-            adapter.prepare_receipt(&r)
+            adapter.prepare_receipt_funded(&r, &extra)
         }
         .map_err(|e| e.to_string())?;
         prepared.prepare_for_signing().map_err(|e| e.to_string())?;
@@ -178,6 +196,7 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
         }
         // Execute again against finalized compute/storage metadata before releasing.
         let mut result = json!({"txid":tx.id().to_string(),"transaction":rpc(&tx),"inputs":tx.inputs.iter().map(|i|json!({"txid":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index})).collect::<Vec<_>>(),"input_utxos":tx.inputs.iter().zip(&prepared.entries).map(|(i,e)|proof(&i.previous_outpoint,e)).collect::<Vec<_>>(),"fee_sompi":fee.to_string(),"mass":measured,"next_states":prepared.next_states,"vm_checked":true});
+        result["fifty_extra_funding"] = serde_json::to_value(&extra)?;
         if request["operation"] == "fifty-activate" {
             let r: ActivationRequest = serde_json::from_value(request["activation"].clone())?;
             result["fifty_activation_request"] = serde_json::to_value(r)?;
@@ -187,9 +206,24 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
                     rates["minimum_relay_fee_rate_milli"].clone();
             }
         }
-        if request["operation"] == "fifty-receipt" {
-            let r: ReceiptRequest = serde_json::from_value(request["receipt"].clone())?;
-            result["fifty_receipt_request"] = serde_json::to_value(&r)?;
+        if request["operation"] == "fifty-receipt" || request["operation"] == "fifty-admit" {
+            let r: ReceiptRequest = if request["operation"] == "fifty-admit" {
+                let a: AdmissionRequest = serde_json::from_value(request["admission"].clone())?;
+                ReceiptRequest {
+                    job: a.job,
+                    job_origin: a.job_origin,
+                    stake: a.stake,
+                    token: a.token,
+                    stake_origin: a.stake_origin,
+                    value: a.value,
+                    funding: a.funding,
+                }
+            } else {
+                serde_json::from_value(request["receipt"].clone())?
+            };
+            if request["operation"] == "fifty-receipt" {
+                result["fifty_receipt_request"] = serde_json::to_value(&r)?;
+            }
             result["fee_rate_milli"] = rates["fee_rate_milli"].clone();
             if !rates["minimum_relay_fee_rate_milli"].is_null() {
                 result["minimum_relay_fee_rate_milli"] =
@@ -201,6 +235,35 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
                 }
                 _ => return Err("fifty stake birth metadata missing".into()),
             };
+            if r.stake.state.contains_key("totalAtoms") {
+                let st = &r.stake.state;
+                let amount = |name: &str| -> Result<u64> {
+                    match st.get(name) {
+                        Some(argent_runtime::ArtifactValue::Bytes(v)) if v.len() == 8 => {
+                            Ok(u64::from_le_bytes(v.as_slice().try_into()?))
+                        }
+                        _ => Err("v5 amount missing".into()),
+                    }
+                };
+                let genesis = match st.get("genesisAtoms") {
+                    Some(argent_runtime::ArtifactValue::Int(n)) if *n > 0 => *n as u64,
+                    _ => return Err("v5 genesis missing".into()),
+                };
+                let state = crate::stake_v5::StakeState {
+                    network: crate::governance::network_id("kaspa-mainnet"),
+                    node: key.x_only_public_key().0.serialize(),
+                    amount_atoms: amount("totalAtoms")?,
+                    genesis_atoms: genesis,
+                    origin_author: crate::attested::Outpoint::from_native(r.stake_origin),
+                    birth_daa: if stored == 0 {
+                        r.stake.utxo.block_daa_score
+                    } else {
+                        stored
+                    },
+                };
+                crate::stake_v5::builder::descriptor(&mut result, &state)
+                    .map_err(|e| e.to_string())?;
+            }
             result["fifty_origin"] = json!({"job_origin":r.job_origin,"stake_origin":r.stake_origin,"stake_id":r.stake.id().map_err(|e|e.to_string())?.to_string(),"gate_birth_daa":stored,"origin_daa":if stored==0{r.stake.utxo.block_daa_score}else{stored}});
         }
         crate::wallet::operator::attach_input_proofs(&mut result, &json!({}))

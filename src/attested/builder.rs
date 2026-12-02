@@ -79,7 +79,9 @@ impl Inputs {
             let index = self.push(input)?;
             let entry = &self.entries[index];
             ensure!(
-                entry.covenant_id.is_none() && entry.script_public_key == native::p2pk(node),
+                !entry.is_coinbase
+                    && entry.covenant_id.is_none()
+                    && entry.script_public_key == native::p2pk(node),
                 "funding must be ordinary same-key KAS"
             );
             total = total
@@ -792,25 +794,76 @@ fn claim(request: &Value, key: &Keypair, builder: &TxBuilder<'_>, node: [u8; 32]
 }
 /// Return the receipt carrier to its owner. The historical transaction and
 /// answer proof remain verifiable after this output is spent.
+/// A receipt can bind an opaque EXACT64 answer. Reclaim needs only the public
+/// contract state and canonical genesis, never interpretation of that answer.
+pub fn reclaim_state(request: &Value, node: [u8; 32]) -> Result<(StakeState, State)> {
+    let value = &request["receipt"];
+    if !value["envelope"].is_null() {
+        crate::protocol::fields(value, &["envelope", "utxo"], &[])?;
+        let envelope: ProofEnvelope = serde_json::from_value(value["envelope"].clone())?;
+        envelope.validate()?;
+        ensure!(
+            envelope.answer.node == node
+                && envelope.answer.network == bytes32(&request["network_id"])?,
+            "receipt owner or network differs"
+        );
+        let stake = StakeState {
+            network: envelope.answer.network,
+            node,
+            amount_atoms: envelope.stake.amount_atoms,
+            origin_author: envelope.stake.origin_author,
+            birth_daa: envelope.stake.origin_daa,
+        };
+        let state = stake.receipt_state(&envelope)?;
+        return Ok((stake, state));
+    }
+    crate::protocol::fields(
+        value,
+        &["stake", "job_id", "answer_hash", "round", "utxo"],
+        &[],
+    )?;
+    let stake: StakeState = serde_json::from_value(value["stake"].clone())?;
+    ensure!(
+        stake.node == node && stake.network == bytes32(&request["network_id"])?,
+        "receipt owner or network differs"
+    );
+    ensure!(
+        stake.birth_daa > 0 && stake.birth_daa <= i64::MAX as u64,
+        "receipt birth differs"
+    );
+    let round = uint(&value["round"])?;
+    ensure!(round <= i64::MAX as u64, "receipt round differs");
+    let state = stake.fields(
+        true,
+        bytes32(&value["job_id"])?,
+        bytes32(&value["answer_hash"])?,
+        round,
+    )?;
+    Ok((stake, state))
+}
+pub fn validate_reclaim(request: &Value, node: [u8; 32]) -> Result<()> {
+    let (stake, receipt) = reclaim_state(request, node)?;
+    let artifacts = artifacts()?;
+    let builder = artifacts.builder()?;
+    let (_, entry) = boxed(native::entry(&request["receipt"]["utxo"]))?;
+    ensure!(
+        !entry.is_coinbase && entry.block_daa_score > 0 && entry.amount == RECEIPT_CARRIER,
+        "receipt carrier identity differs"
+    );
+    ensure!(
+        entry.covenant_id.map(|h| h.as_bytes()) == Some(canonical_stake_id(&builder, &stake)?),
+        "receipt canonical genesis differs"
+    );
+    canonical(&builder, STAKE_ACTOR, receipt, &entry)
+}
 fn reclaim(
     request: &Value,
     key: &Keypair,
     builder: &TxBuilder<'_>,
     node: [u8; 32],
 ) -> Result<Value> {
-    let envelope: ProofEnvelope = serde_json::from_value(request["receipt"]["envelope"].clone())?;
-    envelope.validate()?;
-    ensure!(
-        envelope.answer.node == node && envelope.answer.network == bytes32(&request["network_id"])?,
-        "receipt owner or network differs"
-    );
-    let stake = StakeState {
-        network: envelope.answer.network,
-        node,
-        amount_atoms: envelope.stake.amount_atoms,
-        origin_author: envelope.stake.origin_author,
-        birth_daa: envelope.stake.origin_daa,
-    };
+    validate_reclaim(request, node)?;
+    let (stake, receipt) = reclaim_state(request, node)?;
     let mut inputs = Inputs::new();
     inputs.push(&request["receipt"]["utxo"])?;
     ensure!(
@@ -822,10 +875,9 @@ fn reclaim(
             == Some(canonical_stake_id(builder, &stake)?),
         "receipt canonical genesis differs"
     );
-    let receipt = stake.receipt_state(&envelope)?;
     canonical(builder, STAKE_ACTOR, receipt.clone(), &inputs.entries[0])?;
     let total = inputs.funding(request, &node)?;
-    finish(request, key, &inputs, |fee, signatures| {
+    let mut prepared = finish(request, key, &inputs, |fee, signatures| {
         let signature = signatures.map_or(vec![0; 65], |s| s[0].clone());
         let context = TxContext::new().actor_input(
             STAKE_ACTOR,
@@ -845,5 +897,10 @@ fn reclaim(
             .output(native::p2pk(&node), None, RECEIPT_CARRIER)
             .output(native::p2pk(&node), None, change(total, 0, fee)?);
         Ok(builder.build_unsigned(&context)?)
-    })
+    })?;
+    prepared["receipt_reclaim"] = json!(format!(
+        "{}:{}",
+        inputs.points[0].transaction_id, inputs.points[0].index
+    ));
+    Ok(prepared)
 }

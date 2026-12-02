@@ -1,11 +1,16 @@
 {
-  "version": "4.0.0-preview.3",
+  "version": "4.1.0-preview.1",
   "rust": "1.94.0",
   "network": "kaspa-mainnet",
   "tx_version": 1,
   "kaspa_revision": "a41a333b08848f41bf737b72592e463a6011b8ac",
   "silverscript_revision": "3ed973335b59269293564805cc2c58a14595ec03",
-  "cargo_lock_sha256": "f5f8f68b7f5c2c42cfec2dae3ef146ea9a7f55862824d5723f429253366c6f80",
+  "cargo_lock_sha256": "d0840958e96fb00311ea3172294f45bc9d4c5b0bc235e6374d9c0d1d6dbe7a0f",
   "live_wallet_e2e": false,
-  "real_funds_spent": false
+  "real_funds_spent": false,
+  "additional_profiles": [
+    "oracle-fifty-atomic/2"
+  ],
+  "stake_v5_artifact_sha256": "c91926f37be2415e14f9956379ec98fde9f60ab86d0817808415267701edbec9",
+  "fifty_v2_artifact_sha256": "d02d3cc82ffc572ca8fa52de4d23c1193c9dc9d9a1aac86b2929da924815e6fd"
 }

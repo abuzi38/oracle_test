@@ -89,7 +89,9 @@ impl Rewards {
     fn resolve_stake(&self, chain: &Chain, rows: &[Value]) -> Result<Option<Value>> {
         let mut descriptors = std::collections::BTreeMap::new();
         let mut configured = Vec::new();
-        if !self.config.governance_registration.is_null() {
+        if !self.config.governance_registration.is_null()
+            && self.config.governance_registration["protocol"] != 5
+        {
             configured.push(self.config.governance_registration.clone());
         }
         configured.extend_from_slice(rows);

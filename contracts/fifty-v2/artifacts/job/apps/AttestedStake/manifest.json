@@ -1,0 +1,68 @@
+{
+  "app": "AttestedStake",
+  "root": "oracle-node-stake-next/contracts/fifty-v2/vendor/attested_stake.ag",
+  "modules": [
+    "oracle-node-stake-next/contracts/fifty-v2/vendor/attested_stake.ag"
+  ],
+  "templates": [
+    { "actor": "Stake", "symbol": "gen__stake_template", "hash": null }
+  ],
+  "actors": [
+    {
+      "name": "Stake",
+      "state": "StakeState",
+      "sil": "sil/Stake.sil",
+      "entries": [
+        {
+          "name": "attest",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Stake"] }, { "name": "proof", "auth_index": 1, "actors": ["Stake"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Stake", "state": "kept" } }, { "output": "proof", "successor": { "kind": "constructed", "actor": "Stake", "state": "attested" } }]
+        },
+        {
+          "name": "advance",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Stake"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Stake", "state": "kept" } }]
+        },
+        {
+          "name": "withdraw",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        },
+        {
+          "name": "reduce",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Stake"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Stake", "state": "updated" } }]
+        },
+        {
+          "name": "topup",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Stake"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Stake", "state": "updated" } }]
+        },
+        {
+          "name": "consume",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Stake"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Stake", "state": "kept" } }]
+        },
+        {
+          "name": "reclaim",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

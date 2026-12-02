@@ -44,8 +44,48 @@ fn inputs(prepared: &Value) -> Result<BTreeSet<String>> {
     ensure!(!result.is_empty(), "empty signer input set");
     Ok(result)
 }
+fn extra_funding(request: &Value) -> Result<Vec<crate::fifty::FundingInput>> {
+    if request["fifty_extra_funding"].is_null() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_value(
+        request["fifty_extra_funding"].clone(),
+    )?)
+}
 fn semantic(request: &Value) -> Result<Option<(String, String)>> {
     let operation = text(&request["operation"])?;
+    if operation == "stake-v5-reclaim" {
+        crate::wallet::receipts::validate_v5_reclaim(request, text(&request["node_key"])?)?;
+        let point = &request["receipt"]["utxo"]["outpoint"];
+        return Ok(Some((
+            format!(
+                "stake-v5-reclaim:{}:{}:{}",
+                text(&point["transactionId"])?,
+                uint(&point["index"])?,
+                text(&request["node_key"])?
+            ),
+            hash(
+                &serde_json::json!({"stake":request["stake"],"state":request["receipt"]["state"]}),
+            )?,
+        )));
+    }
+    if operation == "attested-reclaim" {
+        let node: [u8; 32] = hex::decode(text(&request["node_key"])?)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid reclaim node"))?;
+        crate::attested::builder::validate_reclaim(request, node)?;
+        let (stake, state) = crate::attested::builder::reclaim_state(request, node)?;
+        let point = &request["receipt"]["utxo"]["outpoint"];
+        return Ok(Some((
+            format!(
+                "attested-reclaim:{}:{}:{}",
+                text(&point["transactionId"])?,
+                uint(&point["index"])?,
+                text(&request["node_key"])?
+            ),
+            hash(&serde_json::json!({"stake":stake,"state":state}))?,
+        )));
+    }
     if operation == "fifty-activate" {
         let mut r: crate::fifty::ActivationRequest =
             serde_json::from_value(request["activation"].clone())?;
@@ -62,7 +102,19 @@ fn semantic(request: &Value) -> Result<Option<(String, String)>> {
         }
         r.funding.utxo.block_daa_score = 0;
         r.funding.fee = 0;
-        return Ok(Some((key, hash(&serde_json::to_value(r)?)?)));
+        let mut extras = extra_funding(request)?;
+        for extra in &mut extras {
+            extra.utxo.block_daa_score = 0;
+            extra.fee = 0;
+        }
+        // Existing no-extra activation commitments must survive an update.
+        if extras.is_empty() {
+            return Ok(Some((key, hash(&serde_json::to_value(r)?)?)));
+        }
+        return Ok(Some((
+            key,
+            hash(&serde_json::json!({"activation":r,"extra_funding":extras}))?,
+        )));
     }
     if matches!(operation, "fifty-receipt" | "fifty-admit") {
         let (job, origin, value) = if operation == "fifty-admit" {
@@ -117,18 +169,20 @@ fn first_birth_repair(request: &Value, prepared: &Value) -> Result<bool> {
         let identities = prepared["inputs"]
             .as_array()
             .context("fifty activation repair identities required")?;
-        if old.len() != 4
-            || identities.len() != 4
+        let extras = extra_funding(request)?;
+        if old.len() != 4 + extras.len()
+            || identities.len() != 4 + extras.len()
             || uint(&old[0]["utxoEntry"]["blockDaaScore"])? == r.job.utxo.block_daa_score
         {
             return Ok(false);
         }
-        let candidates = [
+        let mut candidates = vec![
             (&r.job.outpoint, &r.job.utxo),
             (&r.pledge.outpoint, &r.pledge.utxo),
             (&r.token.outpoint, &r.token.utxo),
             (&r.funding.outpoint, &r.funding.utxo),
         ];
+        candidates.extend(extras.iter().map(|extra| (&extra.outpoint, &extra.utxo)));
         for ((point, entry), (previous, identity)) in
             candidates.into_iter().zip(old.iter().zip(identities))
         {
@@ -166,18 +220,20 @@ fn first_birth_repair(request: &Value, prepared: &Value) -> Result<bool> {
                 && prepared["fifty_origin"]["stake_id"] == r.stake.id()?.to_string(),
             "fifty repair origin changed"
         );
-        let candidates = [
+        let extras = extra_funding(request)?;
+        let mut candidates = vec![
             (&r.stake.outpoint, &r.stake.utxo),
             (&r.token.outpoint, &r.token.utxo),
             (&r.funding.outpoint, &r.funding.utxo),
         ];
+        candidates.extend(extras.iter().map(|extra| (&extra.outpoint, &extra.utxo)));
         let old = prepared["input_utxos"]
             .as_array()
             .context("fifty repair input proofs required")?;
         let identities = prepared["inputs"]
             .as_array()
             .context("fifty repair input identities required")?;
-        if old.len() != 3 || identities.len() != 3 {
+        if old.len() != 3 + extras.len() || identities.len() != 3 + extras.len() {
             return Ok(false);
         }
         for ((point, entry), (previous, identity)) in
@@ -256,6 +312,10 @@ impl Journal {
             && let Some((old,old_intent,response))=self.0.query_row("SELECT semantic_hash,intent_hash,response FROM signer_semantics WHERE action_key=?1",[key],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))).optional()? {
                 ensure!(old==digest,"conflicting statement for the same job round");
                 let frozen:Value=serde_json::from_str(&response)?;
+                // Explicit owner reclaim may reprice the same financial
+                // inputs. The intent hash excludes only fee policy fields;
+                // receipt identity/state and every funding proof remain bound.
+                if matches!(text(&request["operation"])?,"attested-reclaim"|"stake-v5-reclaim") && old_intent==intent(request)? { return Ok(None); }
                 // A competitor may consume the previous job head while leaving
                 // this node's stake, receipt and funding live. The request policy
                 // already proves the replacement canonical head through RPC.
@@ -369,6 +429,37 @@ mod tests {
         journal.record(&request(&changed), &new)?;
         assert_eq!(journal.existing(&original)?, Some(old));
         assert_eq!(journal.existing(&request(&changed))?, Some(new.clone()));
+        // Extra ordinary funding keeps exact ordered financial identities while
+        // allowing only live acceptance-DAA metadata to move after a reorg.
+        let mut extra = activation.funding.clone();
+        extra.outpoint.index = 10;
+        extra.fee = 0;
+        let mut old_extra = prepared(&activation, "extra100");
+        old_extra["inputs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"txid":extra.outpoint.transaction_id.to_string(),"index":10}));
+        old_extra["input_utxos"]
+            .as_array_mut()
+            .unwrap()
+            .push(crate::wallet::native::fifty::proof(
+                &extra.outpoint,
+                &extra.utxo,
+            ));
+        let mut extra_request = request(&changed);
+        extra.utxo.block_daa_score += 1;
+        extra_request["fifty_extra_funding"] = json!([extra]);
+        assert!(first_birth_repair(&extra_request, &old_extra)?);
+        let commitment = semantic(&extra_request)?;
+        extra_request["fifty_extra_funding"][0]["utxo"]["blockDaaScore"] = json!(52);
+        assert_eq!(
+            semantic(&extra_request)?,
+            commitment,
+            "DAA metadata cannot alter financial commitment"
+        );
+        extra_request["fifty_extra_funding"][0]["outpoint"]["index"] = json!(11);
+        assert!(!first_birth_repair(&extra_request, &old_extra)?);
+        assert_ne!(semantic(&extra_request)?, commitment);
         let mut substituted = changed.clone();
         substituted.funding.outpoint.index += 1;
         assert!(journal.existing(&request(&substituted)).is_err());
@@ -468,6 +559,27 @@ mod tests {
             "no repair for inconsistent gate/token DAA"
         );
         changed = reaccepted;
+        let mut extra = receipt.funding.clone();
+        extra.outpoint.index = 10;
+        extra.fee = 0;
+        let mut old_extra = prepared(&receipt, "extra100");
+        old_extra["inputs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"txid":extra.outpoint.transaction_id.to_string(),"index":10}));
+        old_extra["input_utxos"]
+            .as_array_mut()
+            .unwrap()
+            .push(crate::wallet::native::fifty::proof(
+                &extra.outpoint,
+                &extra.utxo,
+            ));
+        let mut extra_request = request(&changed);
+        extra.utxo.block_daa_score += 1;
+        extra_request["fifty_extra_funding"] = json!([extra]);
+        assert!(first_birth_repair(&extra_request, &old_extra)?);
+        extra_request["fifty_extra_funding"][0]["utxo"]["amount"] = json!(100000001);
+        assert!(!first_birth_repair(&extra_request, &old_extra)?);
         changed.value[0] = 1;
         assert!(journal.existing(&request(&changed)).is_err());
         Ok(())

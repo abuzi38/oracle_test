@@ -187,18 +187,30 @@ fn sign(prepared: crate::fifty::PreparedTransaction, wallet: &Path) -> Result<Tr
 }
 #[test]
 fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas() -> Result<()> {
+    executor_profile(false)
+}
+#[test]
+fn accepted_v5_executor_preserves_choice_across_restart_reorg_and_competing_reward() -> Result<()> {
+    executor_profile(true)
+}
+fn executor_profile(v5: bool) -> Result<()> {
+    let registration = if v5 {
+        "stake-v5-register"
+    } else {
+        "attested-register"
+    };
     let tmp = tempfile::tempdir()?;
     let wallet = Wallet::new(&tmp.path().join("wallet.json"));
     let identity = wallet.init()?;
     let key = text(&identity["node_key"])?;
     let token = token_program(crate::attested::MIN_STAKE, &hex::decode(key)?, 0)?;
-    let registered=wallet.call("attested-register",json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":key,"amount_raw":crate::attested::MIN_STAKE.to_string(),"token_utxos":[{"amount_raw":crate::attested::MIN_STAKE.to_string(),"outpoint":{"transactionId":hash(70),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(71),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
+    let registered=wallet.call(registration,json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":key,"amount_raw":crate::attested::MIN_STAKE.to_string(),"token_utxos":[{"amount_raw":crate::attested::MIN_STAKE.to_string(),"outpoint":{"transactionId":hash(70),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(71),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
     let mut stake = registered["stake_state"].clone();
     for name in ["gate", "token"] {
         stake[name]["utxoEntry"]["blockDaaScore"] = json!("100");
     }
     let config = Config::from_value(
-        &json!({"database":"state.sqlite3","wallet":"wallet.json","governance_registration":stake,"max_fee_sompi":25_000_000}),
+        &json!({"database":"state.sqlite3","wallet":"wallet.json","governance_registration":stake,"max_fee_sompi":if v5{50_000_000}else{25_000_000}}),
         tmp.path(),
     )?;
     let genesis_entries = vec![stake["gate"].clone(), stake["token"].clone()];
@@ -215,13 +227,20 @@ fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas()
             ambiguous: false,
         }),
     });
-    let adapter = FiftyAdapter::embedded()?;
+    let adapter = if v5 {
+        crate::fifty_v2::embedded()?
+    } else {
+        FiftyAdapter::embedded()?
+    };
     let query_at = now() - 60;
-    let manifest = crate::fifty_manifest::make_manifest(
+    let mut manifest = crate::fifty_manifest::make_manifest(
         &json!({"name":"Runtime price","query_at":query_at,"sources":[{"url":"https://api.example.com/price","profile":"get-json/1","select":{"kind":"pointer","path":"/price"},"as":"json","stamp":null,"limit":4096}]}),
         key,
         &hash(21),
     )?;
+    if v5 {
+        manifest["profile"] = json!(crate::fifty_manifest::PROFILE_V2);
+    }
     let ts = state! {amount:crate::fifty::PLEDGE_ATOMS,owner:hex::decode(key)?,owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0u8;32],extension_commitment:vec![0u8;32]};
     let token = ChainCell {
         actor: TOKEN_ACTOR.into(),
@@ -379,7 +398,7 @@ fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas()
     let other_identity = other.init()?;
     let other_key = text(&other_identity["node_key"])?;
     let other_token = token_program(crate::attested::MIN_STAKE, &hex::decode(other_key)?, 0)?;
-    let other_registered=other.call("attested-register",json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":other_key,"amount_raw":crate::attested::MIN_STAKE.to_string(),"token_utxos":[{"amount_raw":crate::attested::MIN_STAKE.to_string(),"outpoint":{"transactionId":hash(80),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&other_token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(81),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{other_key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
+    let other_registered=other.call(registration,json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":other_key,"amount_raw":crate::attested::MIN_STAKE.to_string(),"token_utxos":[{"amount_raw":crate::attested::MIN_STAKE.to_string(),"outpoint":{"transactionId":hash(80),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&other_token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(81),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{other_key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
     let mut other_stake = other_registered["stake_state"].clone();
     for name in ["gate", "token"] {
         other_stake[name]["utxoEntry"]["blockDaaScore"] = json!("100");
@@ -389,22 +408,36 @@ fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas()
         .unwrap()
         .entries
         .extend([other_stake["gate"].clone(), other_stake["token"].clone()]);
-    let state = crate::attested::builder::stake_from_descriptor(&other_stake)?;
+    let (other_state, other_token_state, other_origin) = if v5 {
+        let state = crate::stake_v5::builder::stake_from_descriptor(&other_stake)?;
+        let artifacts = crate::stake_v5::artifacts()?;
+        (
+            state.to_state()?,
+            crate::stake_v5::builder::locked_token_state(&artifacts.builder()?, &state)?,
+            state.origin_author.native()?,
+        )
+    } else {
+        let state = crate::attested::builder::stake_from_descriptor(&other_stake)?;
+        let artifacts = crate::attested::artifacts()?;
+        (
+            state.to_state()?,
+            crate::attested::builder::locked_token_state(&artifacts.builder()?, &state)?,
+            state.origin_author.native()?,
+        )
+    };
     let (point, entry) = crate::wallet::native::entry(&other_stake["gate"])
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let other_gate = ChainCell {
         actor: STAKE.into(),
-        state: state.to_state()?,
+        state: other_state,
         outpoint: point,
         utxo: entry,
     };
-    let artifacts = crate::attested::artifacts()?;
-    let builder = artifacts.builder()?;
     let (point, entry) = crate::wallet::native::entry(&other_stake["token"])
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let other_tokens = ChainCell {
         actor: TOKEN_ACTOR.into(),
-        state: crate::attested::builder::locked_token_state(&builder, &state)?,
+        state: other_token_state,
         outpoint: point,
         utxo: entry,
     };
@@ -434,7 +467,7 @@ fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas()
         job_origin: g.funding.outpoint,
         stake: other_gate,
         token: other_tokens,
-        stake_origin: state.origin_author.native()?,
+        stake_origin: other_origin,
         value: other_value,
         funding: other_funding,
     };
@@ -475,14 +508,14 @@ fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas()
         token: other_tokens,
         receipt: other_receipt,
         job_origin: g.funding.outpoint,
-        stake_origin: state.origin_author.native()?,
+        stake_origin: other_origin,
         value: other_value,
         funding: other_funding,
         current_daa: 2_000_000,
     };
     let admission = other.call(
         "fifty-admit",
-        json!({"admission":ar,"node_key":other_key,"max_fee_sompi":"25000000"}),
+        json!({"admission":ar,"node_key":other_key,"max_fee_sompi":config.max_fee_sompi.to_string()}),
     )?;
     let admission_tx: Transaction =
         crate::chain::rpc::to_native_transaction(&admission["transaction"])?.try_into()?;
@@ -526,5 +559,12 @@ fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas()
     e.step()?;
     assert_eq!(*api.0.lock().unwrap(), 1);
     assert!(e.store.reserved_inputs()?.is_empty());
+    let receipt_balance =
+        crate::wallet::receipts::balance(&e.chain, &e.store, &e.wallet, &e.config)?;
+    assert_eq!(
+        receipt_balance["receipt_count"], 1,
+        "the accepted answer proof remains explicitly reclaimable after reward"
+    );
+    assert_eq!(receipt_balance["receipt_carrier_sompi"], "50000000");
     Ok(())
 }

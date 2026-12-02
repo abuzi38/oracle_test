@@ -267,3 +267,144 @@ fn wallet_bridge_finalizes_unactivated_job_atomically() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn wallet_bridge_combines_three_token_and_three_kas_inputs() -> Result<()> {
+    for profile in [
+        crate::fifty_manifest::PROFILE,
+        crate::fifty_manifest::PROFILE_V2,
+    ] {
+        let (mut r, k) = create(PLEDGE_ATOMS / 3)?;
+        r["manifest"]["profile"] = json!(profile);
+        let mut tokens = vec![];
+        let mut funding = vec![];
+        for tag in 10..13 {
+            let mut t = r["token_utxos"][0].clone();
+            t["outpoint"]["transactionId"] = json!(format!("{tag:02x}").repeat(32));
+            tokens.push(t);
+            let mut f = r["funding_utxos"][0].clone();
+            f["outpoint"]["transactionId"] = json!(format!("{:02x}", tag + 10).repeat(32));
+            f["utxoEntry"]["amount"] = json!((35 * KAS).to_string());
+            funding.push(f);
+        }
+        r["token_utxos"] = json!(tokens);
+        r["funding_utxos"] = json!(funding);
+        let prepared = run(&r)?;
+        assert_eq!(prepared["sign_inputs"].as_array().unwrap().len(), 6);
+        let signed = sign(&r, &k)?;
+        let result = run(
+            &json!({"operation":"fifty-finalize","prepared":prepared,"signed_tx_json":serde_json::to_string(&signed)?}),
+        )?;
+        assert_eq!(result["vm_verified"], true);
+        assert_eq!(result["profile"], profile);
+        let mut duplicate = r.clone();
+        duplicate["token_utxos"][1] = duplicate["token_utxos"][0].clone();
+        assert!(run(&duplicate).is_err());
+        let mut foreign = r.clone();
+        foreign["funding_utxos"][1]["utxoEntry"]["isCoinbase"] = json!(true);
+        assert!(run(&foreign).is_err());
+        let mut wrong_id = r.clone();
+        wrong_id["token_utxos"][1]["utxoEntry"]["covenantId"] = json!("aa".repeat(32));
+        assert!(run(&wrong_id).is_err());
+        let mut short = r.clone();
+        short["token_utxos"] = json!([tokens[0], tokens[1]]);
+        assert!(run(&short).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn new_wallet_job_returns_full_terminal_anchor() -> Result<()> {
+    let (mut r, k) = create(PLEDGE_ATOMS)?;
+    r["manifest"]["profile"] = json!(crate::fifty_manifest::PROFILE_V2);
+    let (_, p, _, _) = prepare(&r)?;
+    let signed = sign(&r, &k)?;
+    let tx = p.complete_signatures(&signatures(
+        &json!({"signed_tx_json":serde_json::to_string(&signed)?}),
+        &p,
+        &wallet(&p)?,
+        &key(&r)?,
+    )?)?;
+    let cells: Vec<_> = p
+        .next_states
+        .iter()
+        .map(|(i, a, s)| ChainCell::from_tx(&tx, *i, 500000000, a.clone(), s.clone()))
+        .collect::<Result<_>>()?;
+    let native: GenesisRequest = serde_json::from_value(request(&r, 1000000)?.0)?;
+    let mut close = r.clone();
+    close["operation"] = json!("fifty-prepare-finalize");
+    close["head"] = json!({"native_cells":{"job":cells[0],"pledge":cells[1],"token":cells[2]},"job_origin":native.funding.outpoint});
+    let prepared = run(&close)?;
+    let signed = sign(&close, &k)?;
+    let result = run(
+        &json!({"operation":"fifty-finalize","prepared":prepared,"signed_tx_json":serde_json::to_string(&signed)?}),
+    )?;
+    let tx: Transaction =
+        crate::chain::rpc::to_native_transaction(&result["transaction"])?.try_into()?;
+    let states: Vec<(u32, String, State)> = serde_json::from_value(result["next_states"].clone())?;
+    let (index, actor, state) = states
+        .into_iter()
+        .find(|(_, a, _)| a == JOB)
+        .context("closed job")?;
+    let job = ChainCell::from_tx(&tx, index, 500000010, actor, state)?;
+    let mut reclaim = r.clone();
+    reclaim["operation"] = json!("fifty-prepare-anchor-reclaim");
+    reclaim["head"] = json!({"native_cells":{"job":job},"job_origin":native.funding.outpoint});
+    let prepared = run(&reclaim)?;
+    let signed = sign(&reclaim, &k)?;
+    let refund = run(
+        &json!({"operation":"fifty-finalize","prepared":prepared,"signed_tx_json":serde_json::to_string(&signed)?}),
+    )?;
+    assert_eq!(refund["vm_verified"], true);
+    assert_eq!(
+        refund["transaction"]["outputs"][0]["amount"],
+        KAS.to_string()
+    );
+    assert!(refund["transaction"]["outputs"][0]["covenant"].is_null());
+    struct ReclaimedRpc;
+    impl crate::chain::rpc::Rpc for ReclaimedRpc {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            match method {
+                "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                "getBlockDagInfo" => Ok(
+                    json!({"networkName":"kaspa-mainnet","pastMedianTime":crate::config::now()*1000,"virtualDaaScore":500000020}),
+                ),
+                "getBlock" => Ok(
+                    json!({"block":{"header":{"timestamp":crate::config::now()*1000,"blueScore":500000020},"verboseData":{"hash":request["hash"],"selectedParentHash":"44".repeat(32),"isChainBlock":true}}}),
+                ),
+                _ => bail!("reclaimed result must not claim or request a live anchor"),
+            }
+        }
+    }
+    let row = json!({"status":"closed","anchor":"33".repeat(32),"record":{"manifest":r["manifest"],"job":job,"job_origin":native.funding.outpoint,"anchor_spent":{"anchor":"33".repeat(32),"txid":refund["transaction_id"]}}});
+    let chain = crate::chain::Chain::new(
+        std::sync::Arc::new(ReclaimedRpc),
+        std::path::Path::new("unused"),
+    );
+    let head = head_from_row(&row, &chain)?;
+    assert_eq!(head["live_anchor"], false);
+    assert_eq!(head["utxos"], json!([]));
+    assert_eq!(head["count"], 0);
+    assert!(head["anchor_spent"].is_object());
+    Ok(())
+}
+
+#[test]
+fn wallet_bridge_carrier_shortfall_selects_next_cash_input() -> Result<()> {
+    let (mut r, k) = create(PLEDGE_ATOMS + 1)?;
+    r["token_utxos"][0]["utxoEntry"]["amount"] = json!("70040020");
+    let mut first = r["funding_utxos"][0].clone();
+    first["utxoEntry"]["amount"] = json!((102 * KAS + 10_000_000).to_string());
+    let mut second = first.clone();
+    second["outpoint"]["transactionId"] = json!("ab".repeat(32));
+    second["utxoEntry"]["amount"] = json!((2 * KAS).to_string());
+    r["funding_utxos"] = json!([first, second]);
+    let prepared = run(&r)?;
+    assert_eq!(prepared["sign_inputs"].as_array().unwrap().len(), 3);
+    let signed = sign(&r, &k)?;
+    let result = run(
+        &json!({"operation":"fifty-finalize","prepared":prepared,"signed_tx_json":serde_json::to_string(&signed)?}),
+    )?;
+    assert_eq!(result["vm_verified"], true);
+    Ok(())
+}

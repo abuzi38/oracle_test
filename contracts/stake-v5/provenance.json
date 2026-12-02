@@ -1,0 +1,19 @@
+{
+  "profile": "oracle-stake-v5/1",
+  "compiler": {
+    "argent": "9a9f4b107116d0b259fae629f200fa3b663e7e9d",
+    "silverscript": "3ed973335b59269293564805cc2c58a14595ec03",
+    "kaspa": "a41a333b08848f41bf737b72592e463a6011b8ac",
+    "argent_lock_sha256": "613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6"
+  },
+  "transaction_version": 1,
+  "maturity_policy": "entire stake age resets after every increase or partial withdrawal",
+  "files": {
+    "README.md": "6a58a90db06615bf1b2adc5521eb2eb38cca2ecb158dbbe155a20327a1118d9d",
+    "VALIDATION.md": "5c18deb732bb1ca47fef66b2e3e40c1fe182d330ca2aeaa1d112fa7bda3b7756",
+    "attested_stake.ag": "e787c0fb3af8f05690feda18554dc33d34a549401173b11b7f6f5f80e92519d5",
+    "build/artifact.json": "c91926f37be2415e14f9956379ec98fde9f60ab86d0817808415267701edbec9",
+    "build/manifest.json": "9f1096843962967bf685a3ad658f845e2f97f340f2117381faac88f922d7fb46",
+    "build/sil/Stake.sil": "99b0de91f3e375a4e6a027031005e6983b9c9672c60db09b8ab64f7c6e2a04d7"
+  }
+}

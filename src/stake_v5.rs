@@ -1,0 +1,89 @@
+//! Versioned additive stake. Any amount change resets the whole stake age.
+use anyhow::{Result, ensure};
+use argent_artifact::Artifact;
+use argent_runtime::{ArtifactBundle, ArtifactValue, TxBuilder, state};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+pub mod builder;
+pub use crate::attested::Outpoint;
+pub type State = BTreeMap<String, ArtifactValue>;
+pub const PROTOCOL: u16 = 5;
+pub const STAKE_ACTOR: &str = "attested_stake::Stake";
+pub const TOKEN_ACTOR: &str = crate::attested::TOKEN_ACTOR;
+pub const CARRIER: u64 = 100_000_000;
+pub const RECEIPT_CARRIER: u64 = 50_000_000;
+pub const MATURITY_DAA: u64 = 864_000;
+pub const TIER_ATOMS: u64 = 700_000_000_000;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StakeState {
+    pub network: [u8; 32],
+    pub node: [u8; 32],
+    pub amount_atoms: u64,
+    pub genesis_atoms: u64,
+    pub origin_author: Outpoint,
+    pub birth_daa: u64,
+}
+impl StakeState {
+    pub fn new(
+        network: [u8; 32],
+        node: [u8; 32],
+        amount_atoms: u64,
+        origin_author: Outpoint,
+    ) -> Result<Self> {
+        let value = Self {
+            network,
+            node,
+            amount_atoms,
+            genesis_atoms: amount_atoms,
+            origin_author,
+            birth_daa: 0,
+        };
+        value.to_state()?;
+        Ok(value)
+    }
+    pub fn to_state(&self) -> Result<State> {
+        ensure!(
+            (1..=i64::MAX as u64).contains(&self.amount_atoms)
+                && (1..=i64::MAX as u64).contains(&self.genesis_atoms),
+            "positive bounded stake quantity required"
+        );
+        secp256k1::XOnlyPublicKey::from_slice(&self.node)?;
+        Ok(
+            state! {receipt:false,birthDaa:self.birth_daa.to_le_bytes().to_vec(),jobId:vec![0;32],answerHash:vec![0;32],round:vec![0;8],totalAtoms:self.amount_atoms.to_le_bytes().to_vec(),nodeKey:self.node,network:self.network,tokenId:hex::decode(crate::chain::contracts::TOKEN_ID)?,tokenTemplateHash:hex::decode(crate::chain::contracts::TEMPLATE)?,tokenPrefixLen:1i64,tokenSuffixLen:3885i64,tokenExtension:vec![0;32],tokenDecimals:8i64,genesisAtoms:self.genesis_atoms as i64},
+        )
+    }
+}
+pub struct Artifacts {
+    pub stake: Artifact,
+    pub token: Artifact,
+}
+impl Artifacts {
+    pub fn builder(&self) -> Result<TxBuilder<'_>> {
+        Ok(TxBuilder::from_bundle(
+            &ArtifactBundle::new(&self.stake)?.with_artifact(&self.token)?,
+        )?)
+    }
+}
+pub fn artifacts() -> Result<Artifacts> {
+    use sha2::{Digest, Sha256};
+    ensure!(
+        hex::encode(Sha256::digest(include_bytes!(
+            "../contracts/stake-v5/build/artifact.json"
+        ))) == "c91926f37be2415e14f9956379ec98fde9f60ab86d0817808415267701edbec9",
+        "stake-v5 artifact pin differs"
+    );
+    ensure!(
+        hex::encode(Sha256::digest(include_bytes!(
+            "../contracts/vendor/kcc20/upstream-token-artifact.json"
+        ))) == "150957d0caf5b3524d1dba3d0520ad996585ac031ba10b2de795a55b52d5d432",
+        "KCC artifact pin differs"
+    );
+
+    Ok(Artifacts {
+        stake: serde_json::from_slice(include_bytes!("../contracts/stake-v5/build/artifact.json"))?,
+        token: serde_json::from_slice(include_bytes!(
+            "../contracts/vendor/kcc20/upstream-token-artifact.json"
+        ))?,
+    })
+}

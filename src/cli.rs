@@ -16,8 +16,12 @@ pub enum Command {
     WalletInit,
     WalletInfo,
     WalletBalance,
+    ReceiptBalance,
+    ReceiptReclaim(String),
     StakeDeposit(String),
     StakeWithdraw,
+    StakeTopup(String),
+    StakeWithdrawPartial(String),
     Prepare(PathBuf),
     Submit(PathBuf),
     JobBuilder(PathBuf),
@@ -33,6 +37,7 @@ pub struct Arguments {
     pub command: Command,
     pub observe: bool,
     pub ticks: Option<u64>,
+    pub stake_profile: u16,
 }
 
 impl Arguments {
@@ -43,6 +48,7 @@ impl Arguments {
             command: Command::Run,
             observe: false,
             ticks: None,
+            stake_profile: 4,
         };
         let mut seen = BTreeSet::new();
         while let Some(option) = args.next() {
@@ -68,6 +74,10 @@ impl Arguments {
                 "--wallet-init" => Some(Command::WalletInit),
                 "--wallet-info" => Some(Command::WalletInfo),
                 "--wallet-balance" => Some(Command::WalletBalance),
+                "--receipt-balance" => Some(Command::ReceiptBalance),
+                "--receipt-reclaim" => Some(Command::ReceiptReclaim(
+                    args.next().context("receipt TXID:INDEX required")?,
+                )),
                 "--contracts" => Some(Command::Contracts),
                 "--contract-source" => Some(Command::ContractSource(
                     args.next().context("contract identifier required")?,
@@ -76,6 +86,25 @@ impl Arguments {
                     args.next().context("SOLUNI504E amount required")?,
                 )),
                 "--stake-withdraw" => Some(Command::StakeWithdraw),
+                "--stake-topup" => Some(Command::StakeTopup(
+                    args.next().context("SOLUNI504E increment required")?,
+                )),
+                "--stake-withdraw-amount" => Some(Command::StakeWithdrawPartial(
+                    args.next()
+                        .context("SOLUNI504E withdrawal amount required")?,
+                )),
+                "--stake-profile" => {
+                    result.stake_profile = match args
+                        .next()
+                        .context("stake profile v4 or v5 required")?
+                        .as_str()
+                    {
+                        "v4" => 4,
+                        "v5" => 5,
+                        _ => bail!("stake profile must be v4 or v5"),
+                    };
+                    None
+                }
                 "--prepare-request" => Some(Command::Prepare(
                     args.next().context("JSON input path required")?.into(),
                 )),
@@ -122,6 +151,24 @@ impl Arguments {
             result.command == Command::Run || !result.observe && result.ticks.is_none(),
             "--observe, --once and --ticks are daemon options"
         );
+        ensure!(
+            result.stake_profile == 4
+                || matches!(
+                    result.command,
+                    Command::StakeDeposit(_)
+                        | Command::StakeTopup(_)
+                        | Command::StakeWithdrawPartial(_)
+                        | Command::StakeWithdraw
+                ),
+            "--stake-profile v5 is only for explicit stake commands"
+        );
+        ensure!(
+            !matches!(
+                result.command,
+                Command::StakeTopup(_) | Command::StakeWithdrawPartial(_)
+            ) || result.stake_profile == 5,
+            "installments require explicit --stake-profile v5"
+        );
         Ok(result)
     }
 }
@@ -138,8 +185,13 @@ Commands:
   --wallet-init            Initialize a wallet once; managed recovery key shown on terminal only
   --wallet-info            Show the existing public wallet identity
   --wallet-balance         Verify current owned UTXOs
+  --receipt-balance        Verify journal-discovered refundable receipt carriers
+  --receipt-reclaim TXID:INDEX  Explicitly return one receipt carrier; spends answer proof
   --stake-deposit AMOUNT   Deposit SOLUNI504E stake; submit once, without request files
   --stake-withdraw         Return the current stake; submit once, without request files
+  --stake-profile v4|v5    Explicit stake profile; default v4, never migrates funds
+  --stake-topup AMOUNT     Add tokens to v5 stake; requires --stake-profile v5
+  --stake-withdraw-amount AMOUNT  Reduce v5 stake; requires --stake-profile v5
   --prepare-request FILE   Prepare and store an operator transaction
   --submit-prepared FILE   Validate and submit an exact stored transaction
   --fifty-builder FILE     Build/validate an atomic fifty-answer job offline

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, str::FromStr};
 pub const PROFILE: &str = "oracle-fifty-atomic/1";
+pub const PROFILE_V2: &str = "oracle-fifty-atomic/2";
 pub const SOURCE_POLICY: &str = "random-successful-source";
 pub fn validate(manifest: &Value) -> Result<()> {
     protocol::fields(
@@ -22,7 +23,8 @@ pub fn validate(manifest: &Value) -> Result<()> {
         &[],
     )?;
     ensure!(
-        manifest["profile"] == PROFILE && manifest["network"] == "kaspa-mainnet",
+        (manifest["profile"] == PROFILE || manifest["profile"] == PROFILE_V2)
+            && manifest["network"] == "kaspa-mainnet",
         "unsupported fifty profile/network"
     );
     ensure!(
@@ -56,8 +58,13 @@ pub fn validate(manifest: &Value) -> Result<()> {
     Ok(())
 }
 pub fn make_manifest(settings: &Value, key: &str, nonce: &str) -> Result<Value> {
-    protocol::fields(settings, &["name", "query_at", "sources"], &[])?;
-    let manifest = json!({"profile":PROFILE,"network":"kaspa-mainnet","name":settings["name"],"owner":key,"nonce":nonce,"query_at":settings["query_at"],"sources":settings["sources"],"source_policy":SOURCE_POLICY});
+    protocol::fields(settings, &["name", "query_at", "sources"], &["profile"])?;
+    let profile = settings
+        .get("profile")
+        .unwrap_or(&Value::Null)
+        .as_str()
+        .unwrap_or(PROFILE);
+    let manifest = json!({"profile":profile,"network":"kaspa-mainnet","name":settings["name"],"owner":key,"nonce":nonce,"query_at":settings["query_at"],"sources":settings["sources"],"source_policy":SOURCE_POLICY});
     validate(&manifest)?;
     Ok(manifest)
 }
@@ -69,7 +76,7 @@ pub fn hash(manifest: &Value) -> Result<String> {
 /// Its legacy payment fields never become a fifty on-chain job or payment.
 pub fn legacy_collection_manifest(manifest: &Value) -> Result<Value> {
     validate(manifest)?;
-    crate::job_builder::make_manifest(
+    crate::job_builder::make_collection_manifest(
         &json!({"name":manifest["name"],"query_at":manifest["query_at"],"sources":manifest["sources"]}),
         manifest["owner"].as_str().context("owner")?,
         manifest["query_at"].as_u64().context("query_at")?,

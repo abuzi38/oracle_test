@@ -164,7 +164,7 @@ impl Daemon {
             } else {
                 let cell: crate::fifty::ChainCell =
                     serde_json::from_value(row["record"]["job"].clone())?;
-                let view = crate::fifty::FiftyAdapter::embedded()?.validate_job(&cell)?;
+                let view = crate::fifty::adapter_for_cell(&cell)?.validate_job(&cell)?;
                 let already_answered = self.wallet_state.as_ref().is_some_and(|w| {
                     view.records
                         .iter()

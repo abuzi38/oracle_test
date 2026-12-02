@@ -2,8 +2,8 @@
 //! this worker owns API collection, signer requests, durable intents and sends.
 use super::*;
 use crate::fifty::{
-    ActivationRequest, AdmissionRequest, ChainCell, FiftyAdapter, FundingInput, ReceiptRequest,
-    STAKE, TOKEN_ACTOR,
+    ActivationRequest, AdmissionRequest, ChainCell, FundingInput, ReceiptRequest, STAKE,
+    TOKEN_ACTOR,
 };
 use argent_runtime::ArtifactValue;
 use kaspa_consensus_core::tx::TransactionOutpoint;
@@ -201,7 +201,7 @@ impl Executor {
                 continue;
             }
             let job: ChainCell = serde_json::from_value(record["job"].clone())?;
-            let adapter = FiftyAdapter::embedded()?;
+            let adapter = crate::fifty::adapter_for_cell(&job)?;
             let view = adapter.validate_job(&job)?;
             if view.phase == 0 {
                 // Permissionless activation still uses only this wallet's fee input.
@@ -220,7 +220,7 @@ impl Executor {
                 let Some(live_job) = self.chain.live_fifty_cell(&job)? else {
                     continue;
                 };
-                let (gate, _, _) = self.stake()?;
+                let (gate, _, _) = self.stake(&job)?;
                 let stored_birth = match gate.state.get("birthDaa") {
                     Some(ArtifactValue::Bytes(v)) if v.len() == 8 => {
                         u64::from_le_bytes(v.as_slice().try_into()?)
@@ -250,6 +250,7 @@ impl Executor {
                 let Some(token) = self.chain.live_fifty_cell(&token)? else {
                     continue;
                 };
+                let (funding, extra_funding) = self.funding(0)?;
                 let activation = ActivationRequest {
                     job: live_job,
                     pledge,
@@ -257,13 +258,13 @@ impl Executor {
                     job_origin: serde_json::from_value(record["job_origin"].clone())?,
                     consumer: None,
                     manifest: crate::protocol::canonical(manifest)?,
-                    funding: self.funding()?,
+                    funding,
                 };
                 self.ensure_current(&row)?;
                 let rate = rewards::recommended_fee_milli(
                     &self.chain.rpc.call("getFeeEstimate", &json!({}))?,
                 )?;
-                let mut prepared=self.wallet.call("fifty-activate",json!({"activation":activation,"node_key":self.identity.node_key,"max_fee_sompi":self.config.max_fee_sompi.to_string(),"fee_rate_milli":rate.to_string()}))?;
+                let mut prepared=self.wallet.call("fifty-activate",json!({"activation":activation,"fifty_extra_funding":extra_funding,"node_key":self.identity.node_key,"max_fee_sompi":self.config.max_fee_sompi.to_string(),"fee_rate_milli":rate.to_string()}))?;
                 crate::wallet::operator::attach_input_proofs(&mut prepared, &json!({}))?;
                 crate::wallet::operator::validate_prepared(&prepared)?;
                 crate::wallet::operator::validate_inputs(&self.chain, &prepared)?;
@@ -297,7 +298,7 @@ impl Executor {
                 return Ok(());
             }
             let id = text(&row["job_id"])?;
-            let (stake, token, origin) = self.stake()?;
+            let (stake, token, origin) = self.stake(&job)?;
             let birth = match stake.state.get("birthDaa") {
                 Some(ArtifactValue::Bytes(v)) if v.len() == 8 => {
                     u64::from_le_bytes(v.as_slice().try_into()?)
@@ -330,9 +331,13 @@ impl Executor {
                         .save_fifty_observation(id, &self.identity.node_key, &collected)?
                 };
             let value = crate::fifty::parse_decimal(text(&observation["selected_value"])?)?;
-            let funding = self.funding()?;
             let receipt = self.receipt(&job, &value)?;
-            let mut request = json!({"node_key":self.identity.node_key,"max_fee_sompi":self.config.max_fee_sompi.to_string()});
+            let (funding, extra_funding) = self.funding(if receipt.is_none() {
+                crate::fifty::KAS / 2
+            } else {
+                0
+            })?;
+            let mut request = json!({"node_key":self.identity.node_key,"max_fee_sompi":self.config.max_fee_sompi.to_string(),"fifty_extra_funding":extra_funding});
             let operation;
             if let Some(receipt) = receipt {
                 let admission = AdmissionRequest {
@@ -407,6 +412,11 @@ impl Executor {
             updated["payload"] = fresh;
             return Ok(updated);
         }
+        let mut extra_funding: Vec<FundingInput> = if frozen["fifty_extra_funding"].is_null() {
+            vec![]
+        } else {
+            serde_json::from_value(frozen["fifty_extra_funding"].clone())?
+        };
         let (operation, mut request) = if !frozen["fifty_activation_request"].is_null() {
             let mut activation: ActivationRequest =
                 serde_json::from_value(frozen["fifty_activation_request"].clone())?;
@@ -418,7 +428,7 @@ impl Executor {
                 .as_array()
                 .context("fifty_repair_proofs_missing")?;
             ensure!(
-                proofs.len() == 4,
+                proofs.len() == 4 + extra_funding.len(),
                 "fifty_repair_activation_exact_funding_required"
             );
             for (index, cell) in [
@@ -456,7 +466,10 @@ impl Executor {
             let proofs = fresh["input_utxos"]
                 .as_array()
                 .context("fifty_repair_proofs_missing")?;
-            ensure!(proofs.len() == 3, "fifty_repair_exact_funding_required");
+            ensure!(
+                proofs.len() == 3 + extra_funding.len(),
+                "fifty_repair_exact_funding_required"
+            );
             let parse = |index: usize| {
                 crate::wallet::native::entry(&proofs[index])
                     .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -503,6 +516,18 @@ impl Executor {
                 .context("fifty_repair_job_not_live")?;
             ("fifty-receipt", json!({"receipt":receipt}))
         };
+        let offset = if operation == "fifty-activate" { 4 } else { 3 };
+        for (index, input) in extra_funding.iter_mut().enumerate() {
+            let (point, entry) =
+                crate::wallet::native::entry(&fresh["input_utxos"][offset + index])
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            ensure!(
+                point == input.outpoint,
+                "fifty_repair_extra_funding_changed"
+            );
+            input.utxo = entry;
+        }
+        request["fifty_extra_funding"] = serde_json::to_value(extra_funding)?;
         request["node_key"] = json!(self.identity.node_key);
         request["max_fee_sompi"] = json!(self.config.max_fee_sompi.to_string());
         request["fee_rate_milli"] = frozen["fee_rate_milli"].clone();
@@ -539,7 +564,43 @@ impl Executor {
         );
         Ok(())
     }
-    fn stake(&self) -> Result<(ChainCell, ChainCell, TransactionOutpoint)> {
+    fn stake(&self, job: &ChainCell) -> Result<(ChainCell, ChainCell, TransactionOutpoint)> {
+        if crate::fifty_v2::embedded()?.validate_job(job).is_ok() {
+            let mut rows = crate::wallet::stake::live_v5_stakes(
+                &self.chain,
+                &self.config,
+                &self.store,
+                &self.identity.node_key,
+            )?;
+            ensure!(
+                rows.len() == 1,
+                "exactly one canonical V5 stake required for automatic Fifty2 execution"
+            );
+            let descriptor = rows.remove(0);
+            let state = crate::stake_v5::builder::stake_from_descriptor(&descriptor)?;
+            ensure!(
+                state.amount_atoms >= crate::stake_v5::TIER_ATOMS,
+                "V5 stake has no full voting tier"
+            );
+            let (outpoint, utxo) = crate::wallet::native::entry(&descriptor["gate"])
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let stake = ChainCell {
+                actor: STAKE.into(),
+                state: state.to_state()?,
+                outpoint,
+                utxo,
+            };
+            let (outpoint, utxo) = crate::wallet::native::entry(&descriptor["token"])
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let artifacts = crate::stake_v5::artifacts()?;
+            let token = ChainCell {
+                actor: TOKEN_ACTOR.into(),
+                state: crate::stake_v5::builder::locked_token_state(&artifacts.builder()?, &state)?,
+                outpoint,
+                utxo,
+            };
+            return Ok((stake, token, state.origin_author.native()?));
+        }
         let descriptor = self
             .rewards
             .current_stake(&self.chain, &self.store)?
@@ -594,7 +655,7 @@ impl Executor {
         }
         Ok(None)
     }
-    fn funding(&self) -> Result<FundingInput> {
+    fn funding(&self, carrier: u64) -> Result<(FundingInput, Vec<FundingInput>)> {
         let occupied = self.store.reserved_inputs()?;
         let mut cells = self.identity.current(&self.chain, &self.store, &occupied)?;
         cells.sort_by_key(|r| std::cmp::Reverse(uint(&r["utxoEntry"]["amount"]).unwrap_or(0)));
@@ -602,34 +663,60 @@ impl Executor {
             .config
             .fifty
             .as_ref()
-            .and_then(|v| v["fee_sompi"].as_u64())
+            .and_then(|v| v.get("fee_sompi"))
+            .map(uint)
+            .transpose()?
             .unwrap_or(1_000_000.min(self.config.max_fee_sompi));
         ensure!(
             fee > 0 && fee <= self.config.max_fee_sompi,
             "Fifty fee exceeds operator ceiling"
         );
+        let target = carrier
+            .checked_add(self.config.max_fee_sompi)
+            .context("funding target overflow")?;
+        let minimum = carrier
+            .checked_add(fee)
+            .context("funding minimum overflow")?;
+        let mut selected = vec![];
+        let mut total = 0u64;
         for row in cells {
             if row["asset"] != "kas" {
                 continue;
             }
             let (outpoint, utxo) =
                 crate::wallet::native::entry(&row).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-            if utxo.covenant_id.is_none()
-                && utxo.script_public_key
-                    == crate::wallet::native::p2pk(&hex::decode(&self.identity.node_key)?)
-                && utxo.amount > fee + crate::fifty::KAS / 2
+            if utxo.covenant_id.is_some()
+                || utxo.is_coinbase
+                || utxo.amount == 0
+                || utxo.script_public_key
+                    != crate::wallet::native::p2pk(&hex::decode(&self.identity.node_key)?)
             {
-                return Ok(FundingInput {
-                    outpoint,
-                    change_script: utxo.script_public_key.clone(),
-                    utxo,
-                    fee,
-                });
+                continue;
+            }
+            total = total
+                .checked_add(utxo.amount)
+                .context("funding total overflow")?;
+            selected.push(FundingInput {
+                outpoint,
+                change_script: utxo.script_public_key.clone(),
+                utxo,
+                fee: 0,
+            });
+            if total > target || selected.len() >= self.config.max_funding_inputs {
+                break;
             }
         }
-        anyhow::bail!("no unreserved Fifty fee funding")
+        ensure!(
+            total > minimum && !selected.is_empty(),
+            "insufficient unreserved ordinary KAS funding for measured fee and actual carrier"
+        );
+        let mut primary = selected.remove(0);
+        primary.fee = fee;
+        Ok((primary, selected))
     }
 }
+#[cfg(test)]
+use crate::fifty::FiftyAdapter;
 #[cfg(test)]
 #[path = "fifty_tests.rs"]
 mod tests;

@@ -158,6 +158,39 @@ pub fn validate_request(
     ensure!(request["node_key"] == node_key, "operator key mismatch");
     match operation {
         "send-kas" | "send-token" => {}
+        "stake-v5-register"
+        | "stake-v5-topup"
+        | "stake-v5-withdraw-partial"
+        | "stake-v5-withdraw"
+        | "stake-v5-reclaim" => {
+            ensure!(
+                request["network_id"]
+                    == hex::encode(crate::governance::network_id("kaspa-mainnet")),
+                "stake-v5 network differs"
+            );
+            ensure!(
+                request.get("redeem_script_hex").is_none() && request.get("answer_hash").is_none(),
+                "stake programs are reconstructed internally"
+            );
+            crate::stake_v5::artifacts()?;
+            if operation == "stake-v5-reclaim" {
+                super::receipts::validate_v5_reclaim(request, node_key)?;
+            }
+            if operation == "stake-v5-register" {
+                ensure!(
+                    (1..=i64::MAX as u64)
+                        .contains(&crate::protocol::money(&request["amount_raw"])?),
+                    "positive bounded stake quantity required"
+                );
+            } else {
+                let stake = crate::stake_v5::builder::stake_from_descriptor(&request["stake"])?;
+                ensure!(
+                    hex::encode(stake.node) == node_key
+                        && hex::encode(stake.network) == request["network_id"],
+                    "stake-v5 owner/network differs"
+                );
+            }
+        }
         "attested-register" | "attested-answer" | "attested-withdraw" | "attested-claim"
         | "attested-reclaim" => {
             crate::attested::artifacts()?;
@@ -170,6 +203,14 @@ pub fn validate_request(
                     crate::protocol::money(&request["amount_raw"])? >= crate::attested::MIN_STAKE,
                     "stake amount below minimum"
                 );
+            }
+            if operation == "attested-reclaim" {
+                crate::attested::builder::validate_reclaim(
+                    request,
+                    hex::decode(node_key)?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid node key"))?,
+                )?;
             }
 
             ensure!(

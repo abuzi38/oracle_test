@@ -278,6 +278,7 @@ fn collect_sources_independently(worker: &HttpWorker, job: &Value) -> Value {
                     started,
                     started + Duration::from_secs(5),
                     &Cancellation::default(),
+                    false,
                 )
             }))
             .unwrap_or_else(
@@ -499,5 +500,93 @@ fn fifty_numeric_json_strings_preserve_decimal_content() -> anyhow::Result<()> {
     let observation = worker.collect_fifty(&m, Some(1800000000), &Cancellation::default())?;
     assert_eq!(observation["selected_value"], "60493.00000");
     assert_eq!(observation["observations"][0]["value"], r#""60493.00000""#);
+    Ok(())
+}
+
+#[test]
+fn fifty_missing_credential_does_not_block_independent_public_source() -> Result<()> {
+    let source = manifest()["sources"][0].clone();
+    let mut private = source.clone();
+    private["url"] = json!("https://api.example.com/private");
+    private["auth"] =
+        json!({"ref":"missing","in":"header","name":"Authorization","prefix":"Bearer "});
+    let m = crate::fifty_manifest::make_manifest(
+        &json!({"name":"mixed sources","query_at":1800000000,"sources":[private,source]}),
+        "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+        &"11".repeat(32),
+    )?;
+    let f = fixture(br#"{"price":"12.34"}"#.to_vec(), "identity", 0);
+    let worker = HttpWorker::with_transport(json!({}), f.clone())?;
+    let result = worker.collect_fifty(&m, Some(1800000000), &Cancellation::default())?;
+    assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result["selected_source_index"], 1);
+    assert_eq!(result["selected_value"], "12.34");
+    assert_eq!(result["observations"][0]["status"], "error");
+    Ok(())
+}
+
+#[test]
+fn fifty_large_valid_manifest_collects_without_expanding_legacy_wire_limits() -> Result<()> {
+    let old = manifest();
+    let mut source = old["sources"][0].clone();
+    let mut headers = serde_json::Map::new();
+    for i in 0..6 {
+        headers.insert(format!("X-Public-Fixture-{i}"), json!("a".repeat(850)));
+    }
+    source["headers"] = Value::Object(headers);
+    let settings =
+        json!({"name":"large public Fifty request","query_at":1800000000,"sources":[source]});
+    for profile in [
+        crate::fifty_manifest::PROFILE,
+        crate::fifty_manifest::PROFILE_V2,
+    ] {
+        let mut settings = settings.clone();
+        settings["profile"] = json!(profile);
+        let m = crate::fifty_manifest::make_manifest(
+            &settings,
+            old["owner"].as_str().unwrap(),
+            &"33".repeat(32),
+        )?;
+        let size = crate::protocol::canonical(&m)?.len();
+        assert!((5 * 1024..7 * 1024).contains(&size), "fixture size {size}");
+        let synthetic = crate::fifty_manifest::legacy_collection_manifest(&m)?;
+        assert!(crate::protocol::canonical(&synthetic)?.len() > 4096);
+        assert!(crate::protocol::validate(&synthetic).is_err());
+        assert!(crate::protocol::pack_job(&synthetic).is_err());
+        assert!(
+            crate::protocol::extract_bytes(&synthetic, 0, br#"{"price":12.3400}"#, 1800000000)
+                .is_err()
+        );
+        let f = fixture(br#"{"price":12.3400}"#.to_vec(), "identity", 0);
+        let worker = HttpWorker::with_transport(json!({}), f.clone())?;
+        let result = worker.collect_fifty(&m, Some(1800000000), &Cancellation::default())?;
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result["selected_value"], "12.3400");
+        assert_eq!(result["manifest_hash"], crate::fifty_manifest::hash(&m)?);
+        assert!(worker.collect(&synthetic, 0, Some(1800000000)).is_err());
+        let mut oversized = m.clone();
+        for i in 6..10 {
+            oversized["sources"][0]["headers"][format!("X-Public-Fixture-{i}")] =
+                json!("a".repeat(850));
+        }
+        assert!(crate::protocol::canonical(&oversized)?.len() > 8192);
+        assert!(crate::fifty_manifest::validate(&oversized).is_err());
+        assert!(
+            worker
+                .collect_fifty(&oversized, Some(1800000000), &Cancellation::default())
+                .is_err()
+        );
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    }
+    let legacy_settings = json!({"name":settings["name"],"query_at":settings["query_at"],"sources":settings["sources"]});
+    assert!(
+        crate::job_builder::make_manifest(
+            &legacy_settings,
+            old["owner"].as_str().unwrap(),
+            1800000000,
+            &"33".repeat(32)
+        )
+        .is_err()
+    );
     Ok(())
 }

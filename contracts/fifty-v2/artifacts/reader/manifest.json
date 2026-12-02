@@ -1,0 +1,36 @@
+{
+  "app": "ClosedReader",
+  "root": "oracle-node-stake-next/contracts/fifty-v2/contracts/closed_reader.ag",
+  "modules": [
+    "oracle-node-stake-next/contracts/fifty-v2/contracts/closed_reader.ag",
+    "oracle-node-stake-next/contracts/fifty-v2/contracts/oracle_fifty.ag",
+    "oracle-node-stake-next/contracts/fifty-v2/vendor/attested_stake.ag",
+    "oracle-node-stake-next/contracts/fifty-v2/contracts/job_pledge.ag"
+  ],
+  "templates": [
+    { "actor": "Reader", "symbol": "gen__reader_template", "hash": null }
+  ],
+  "actors": [
+    {
+      "name": "Reader",
+      "state": "ClosedReadState",
+      "sil": "sil/Reader.sil",
+      "entries": [
+        {
+          "name": "read",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Reader"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Reader", "state": "updated" } }]
+        },
+        {
+          "name": "reclaim",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

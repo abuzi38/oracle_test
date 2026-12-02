@@ -19,6 +19,16 @@ done
 SOURCE="$STAGING/oracle-node-$VERSION-source"
 BINARY="$STAGING/oracle-node-$VERSION-linux-x86_64"
 for ITEM in Cargo.lock vendor/argent-runtime/Cargo.toml vendor/argent-artifact/Cargo.toml docs/CONTRACT-SECURITY.md tools/check-package.sh tests/install-layout.sh; do test -f "$SOURCE/$ITEM"; done
+for ITEM in GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md STAKE-INCREMENTS-DESIGN.md STAKE-INCREMENTS-CONTRACT-DESIGN.md STAKE-INCREMENTS-RUNTIME-DESIGN.md STAKE-INCREMENTS-ACCEPTANCE.md STORAGE-SCANNER-REVIEW.md WALLET-RECLAIM-REVIEW.md; do
+  test -f "$SOURCE/$ITEM" && test -f "$BINARY/$ITEM"
+  cmp "$SOURCE/$ITEM" "$BINARY/$ITEM"
+done
+for ROOT in "$SOURCE" "$BINARY"; do
+  for PROFILE in stake-v5 fifty-v2; do
+    test -f "$ROOT/contracts/$PROFILE/provenance.json"
+    (cd "$ROOT/contracts/$PROFILE" && sha256sum -c SHA256SUMS)
+  done
+done
 test -f "$SOURCE/config.observer.example.json"
 test -f "$BINARY/config.observer.example.json"
 for ITEM in tools/install-system.sh tools/stage-executables.sh tools/oracle-node2.service tools/oracle-node2-signer.service tools/manage-signer.py tools/setup-kaspa.sh docker/Dockerfile docker/compose.yaml docker/entrypoint.sh; do test -f "$BINARY/$ITEM"; done
@@ -30,6 +40,10 @@ test "$("$BINARY/bin/oracle-signer" --version)" = "oracle-signer $VERSION"
 cmp "$BINARY/contracts.json" "$STAGING/contracts.json"
 "$BINARY/bin/oracle-node" --contract-source governance-stake > "$STAGING/stake.sil"
 cmp "$BINARY/contracts/attested/stake-build/sil/Stake.sil" "$STAGING/stake.sil"
+"$BINARY/bin/oracle-node" --contract-source stake-v5 > "$STAGING/stake-v5.sil"
+cmp "$BINARY/contracts/stake-v5/build/sil/Stake.sil" "$STAGING/stake-v5.sil"
+"$BINARY/bin/oracle-node" --contract-source fifty-v2-job-argent > "$STAGING/fifty-v2-job.ag"
+cmp "$BINARY/contracts/fifty-v2/contracts/oracle_fifty.ag" "$STAGING/fifty-v2-job.ag"
 sh "$BINARY/tools/verify-compiler.sh"
 cat "$BINARY"/packages/compiler-sources/silverc-build-sources.tar.gz.part* > "$STAGING/silverc-build-sources.tar.gz"
 (cd "$STAGING" && sha256sum -c "$BINARY/packages/compiler-sources/SHA256SUMS")

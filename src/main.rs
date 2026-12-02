@@ -281,8 +281,12 @@ fn run() -> Result<()> {
         &args.command,
         Command::WalletInfo
             | Command::WalletBalance
+            | Command::ReceiptBalance
+            | Command::ReceiptReclaim(_)
             | Command::StakeDeposit(_)
             | Command::StakeWithdraw
+            | Command::StakeTopup(_)
+            | Command::StakeWithdrawPartial(_)
             | Command::Prepare(_)
             | Command::Submit(_)
     ) || args.command == Command::Run && !args.observe
@@ -313,6 +317,18 @@ fn run() -> Result<()> {
             )?);
         }
         Command::StakeDeposit(amount) => {
+            if args.stake_profile == 5 {
+                let amount = oracle_node::wallet::stake::positive_token_amount(amount)?;
+                let store = Store::open(&config.database, config.storage.clone())?;
+                return print_submission(&oracle_node::wallet::stake_v5::execute(
+                    &chain,
+                    &store,
+                    &Wallet::new(&config.wallet),
+                    &config,
+                    "stake-v5-register",
+                    Some(amount),
+                )?);
+            }
             let amount = oracle_node::wallet::stake::token_amount(amount)?;
             let store = Store::open(&config.database, config.storage.clone())?;
             let wallet = Wallet::new(&config.wallet);
@@ -320,11 +336,58 @@ fn run() -> Result<()> {
                 &chain, &store, &wallet, &config, amount,
             )?);
         }
+        Command::ReceiptBalance => {
+            let store = Store::open(&config.database, config.storage.clone())?;
+            return print(&oracle_node::wallet::receipts::balance(
+                &chain,
+                &store,
+                &Wallet::new(&config.wallet),
+                &config,
+            )?);
+        }
+        Command::ReceiptReclaim(id) => {
+            let store = Store::open(&config.database, config.storage.clone())?;
+            return print_submission(&oracle_node::wallet::receipts::reclaim(
+                &chain,
+                &store,
+                &Wallet::new(&config.wallet),
+                &config,
+                id,
+            )?);
+        }
         Command::StakeWithdraw => {
+            if args.stake_profile == 5 {
+                let store = Store::open(&config.database, config.storage.clone())?;
+                return print_submission(&oracle_node::wallet::stake_v5::execute(
+                    &chain,
+                    &store,
+                    &Wallet::new(&config.wallet),
+                    &config,
+                    "stake-v5-withdraw",
+                    None,
+                )?);
+            }
             let store = Store::open(&config.database, config.storage.clone())?;
             let wallet = Wallet::new(&config.wallet);
             return print_submission(&oracle_node::wallet::stake::withdraw(
                 &chain, &store, &wallet, &config,
+            )?);
+        }
+        Command::StakeTopup(amount) | Command::StakeWithdrawPartial(amount) => {
+            let amount = oracle_node::wallet::stake::positive_token_amount(amount)?;
+            let operation = if matches!(args.command, Command::StakeTopup(_)) {
+                "stake-v5-topup"
+            } else {
+                "stake-v5-withdraw-partial"
+            };
+            let store = Store::open(&config.database, config.storage.clone())?;
+            return print_submission(&oracle_node::wallet::stake_v5::execute(
+                &chain,
+                &store,
+                &Wallet::new(&config.wallet),
+                &config,
+                operation,
+                Some(amount),
             )?);
         }
         Command::Prepare(path) => {
@@ -345,6 +408,11 @@ fn run() -> Result<()> {
                     "attested-register",
                     "attested-withdraw",
                     "attested-reclaim",
+                    "stake-v5-register",
+                    "stake-v5-topup",
+                    "stake-v5-withdraw-partial",
+                    "stake-v5-withdraw",
+                    "stake-v5-reclaim",
                     "attested-claim",
                     "attested-answer",
                     "job-create",

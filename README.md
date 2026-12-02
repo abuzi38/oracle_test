@@ -1,17 +1,21 @@
 # Oracle Node 4
 
-Neue getrennte Fassung der Rust-Node mit dem atomaren Fifty-Vertrag aus `orakel-50-atomic-safe`.
-Version: **4.0.0-preview.3**, Linux x86_64, Rust 1.94.0.
+Version: **4.1.0-preview.1**, Linux x86_64, Rust 1.94.0.
 
-Die vorherige Quellfassung unter `orakel 2.0` und bestehende Laufzeitdaten werden durch diesen Quellbaum nicht verändert. Eine Installation verwendet weiterhin die bekannten `oracle-node2`-Servicekonten und Datenpfade, damit ein ausdrückliches Update dieselbe Wallet und ihre Journale weiterverwenden kann.
+Diese Vorschau ergänzt StakeV5 und das Jobprofil `oracle-fifty-atomic/2`.
+Bestehende V4-Stakes und Fifty1-Jobs bleiben unterstützt. Installation und Update
+verwenden dieselben geschützten Wallet-, Signer- und Journalpfade; eine Installation
+überträgt keine Mittel in neue Verträge. Die vollständigen Regeln stehen in
+[Grenzen und Abläufe](GRENZEN-UND-ABLAEUFE.md), die lokalen Prüfnachweise in
+[Prüfergebnis](PRUEFERGEBNIS.md).
 
 ## Ablauf
 
 Ein Job bindet ein Abfragedatum und ein bis drei JSON-API-Quellen. Vergangene Abfragen laufen nach Entdeckung, zukünftige ab dem angegebenen Zeitpunkt. Die Node fragt die Quellen über den vorhandenen begrenzten HTTPS-Transport mit DNS-/SSRF-Prüfung ab. Aus den erfolgreich gelieferten, darstellbaren Zahlen wählt sie mit Betriebssystemzufall einen Quellenwert. Sie speichert die Originalantworten und diese Auswahl vor dem Signieren dauerhaft; Neustarts und Wiederaufbau nach konkurrierenden Antworten dürfen die Auswahl nicht ändern.
 
-Der gemeinsame Vertrag nimmt höchstens 50 verschiedene Node-Schlüssel auf. Jede angenommene Antwort erhält in derselben Transaktion genau **2 KAS** an den geprüften Node-Schlüssel. Der Pool beginnt bei 100 KAS; der Jobdatenanker von 1 KAS bleibt separat. Der Antragstellerpfand beträgt exakt 210 SOLUNI504E. Gebühren stammen aus eigenem Funding, nicht aus einer Kürzung der Nodevergütung oder des Jobpfands.
+Der gemeinsame Vertrag nimmt höchstens 50 verschiedene Node-Schlüssel auf. Jede angenommene Antwort erhält in derselben Transaktion genau **2 KAS** an den geprüften Node-Schlüssel. Der Pool beginnt bei 100 KAS; der Jobdatenanker von 1 KAS bleibt separat. Fifty2 erlaubt nach Abschluss die vollständige Rückholung des 1-KAS-Ankers durch den Eigentümer oder autorisierten Caller. Der Antragstellerpfand beträgt exakt 210 SOLUNI504E. Gebühren stammen aus eigenem Funding, nicht aus einer Kürzung der Nodevergütung oder des Jobpfands.
 
-Der Node-Stake muss mindestens 7.000 SOLUNI504E enthalten, vor der Jobgenesis entstanden und strikt mehr als 864.000 DAA-Schritte alt sein. Je vollständigen 7.000 Token entsteht eine Stimme. Der Vertrag führt den gewichteten unteren Median über die aufgenommenen Nodewerte. Die zufällige Auswahl einer API-Quelle durch die Node und diese vertragliche Auswertung der Nodes sind zwei verschiedene Schritte.
+StakeV5 erlaubt jeden positiven Tokenbetrag, Aufstockungen und Teilrückzahlungen. Jede Mengenänderung startet die Reifezeit des gesamten Restpfands neu. Zur Antwortaufnahme muss der Node-Stake mindestens 7.000 SOLUNI504E enthalten, vor der Jobgenesis entstanden und strikt mehr als 864.000 DAA-Schritte alt sein. Je vollständigen 7.000 Token entsteht eine Stimme. Der Vertrag führt den gewichteten unteren Median über die aufgenommenen Nodewerte. Die zufällige Auswahl einer API-Quelle durch die Node und diese vertragliche Auswertung der Nodes sind zwei verschiedene Schritte.
 
 Das Zahlenformat enthält bis zu 64 signifikante Stellen und adjustierte Exponenten von −1.000.000 bis +1.000.000. Werte außerhalb dieser Grenzen werden abgewiesen. Wallet-, API- und Scanprüfungen beweisen keine sachliche Wahrheit einer externen API.
 
@@ -39,8 +43,8 @@ Aus dem geprüften Binärpaket:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf oracle-node-4.0.0-preview.3-linux-x86_64.tar.gz
-cd oracle-node-4.0.0-preview.3-linux-x86_64
+tar -xzf oracle-node-4.1.0-preview.1-linux-x86_64.tar.gz
+cd oracle-node-4.1.0-preview.1-linux-x86_64
 sudo sh install.sh
 ```
 
@@ -55,7 +59,29 @@ sudo -u oracle-node2 /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node
 sudo -u oracle-node2 /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --doctor
 ```
 
-KAS und SOLUNI an die angezeigte Adresse senden, Guthaben mit `--wallet-balance` prüfen und den Stake über `--stake-deposit 7000` mit derselben Konfiguration einrichten. Ein schon vorhandener gültiger v4-Stake wird übernommen; seine ursprüngliche Hinterlegungszeit bleibt erhalten. Der Stake muss vor der Genesis eines neuen Jobs existieren und bei Antwortaufnahme strikt älter als 864.000 DAA-Schritte sein. Danach startet `sudo systemctl enable --now oracle-node2.service` die automatische Verarbeitung. `--stake-withdraw` gibt den aktuellen Stake ausdrücklich an dieselbe Wallet zurück und benötigt eigenes Gebührenfunding.
+KAS und SOLUNI an die angezeigte Adresse senden und mit `--wallet-balance` prüfen.
+Für neues flexibles Pfand die V5-Auswahl bei jeder Pfandoperation ausdrücklich angeben:
+
+```sh
+# Finanzielle Verwaltungsbefehle der verwalteten Installation:
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-deposit 3000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-topup 4000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-withdraw-amount 1000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-withdraw
+```
+
+Ohne Profilwahl bleibt V4 der kompatible Standard. Bestehende V4-Pfänder behalten ihre
+ursprüngliche Hinterlegungszeit. Nur ein rechtzeitig vor Jobgenesis entstandenes und
+strikt mehr als 864.000 DAA-Schritte altes Pfand berechtigt zur Aufnahme. Danach startet
+`sudo systemctl enable --now oracle-node2.service` die automatische Verarbeitung.
+Auszahlungen benötigen eigenes KAS-Gebührenfunding. `--receipt-balance` zeigt die
+rückholbaren **0,5 KAS je Antwortbeleg**; `--receipt-reclaim TXID:INDEX` fordert einen
+Beleg ausdrücklich zurück. Dieser Carrier ist weder Gebühr noch Teil der 2-KAS-Vergütung.
+
+Neue Beispielkonfigurationen begrenzen Gebühren auf 0,5 KAS je Transaktion. Das ist
+nur eine Obergrenze; berechnet wird die tatsächliche Gebühr. Vorhandene explizite
+Grenzen bleiben erhalten. Worker-Konfiguration und geschützte Signer-Policy müssen
+bewusst zusammenpassen, siehe [Upgrade](docs/UPGRADE.md).
 
 Die interaktive Einrichtung zeigt den Wiederherstellungsschlüssel einmal im Terminal und verlangt die Bestätigung der externen Sicherung. Normale Neustarts und Updates zeigen keinen Schlüssel und benötigen kein Passwort. Die öffentliche Walletbeschreibung im Worker enthält keinen privaten Schlüssel. Details und die vollständige Sicherungsmenge stehen in [SIGNER.md](docs/SIGNER.md).
 
@@ -65,11 +91,19 @@ Portable Softwareinstallation: `sh install.sh --prefix /absoluter/pfad --softwar
 
 ## Jobbuilder und öffentliche Ergebnisse
 
-`oracle-node --job-builder REQUEST.json` akzeptiert die Operationen `fifty-make-manifest`, `fifty-prepare-create`, `fifty-prepare-finalize`, `fifty-finalize`, `fifty-head` und `fifty-capabilities`. Alle Builderoperationen arbeiten mit öffentlichen Eingaben; `fifty-finalize` prüft die tatsächliche Wallet-SIGALL sowie die vollständige Transaktion in der nativen VM. Der Builder sendet selbst keine Transaktion.
+`oracle-node --job-builder REQUEST.json` akzeptiert die Operationen `fifty-make-manifest`, `fifty-prepare-create`, `fifty-prepare-finalize`, `fifty-finalize`, `fifty-head`, `fifty-prepare-anchor-reclaim` und `fifty-capabilities`. Alle Builderoperationen arbeiten mit öffentlichen Eingaben; `fifty-finalize` prüft die tatsächliche Wallet-SIGALL sowie die vollständige Transaktion in der nativen VM. Der Builder sendet selbst keine Transaktion.
 
-Der Walletbuilder verwendet derzeit einen hinreichend großen Token-UTXO (mindestens210 SOLUNI) und einen hinreichend großen gewöhnlichen KAS-UTXO. Tokenwechselgeld bleibt erhalten; fragmentierte Bestände werden ausdrücklich abgewiesen. Das gilt auch dann, wenn deren Summe reichen würde. Der native Adapter unterstützt zusätzlich den Covenantmodus; sein Abschluss verlangt die tatsächliche Callerzelle. Die Wallet-CLI führt keinen Covenantabschluss mit einer Ersatz-Walletsignatur aus.
+Neue V5-Jobs wählen im Manifest `profile: "oracle-fifty-atomic/2"`; bei
+`fifty-make-manifest` kann dies als `settings.profile` angegeben werden. Das Profil
+bleibt für alle Folgeschritte maßgeblich; bestehende Jobs werden nicht umgedeutet.
 
-Ein öffentlicher Indexer kann denselben Nodecode ohne Wallet im Beobachtermodus verwenden. Anleitung: [FIFTY-OBSERVER.md](docs/FIFTY-OBSERVER.md). `fifty-head` liefert den frisch geprüften Jobzustand und alle Einzelrecords; ohne Antwort ist `median` ausdrücklich `null`.
+Die Builder verwenden mehrere gewöhnliche eigene KAS-Inputs und bis zu drei echte
+Token-Inputs für die Jobgenesis. Beim V5-Aufstocken zählt das bereits gesperrte Pfand
+als einer dieser drei Token-Inputs. Tokenwechselgeld bleibt erhalten. Der native
+Adapter unterstützt zusätzlich den Covenantmodus; dessen Abschluss verlangt die
+tatsächliche Callerzelle.
+
+Ein öffentlicher Indexer kann denselben Nodecode ohne Wallet im Beobachtermodus verwenden. Anleitung: [FIFTY-OBSERVER.md](docs/FIFTY-OBSERVER.md). `fifty-head` liefert den frisch geprüften Jobzustand und alle Einzelrecords; ohne Antwort ist `median` ausdrücklich `null`. Geschlossene Jobs werden nach dem Reorgfenster und Ende finanzieller Reservierungen archiviert und bleiben abfragbar. Nach Ankerrückholung ist `live_anchor` ausdrücklich `false`.
 
 ## Entwickeln und prüfen
 

@@ -6,7 +6,7 @@
   "compiler": "bin/silverc",
   "poll_seconds": 5,
   "workers": 4,
-  "max_fee_sompi": 25000000,
+  "max_fee_sompi": 50000000,
   "governance_registration": null,
   "storage": {
     "max_jobs": 256,

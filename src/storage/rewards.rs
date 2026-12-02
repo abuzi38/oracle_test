@@ -66,7 +66,11 @@ impl Store {
             .unwrap_or_else(|| Ok(Vec::new()))
     }
     pub(super) fn retain_stake_descriptor(&self, payload: &Value) -> Result<()> {
+        self.retain_discovery_evidence(payload)?;
         let stake = &payload["stake_state"];
+        if stake["protocol"] == 5 {
+            return self.retain_v5_stake_descriptor(stake);
+        }
         if stake["protocol"] != 4 {
             return Ok(());
         }

@@ -125,9 +125,9 @@ pub struct JobView {
     pub manifest_hash: [u8; 32],
 }
 #[derive(Clone)]
-struct Slot {
-    input: usize,
-    entry: String,
+pub(crate) struct Slot {
+    pub(crate) input: usize,
+    pub(crate) entry: String,
 }
 /// Sign on `transaction` only after `prepare_for_signing`. Once signatures are
 /// attached no output, payload, compute budget or storage mass may be changed.
@@ -299,11 +299,22 @@ fn slot(
 fn token_state(amount: i64, owner: Vec<u8>, scheme: u8) -> State {
     state! {amount:amount,owner:owner,owner_scheme:scheme,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]}
 }
+fn stake_atoms(state: &State) -> Result<i64> {
+    ensure!(
+        !(state.contains_key("lockedAtoms") && state.contains_key("totalAtoms")),
+        "ambiguous stake amount layout"
+    );
+    if state.contains_key("totalAtoms") {
+        read(bytes(state, "totalAtoms")?)
+    } else {
+        int(state, "lockedAtoms")
+    }
+}
 fn validate_stake_token(stake: &ChainCell, token: &ChainCell) -> Result<()> {
     ensure!(token.id()?.to_string() == TOKEN, "stake token id");
     ensure!(
-        int(&token.state, "amount")? == int(&stake.state, "lockedAtoms")?
-            && int(&stake.state, "lockedAtoms")? >= STAKE_ATOMS,
+        int(&token.state, "amount")? == stake_atoms(&stake.state)?
+            && stake_atoms(&stake.state)? >= STAKE_ATOMS,
         "locked tokens"
     );
     ensure!(
@@ -383,8 +394,20 @@ mod wire41 {
 mod adapter;
 mod decimal;
 mod discovery;
+mod funding;
 mod smt;
 use decimal::median;
 pub use decimal::{parse_decimal, validate_decimal};
 pub use discovery::parse_manifest_payload;
 use smt::{NodeTree, record_leaf};
+
+/// Select only an exact pinned script/state match; state hints alone never select a program.
+pub fn adapter_for_cell(cell: &ChainCell) -> Result<FiftyAdapter> {
+    let legacy = FiftyAdapter::embedded()?;
+    if legacy.validate_cell(cell).is_ok() {
+        return Ok(legacy);
+    }
+    let current = crate::fifty_v2::embedded()?;
+    current.validate_cell(cell)?;
+    Ok(current)
+}

@@ -63,6 +63,39 @@ jobs:
                   assert hashlib.sha256(data).hexdigest() == proof['sha256'], str(path)
           for name in ('oracle_fifty.ag', 'job_pledge.ag', 'fifty_consumer.ag', 'closed_reader.ag'):
               assert (root / 'contracts/fifty/contracts' / name).is_file()
+      - name: Additive stake and Fifty2 pinned artifacts
+        shell: python
+        run: |
+          import hashlib, json, pathlib
+          root = pathlib.Path('.')
+          expected_compiler = {
+              'argent': '9a9f4b107116d0b259fae629f200fa3b663e7e9d',
+              'silverscript': '3ed973335b59269293564805cc2c58a14595ec03',
+              'kaspa': 'a41a333b08848f41bf737b72592e463a6011b8ac',
+              'argent_lock_sha256': '613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6',
+          }
+          for directory, profile in [('stake-v5', 'oracle-stake-v5/1'), ('fifty-v2', 'oracle-fifty-atomic/2')]:
+              base = root / 'contracts' / directory
+              proof = json.loads((base / 'provenance.json').read_text())
+              assert proof['profile'] == profile
+              assert proof['compiler'] == expected_compiler
+              assert proof['transaction_version'] == 1
+              assert proof['maturity_policy'] == 'entire stake age resets after every increase or partial withdrawal'
+              inventory = dict((line.split('  ', 1)[1], line.split('  ', 1)[0]) for line in (base / 'SHA256SUMS').read_text().splitlines())
+              assert inventory == proof['files'], f'{directory}: provenance/checksum inventory differs'
+              actual = {str(p.relative_to(base)) for p in base.rglob('*') if p.is_file()} - {'provenance.json', 'SHA256SUMS'}
+              assert actual == set(inventory), f'{directory}: unpinned or missing artifact'
+              for name, digest in inventory.items():
+                  path = pathlib.PurePosixPath(name)
+                  assert not path.is_absolute() and '..' not in path.parts
+                  assert hashlib.sha256((base / name).read_bytes()).hexdigest() == digest, f'{directory}/{name}'
+          stake = root / 'contracts/stake-v5'
+          fifty = root / 'contracts/fifty-v2'
+          assert (stake / 'attested_stake.ag').read_bytes() == (fifty / 'vendor/attested_stake.ag').read_bytes()
+          for role in ('job', 'consumer', 'reader'):
+              assert (stake / 'build/sil/Stake.sil').read_bytes() == (fifty / f'artifacts/{role}/apps/AttestedStake/sil/Stake.sil').read_bytes()
+      - name: Signer update compatibility guards in disposable fixtures
+        run: python3 tests/manage-signer-upgrade.py
       - name: Lint
         run: cargo +1.94.0 clippy --locked --all-targets --no-deps -- -D warnings
       - name: Full regression suite

@@ -1,0 +1,56 @@
+{
+  "app": "OracleFifty",
+  "root": "oracle-node-stake-next/contracts/fifty-v2/contracts/oracle_fifty.ag",
+  "modules": [
+    "oracle-node-stake-next/contracts/fifty-v2/contracts/oracle_fifty.ag",
+    "oracle-node-stake-next/contracts/fifty-v2/vendor/attested_stake.ag",
+    "oracle-node-stake-next/contracts/fifty-v2/contracts/job_pledge.ag"
+  ],
+  "templates": [
+    { "actor": "Job", "symbol": "gen__job_template", "hash": null }
+  ],
+  "actors": [
+    {
+      "name": "Job",
+      "state": "Job50State",
+      "sil": "sil/Job.sil",
+      "entries": [
+        {
+          "name": "activate",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Job"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Job", "state": "updated" } }]
+        },
+        {
+          "name": "admit",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Job"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Job", "state": "updated" } }]
+        },
+        {
+          "name": "finalize",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Job"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Job", "state": "updated" } }]
+        },
+        {
+          "name": "inspect",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Job"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Job", "state": "unchanged" } }]
+        },
+        {
+          "name": "reclaim_anchor",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

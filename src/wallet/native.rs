@@ -313,6 +313,34 @@ pub(crate) fn run_with_key(r: &Value, k: &Keypair) -> Result<Value> {
     match txt(&r["operation"])? {
         "info" => Ok(identity(k)),
         "send-kas" | "send-token" => transfer::send(r, k),
+        "stake-v5-register"
+        | "stake-v5-topup"
+        | "stake-v5-withdraw-partial"
+        | "stake-v5-withdraw"
+        | "stake-v5-reclaim" => crate::stake_v5::builder::build(txt(&r["operation"])?, r, k)
+            .map(|mut p| {
+                p["stake_operation"] = r["operation"].clone();
+                p["stake_amount_raw"] = r["amount_raw"].clone();
+                p["stake_request"] = r.clone();
+                if r["operation"] == "stake-v5-reclaim" {
+                    p["receipt_reclaim"] = json!(format!(
+                        "{}:{}",
+                        txt(&r["receipt"]["utxo"]["outpoint"]["transactionId"])
+                            .unwrap_or("invalid"),
+                        r["receipt"]["utxo"]["outpoint"]["index"]
+                    ));
+                }
+                p
+            })
+            .map_err(|e| {
+                if e.downcast_ref::<crate::wallet::InsufficientFunding>()
+                    .is_some()
+                {
+                    Box::new(crate::wallet::InsufficientFunding) as Box<dyn std::error::Error>
+                } else {
+                    e.to_string().into()
+                }
+            }),
         "attested-register" | "attested-answer" | "attested-claim" | "attested-withdraw"
         | "attested-reclaim" => crate::attested::builder::build(txt(&r["operation"])?, r, k)
             .map_err(|e| {

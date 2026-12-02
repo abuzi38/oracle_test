@@ -215,6 +215,58 @@ JSON
     for FILE in wallet.json attested-v4.sqlite3 attested-v4.sqlite3-wal credentials.json wallet.json.stake.lock; do cmp "$STATE/$FILE" "$INSTALL_FIXTURE/expected-state/$FILE"; done
     test ! -s "$INSTALL_FIXTURE/commands"
     passed 'system software-only reinstall preserves operator state without account, RPC or service actions'
+    # Raising only the worker fee budget must fail before either executable is
+    # replaced; the independent root signer policy requires explicit review.
+    POLICY="$INSTALL_FIXTURE/etc/oracle-node2/signer.json"
+    NODE="$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node"
+    SIGNER="$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-signer"
+    cp "$NODE" "$INSTALL_FIXTURE/fee-original-node"
+    cp "$SIGNER" "$INSTALL_FIXTURE/fee-original-signer"
+    cp "$POLICY" "$INSTALL_FIXTURE/fee-original-policy"
+    SIGNER_DB="$INSTALL_FIXTURE/var/lib/oracle-node2-signer/signer-attested-v4.sqlite3"
+    CREDENTIAL="$INSTALL_FIXTURE/var/lib/oracle-node2-credentials/oracle-wallet.credential"
+    python3 - "$SIGNER_DB" <<'SIGNERDB'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('CREATE TABLE synthetic_signed_intents(value TEXT)')
+    db.execute("INSERT INTO synthetic_signed_intents VALUES('retain exact intent')")
+    db.execute('PRAGMA application_id=1330860340')
+SIGNERDB
+    chown 998:998 "$SIGNER_DB"
+    chmod 600 "$SIGNER_DB"
+    printf '%s\n' 'synthetic encrypted credential sentinel' > "$CREDENTIAL"
+    chmod 600 "$CREDENTIAL"
+    cp "$SIGNER_DB" "$INSTALL_FIXTURE/fee-expected-signer-journal"
+    cp "$CREDENTIAL" "$INSTALL_FIXTURE/fee-expected-credential"
+    printf '%s\n' 'existing node survives fee policy mismatch' > "$NODE"
+    printf '%s\n' 'existing signer survives fee policy mismatch' > "$SIGNER"
+    cp "$NODE" "$INSTALL_FIXTURE/fee-node-sentinel"
+    cp "$SIGNER" "$INSTALL_FIXTURE/fee-signer-sentinel"
+    python3 - "$CONFIG" "$POLICY" <<'FEES'
+import json,sys
+from pathlib import Path
+for name,fee in [(sys.argv[1],50000000),(sys.argv[2],25000000)]:
+    p=Path(name);v=json.loads(p.read_text());v['max_fee_sompi']=fee;p.write_text(json.dumps(v,indent=2)+'\n')
+FEES
+    cp "$CONFIG" "$INSTALL_FIXTURE/fee-mismatch-config"
+    cp "$POLICY" "$INSTALL_FIXTURE/fee-mismatch-policy"
+    : > "$INSTALL_FIXTURE/commands"
+    if system_install --software-only; then fail 'Worker fee increase silently replaced the signer policy'; fi
+    grep 'Existing signer policy differs' "$INSTALL_FIXTURE/output" >/dev/null
+    cmp "$NODE" "$INSTALL_FIXTURE/fee-node-sentinel"
+    cmp "$SIGNER" "$INSTALL_FIXTURE/fee-signer-sentinel"
+    cmp "$CONFIG" "$INSTALL_FIXTURE/fee-mismatch-config"
+    cmp "$POLICY" "$INSTALL_FIXTURE/fee-mismatch-policy"
+    cmp "$SIGNER_DB" "$INSTALL_FIXTURE/fee-expected-signer-journal"
+    cmp "$CREDENTIAL" "$INSTALL_FIXTURE/fee-expected-credential"
+    for FILE in wallet.json attested-v4.sqlite3 attested-v4.sqlite3-wal credentials.json wallet.json.stake.lock; do cmp "$STATE/$FILE" "$INSTALL_FIXTURE/expected-state/$FILE"; done
+    test ! -s "$INSTALL_FIXTURE/commands"
+    cp "$INSTALL_FIXTURE/fee-original-node" "$NODE"
+    cp "$INSTALL_FIXTURE/fee-original-signer" "$SIGNER"
+    cp "$INSTALL_FIXTURE/fee-original-policy" "$POLICY"
+    cp "$INSTALL_FIXTURE/expected-config" "$CONFIG"
+    rm "$SIGNER_DB" "$CREDENTIAL"
+    passed 'worker 50m/signer 25m mismatch preserves both binaries, policy, wallet and journals before staging'
     cp "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node" "$INSTALL_FIXTURE/original-node"
     printf '%s\n' 'existing executable must survive rejected upgrade' > "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node"
     cp "$INSTALL_FIXTURE/opt/oracle-node2/bin/oracle-node" "$INSTALL_FIXTURE/node-sentinel"

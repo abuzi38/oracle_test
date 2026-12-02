@@ -1,15 +1,22 @@
-# Upgrade to Oracle Node 4
+# Upgrade to Oracle Node 4.1.0-preview.1
 
-Node 4 uses the atomic Fifty job profile `oracle-fifty-atomic/1`. Old paid-job
-contracts are not reinterpreted as Fifty jobs. Determine the installed contract
-and journal profile before replacing software; a version name or unchanged
-wallet address alone does not establish compatibility.
+This release contains two separate immutable contract profiles:
 
-## Compatible current v4 installation
+- Existing v4 stake and `oracle-fifty-atomic/1` jobs remain supported.
+- New installment-capable v5 stake belongs to `oracle-fifty-atomic/2` (Fifty2).
+  Its amount changes reset the entire remaining stake's age. A v4 stake cannot
+  be used as v5 proof, and a software update cannot transform its deployed code.
 
-A current v4 stake uses the same immutable stake/token programs as Node 4.
-Keep its wallet identity, token amount and original birth. Do not withdraw or
-redeposit a compatible stake merely to update the software.
+The wallet identity and journal storage format remain compatible. Keep the
+current wallet, credentials, complete journals and contract descriptors. Updating
+software does not deposit, top up, withdraw, migrate a stake or reclaim carriers.
+
+## Compatible current v4 or v5 installation
+
+An existing compatible v4 stake keeps its owner, amount, original birth and v4
+job eligibility. An existing v5 stake keeps its canonical origin, current amount
+and native age. Do not withdraw or redeposit either solely to update software.
+Profile selection remains explicit; the default stake CLI remains v4.
 
 1. Stop the worker and signer. Back up their configuration, public wallet
    descriptors, encrypted credential, matching host key and machine-id, and
@@ -24,16 +31,80 @@ redeposit a compatible stake merely to update the software.
    checks the existing profile and complete executable set before staging all
    binaries. Replacement is atomic per file; keep both services stopped for the
    entire update. Existing configuration and financial journals are retained.
-4. Review the RPC endpoint and fee policy. Start the signer first, verify the
-   unchanged public identity, then start the worker explicitly. Check scan
-   progress, `--doctor`, `--status`, receipt confirmation and admission status.
-   A successful admission contains the fixed 2 KAS node output.
+4. Review the RPC endpoint and both independent fee limits as described below.
+   Start the signer first, verify the unchanged public identity, then start the
+   worker explicitly. Check scan progress, `--doctor`, `--status`, receipt
+   confirmation and admission status. A successful admission contains the fixed
+   2 KAS node output; an accepted receipt alone does not establish payment.
 
 The worker journal application ID is `0x4f524134`; the signer journal application
 ID is `0x4f535134`. Keep complete journal history and reservations. Never restore
 an earlier journal over transactions created after the update. The worker
 finds compatible stakes and canonical jobs through wallet state and accepted
 chain scanning; no manual chain-cell configuration is required.
+
+## Fee limits: fresh template versus retained operator policy
+
+Fresh example configurations specify `max_fee_sompi: 50000000` (0.5 KAS per
+transaction). The historical fallback when the setting is absent remains
+25,000,000 sompi (0.25 KAS). An existing explicit configuration and root-owned
+signer policy are retained; updates do not silently increase either limit.
+The ceiling is a maximum, not a flat fee. Final native mass and relay policy
+calculate the actual fee separately for every transaction.
+
+Fifty2 can require more than the historical 0.25 KAS ceiling: the synthetic
+executor fixture measured 0.251416 KAS at the pinned relay rate. A retained lower
+budget therefore fails safely and can prevent participation. Funding can also
+require several ordinary same-owner KAS inputs. Protected gate, token and
+receipt carriers do not pay these fees.
+
+To intentionally adopt the new 0.5 KAS ceiling on a standard managed installation,
+review the `max_fee_sompi` value in **both** `/etc/oracle-node2/config.json` and
+`/etc/oracle-node2/signer.json` while both services are stopped. Use the same
+approved value and preserve root ownership and existing permissions. Do this
+before running the installer. A differing existing signer policy is rejected
+before executable staging; the guard does not rewrite either policy for you.
+Executable replacement remains atomic per file, so keep both services stopped
+until configuration, signer policy and installed executable versions have been
+checked together. No wallet reinitialization,
+credential regeneration, journal reset or financial transaction is involved.
+Keeping the previous lower budget is also an explicit operator choice.
+
+## Explicit v5 operations and receipt recovery
+
+These are financial administrative commands using the **same existing wallet**.
+Managed installations require root-authorized signer access. They are separate
+from the software update and are not executed by the installer:
+
+```sh
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-deposit 3000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-topup 4000
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-withdraw-amount 6999
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --stake-profile v5 --stake-withdraw
+```
+
+The example describes alternative owner actions, not an unattended installation
+script. A positive v5 initial amount can be as small as one atom. Participation
+requires at least 7,000 SOLUNI, a stake predating the job genesis and strictly more
+than 864,000 DAA maturity. Every top-up or partial withdrawal resets the entire
+remaining stake's age; full withdrawal does not wait for reward maturity. The
+first v5 deposit creates a separate v5 stake and does not merge an existing v4
+stake. Existing v4 owner withdrawal uses `--stake-withdraw` without the v5 option.
+
+Receipt carriers are independent of stake withdrawal:
+
+```sh
+sudo -u oracle-node2 /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --receipt-balance
+# Explicitly select a paid/no-longer-needed proof before reclaiming it:
+sudo /opt/oracle-node2/bin/oracle-node --config /etc/oracle-node2/config.json --receipt-reclaim TXID:INDEX
+```
+
+The complete 0.5 KAS receipt carrier returns to its owner; separate ordinary KAS
+funding pays the displayed transaction fee. Reclaim spends the answer-proof UTXO
+and can prevent an unpaid reward. `--receipt-balance` verifies locally retained
+public evidence against current RPC; it is not a complete scan of an imported
+wallet's external history. Preserve the evidence journal and archived variants
+through backup and update even after delivery-row garbage collection.
 
 ## Earlier incompatible installations, including Preview12
 

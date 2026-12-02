@@ -1,6 +1,8 @@
 //! Durable compatible SQLite state and immutable transaction outboxes.
 //! Network submission must always follow the durable submitted transition.
+mod evidence;
 mod fifty;
+mod fifty_archive;
 mod fifty_repair;
 mod observations;
 mod outbox;
@@ -134,15 +136,19 @@ impl Store {
             }
             delivery[table] = states;
         }
-        Ok(json!({"counts": counts, "cursor": cursor, "delivery": delivery}))
+        Ok(
+            json!({"counts": counts, "cursor": cursor, "delivery": delivery,"fifty_storage":fifty_archive::usage(&db)?}),
+        )
     }
     pub fn open(path: &Path, limits: Option<Value>) -> Result<Self> {
         let mut all: BTreeMap<String, i64> = [
             ("max_jobs", 256),
+            ("max_fifty_archive_bytes", 16 * 1024 * 1024),
             ("max_reports", 4096),
             ("max_wallet_cells", 2048),
             ("max_report_bytes", 2097152),
             ("max_outbox_bytes", 33554432),
+            ("max_discovery_evidence_bytes", 33554432),
             ("max_wallet_bytes", 8388608),
             ("max_db_bytes", 67108864),
         ]
@@ -198,7 +204,9 @@ impl Store {
         );
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=64; PRAGMA journal_size_limit=1048576; PRAGMA synchronous=FULL;")?;
         schema::initialize(&db)?;
-        Ok(Self { db, limits: all })
+        let store = Self { db, limits: all };
+        store.set_meta("fifty_storage_limits", &canonical(&json!({"max_jobs":store.limits["max_jobs"],"max_fifty_archive_bytes":store.limits["max_fifty_archive_bytes"],"max_db_bytes":store.limits["max_db_bytes"]}))?)?;
+        Ok(store)
     }
     pub(super) fn write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if !self.db.is_autocommit() {

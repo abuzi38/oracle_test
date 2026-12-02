@@ -79,7 +79,28 @@ pub fn extract(j: &Value, request: &Value) -> Result<Value> {
     )
 }
 pub fn extract_bytes(j: &Value, index: usize, response: &[u8], target: u64) -> Result<Value> {
-    validate(j)?;
+    extract_validated_bytes(j, index, response, target, false)
+}
+pub(crate) fn extract_collection_bytes(
+    j: &Value,
+    index: usize,
+    response: &[u8],
+    target: u64,
+) -> Result<Value> {
+    extract_validated_bytes(j, index, response, target, true)
+}
+fn extract_validated_bytes(
+    j: &Value,
+    index: usize,
+    response: &[u8],
+    target: u64,
+    collection: bool,
+) -> Result<Value> {
+    if collection {
+        validate_collection(j)?;
+    } else {
+        validate(j)?;
+    }
     let sources = j["sources"].as_array().unwrap();
     let s = sources.get(index).context("source index")?;
     let t = &j["time"];

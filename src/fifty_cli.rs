@@ -28,7 +28,25 @@ fn p2pk(k: &[u8; 32]) -> kaspa_consensus_core::tx::ScriptPublicKey {
 fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
     let k = key(r)?;
     let script = p2pk(&k);
-    let adapter = FiftyAdapter::embedded()?;
+    let profile = r["manifest"]["profile"]
+        .as_str()
+        .context("manifest profile required")?;
+    let adapter = if profile == crate::fifty_manifest::PROFILE_V2 {
+        crate::fifty_v2::embedded()?
+    } else {
+        FiftyAdapter::embedded()?
+    };
+    if let Some(selected) = r.get("contract_profile").and_then(Value::as_str) {
+        ensure!(
+            selected
+                == if profile == crate::fifty_manifest::PROFILE_V2 {
+                    "fifty-v2"
+                } else {
+                    "fifty-v1"
+                },
+            "manifest and selected pinned contract differ"
+        );
+    }
     if let Some(address) = r.get("address") {
         let actual = kaspa_txscript::extract_script_pub_key_address(
             &script,
@@ -52,29 +70,38 @@ fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
         !funding.is_empty() && funding.len() <= 20,
         "funding input limit"
     );
-    let cost = if operation == "fifty-prepare-create" {
-        102 * KAS
-    } else {
-        0
-    };
-    let selected = funding
-        .iter()
-        .find(|f| {
-            boxed(wire::cell(f)).is_ok_and(|(_, e)| {
-                e.covenant_id.is_none() && e.script_public_key == script && e.amount > cost + fee
-            })
-        })
-        .context("one sufficiently large wallet-owned ordinary KAS input required")?;
-    let (point, entry) = boxed(wire::cell(selected))?;
-    ensure!(
-        entry.covenant_id.is_none() && entry.script_public_key == script,
-        "funding owner"
-    );
-    let funding = FundingInput {
-        outpoint: point,
-        utxo: entry,
-        change_script: script,
-        fee,
+    let select_funding = |cost: u64| -> Result<(FundingInput, Vec<FundingInput>)> {
+        let mut selected = Vec::new();
+        let mut total = 0u64;
+        for input in funding {
+            let (point, entry) = boxed(wire::cell(input))?;
+            ensure!(
+                entry.covenant_id.is_none()
+                    && !entry.is_coinbase
+                    && entry.script_public_key == script
+                    && entry.amount > 0,
+                "funding must be positive ordinary same-owner KAS"
+            );
+            total = total
+                .checked_add(entry.amount)
+                .context("funding total overflow")?;
+            selected.push(FundingInput {
+                outpoint: point,
+                utxo: entry,
+                change_script: script.clone(),
+                fee: 0,
+            });
+            if total > cost.checked_add(fee).context("funding target overflow")? {
+                break;
+            }
+        }
+        ensure!(
+            total > cost + fee && !selected.is_empty(),
+            "insufficient combined ordinary KAS funding"
+        );
+        let mut funding = selected.remove(0);
+        funding.fee = fee;
+        Ok((funding, selected))
     };
     if operation == "fifty-prepare-create" {
         let tokens = r["token_utxos"]
@@ -84,23 +111,56 @@ fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
             !tokens.is_empty() && tokens.len() <= 20,
             "token input limit"
         );
-        let selected = tokens
-            .iter()
-            .find(|t| {
-                t["amount_raw"]
-                    .as_str()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .is_some_and(|a| a >= PLEDGE_ATOMS)
+        let mut verified = Vec::new();
+        for input in tokens {
+            let (point, entry) = boxed(wire::cell(input))?;
+            let amount = protocol::money(&input["amount_raw"])?;
+            ensure!(
+                amount > 0 && amount <= i64::MAX as u64,
+                "invalid token amount"
+            );
+            let token = ChainCell {
+                actor: TOKEN_ACTOR.into(),
+                outpoint: point,
+                utxo: entry,
+                state: argent_runtime::state! {amount:amount as i64,owner:k.to_vec(),owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]},
+            };
+            adapter.validate_cell(&token)?;
+            ensure!(token.id()?.to_string() == TOKEN, "wrong pledge token ID");
+            verified.push(token);
+        }
+        verified.sort_by_key(|t| {
+            std::cmp::Reverse(match t.state.get("amount") {
+                Some(argent_runtime::ArtifactValue::Int(n)) => *n,
+                _ => 0,
             })
-            .context("one verified token input containing at least 210 SOLUNI required")?;
-        let (point, entry) = boxed(wire::cell(selected))?;
-        let amount = protocol::money(&selected["amount_raw"])?;
-        let token = ChainCell {
-            actor: TOKEN_ACTOR.into(),
-            outpoint: point,
-            utxo: entry,
-            state: argent_runtime::state! {amount:amount as i64,owner:k.to_vec(),owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]},
-        };
+        });
+        let mut selected = Vec::new();
+        let mut atoms = 0i64;
+        for token in verified.into_iter().take(3) {
+            atoms = atoms
+                .checked_add(match token.state.get("amount") {
+                    Some(argent_runtime::ArtifactValue::Int(n)) => *n,
+                    _ => 0,
+                })
+                .context("token amount overflow")?;
+            selected.push(token);
+            if atoms >= PLEDGE_ATOMS {
+                break;
+            }
+        }
+        ensure!(
+            atoms >= PLEDGE_ATOMS,
+            "insufficient tokens in three inputs; consolidate fragmented token UTXOs first (KCC rule)"
+        );
+        let carrier = selected
+            .iter()
+            .try_fold(0u64, |sum, t| sum.checked_add(t.utxo.amount))
+            .context("token carrier overflow")?;
+        let cost = (103 * KAS + if atoms > PLEDGE_ATOMS { KAS } else { 0 }).saturating_sub(carrier);
+        let (funding, extra_funding) = select_funding(cost)?;
+        let token = selected.remove(0);
+        let extra_tokens = selected;
         let req = GenesisRequest {
             network: crate::governance::network_id("kaspa-mainnet"),
             manifest: protocol::canonical(manifest)?,
@@ -117,8 +177,41 @@ fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
             token,
             funding,
         };
-        Ok((serde_json::to_value(&req)?, adapter.prepare_genesis(&req)?))
+        Ok((
+            serde_json::to_value(&req)?,
+            adapter.prepare_genesis_inputs(&req, &extra_tokens, &extra_funding)?,
+        ))
+    } else if operation == "fifty-prepare-anchor-reclaim" {
+        let (funding, extra_funding) = select_funding(10_000)?;
+        ensure!(
+            profile == crate::fifty_manifest::PROFILE_V2,
+            "old immutable job anchors cannot be reclaimed"
+        );
+        let head = &r["head"];
+        let job: ChainCell = serde_json::from_value(head["native_cells"]["job"].clone())?;
+        ensure!(
+            job.state.get("walletOwner") == Some(&argent_runtime::ArtifactValue::Bytes(k.to_vec())),
+            "anchor owner differs"
+        );
+        ensure!(
+            job.state.get("manifestHash")
+                == Some(&argent_runtime::ArtifactValue::Bytes(hex::decode(
+                    crate::fifty_manifest::hash(manifest)?
+                )?)),
+            "head manifest differs"
+        );
+        let req = crate::fifty_v2::AnchorReclaimRequest {
+            job,
+            job_origin: serde_json::from_value(head["job_origin"].clone())?,
+            consumer: None,
+            funding,
+        };
+        Ok((
+            serde_json::to_value(&req)?,
+            adapter.prepare_anchor_reclaim_funded(&req, &extra_funding)?,
+        ))
     } else if operation == "fifty-prepare-finalize" {
+        let (funding, extra_funding) = select_funding(0)?;
         let head = &r["head"];
         let cells = head["native_cells"]
             .as_object()
@@ -152,14 +245,32 @@ fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
             consumer: None,
             funding,
         };
-        Ok((serde_json::to_value(&req)?, adapter.prepare_finalize(&req)?))
+        Ok((
+            serde_json::to_value(&req)?,
+            adapter.prepare_finalize_funded(&req, &extra_funding)?,
+        ))
     } else {
         bail!("unsupported wallet operation")
     }
 }
 fn prepare(r: &Value) -> Result<(Value, PreparedTransaction, u64, u64)> {
     let (rate, denom) = boxed(wire::rate(r))?;
-    let mut fee = 1_000_000u64;
+    let ceiling = r
+        .get("max_fee_sompi")
+        .map(protocol::money)
+        .transpose()?
+        .unwrap_or(
+            if r["manifest"]["profile"] == crate::fifty_manifest::PROFILE_V2 {
+                50_000_000
+            } else {
+                25_000_000
+            },
+        );
+    ensure!(
+        ceiling > 0 && ceiling <= i64::MAX as u64,
+        "invalid fee ceiling"
+    );
+    let mut fee = 1_000_000u64.min(ceiling);
     for _ in 0..32 {
         let (native, mut p) = request(r, fee)?;
         p.prepare_for_signing()?;
@@ -172,7 +283,10 @@ fn prepare(r: &Value) -> Result<(Value, PreparedTransaction, u64, u64)> {
             &json!({"fee_rate_milli":milli.to_string()}),
         ))?;
         let required = boxed(policy.required(mass, &p.transaction))?.max(1_000_000);
-        ensure!(required <= 25_000_000, "fee exceeds 0.25 KAS ceiling");
+        ensure!(
+            required <= ceiling,
+            "measured fee exceeds configured ceiling"
+        );
         if required <= fee {
             return Ok((native, p, fee, mass));
         }
@@ -253,11 +367,11 @@ pub fn run(r: &Value) -> Result<Value> {
         }
         "fifty-head" => head(r),
         "fifty-capabilities" => capabilities(r),
-        "fifty-prepare-create" | "fifty-prepare-finalize" => {
+        "fifty-prepare-create" | "fifty-prepare-finalize" | "fifty-prepare-anchor-reclaim" => {
             let (native, p, fee, mass) = prepare(r)?;
             let w = wallet(&p)?;
             Ok(
-                json!({"profile":crate::fifty_manifest::PROFILE,"manifest":r["manifest"],"manifest_hash":crate::fifty_manifest::hash(&r["manifest"])?,"wallet_transaction_json":serde_json::to_string(&w)?,"transaction":wire::rpc(&p.transaction),"sign_inputs":p.signature_slots.iter().map(|i|json!({"index":i,"sighashType":1})).collect::<Vec<_>>(),"total_fee_sompi":fee.to_string(),"mass":mass.to_string(),"internal_state":{"request":r,"native":native,"input_utxos":input_cells(&p)?,"manifest":r["manifest"],"action":if r["operation"]=="fifty-prepare-create"{"create"}else{"refund"}},"vm_verified":false,"broadcast":false}),
+                json!({"profile":r["manifest"]["profile"],"manifest":r["manifest"],"manifest_hash":crate::fifty_manifest::hash(&r["manifest"])?,"wallet_transaction_json":serde_json::to_string(&w)?,"transaction":wire::rpc(&p.transaction),"sign_inputs":p.signature_slots.iter().map(|i|json!({"index":i,"sighashType":1})).collect::<Vec<_>>(),"total_fee_sompi":fee.to_string(),"mass":mass.to_string(),"internal_state":{"request":r,"native":native,"input_utxos":input_cells(&p)?,"manifest":r["manifest"],"action":if r["operation"]=="fifty-prepare-create"{"create"}else{"refund"}},"vm_verified":false,"broadcast":false}),
             )
         }
         "fifty-finalize" => {
@@ -278,7 +392,7 @@ pub fn run(r: &Value) -> Result<Value> {
                 "signed mass changed"
             );
             Ok(
-                json!({"profile":crate::fifty_manifest::PROFILE,"vm_verified":true,"transaction_id":tx.id().to_string(),"transaction":wire::rpc(&tx),"total_fee_sompi":fee.to_string(),"next_states":p.next_states,"broadcast":false}),
+                json!({"profile":original["manifest"]["profile"],"vm_verified":true,"transaction_id":tx.id().to_string(),"transaction":wire::rpc(&tx),"total_fee_sompi":fee.to_string(),"next_states":p.next_states,"broadcast":false}),
             )
         }
         _ => bail!("unknown fifty operation"),
@@ -370,19 +484,36 @@ fn head_from_row(row: &Value, chain: &crate::chain::Chain) -> Result<Value> {
     let manifest = &record["manifest"];
     crate::fifty_manifest::validate(manifest)?;
     let archived: ChainCell = serde_json::from_value(record["job"].clone())?;
-    let job = chain
-        .live_fifty_cell(&archived)?
-        .context("job head changed; wait for accepted-chain rescan")?;
-    let adapter = FiftyAdapter::embedded()?;
+    let reclaimed = !record["anchor_spent"].is_null();
+    let job = if reclaimed {
+        ensure!(row["status"] == "closed", "reclaimed record must be closed");
+        chain.header(protocol::hex32(&record["anchor_spent"]["anchor"])?, true)?;
+        archived
+    } else {
+        chain
+            .live_fifty_cell(&archived)?
+            .context("job head changed; wait for accepted-chain rescan")?
+    };
+    let adapter = crate::fifty::adapter_for_cell(&job)?;
     adapter.validate_job_origin(&job, &serde_json::from_value(record["job_origin"].clone())?)?;
     let view = adapter.validate_job(&job)?;
+    if reclaimed {
+        ensure!(
+            view.phase >= 3 && crate::fifty_v2::embedded()?.validate_job(&job).is_ok(),
+            "only a closed pinned Fifty2 anchor may be reclaimed"
+        );
+    }
     ensure!(
         hex::encode(view.manifest_hash) == crate::fifty_manifest::hash(manifest)?
             && view.network == crate::governance::network_id("kaspa-mainnet"),
         "head manifest/network binding differs"
     );
     let mut native = json!({"job":job});
-    let mut utxos = vec![public_cell(&job)];
+    let mut utxos = if reclaimed {
+        vec![]
+    } else {
+        vec![public_cell(&job)]
+    };
     if view.phase < 3 {
         for name in ["pledge", "token"] {
             let archived: ChainCell = serde_json::from_value(record[name].clone())?;
@@ -401,7 +532,7 @@ fn head_from_row(row: &Value, chain: &crate::chain::Chain) -> Result<Value> {
     // Recheck selected-chain membership after all UTXO reads.
     chain.header(anchor, true)?;
     Ok(
-        json!({"profile":crate::fifty_manifest::PROFILE,"job_txid":record["genesis_txid"],"job_covenant_id":job.id()?.to_string(),"current_outpoint":public_cell(&job)["outpoint"],"manifest":manifest,"phase":view.phase,"count":view.count,"median":if view.count==0{None}else{Some(decimal_text(&view.median)?)},"records":records,"utxos":utxos,"native_cells":native,"job_origin":record["job_origin"],"state":job.state,"anchor":anchor}),
+        json!({"profile":manifest["profile"],"anchor_spent":record["anchor_spent"],"live_anchor":!reclaimed,"job_txid":record["genesis_txid"],"job_covenant_id":job.id()?.to_string(),"current_outpoint":public_cell(&job)["outpoint"],"manifest":manifest,"phase":view.phase,"count":view.count,"median":if view.count==0{None}else{Some(decimal_text(&view.median)?)},"records":records,"utxos":utxos,"native_cells":native,"job_origin":record["job_origin"],"state":job.state,"anchor":anchor}),
     )
 }
 fn public_cell(cell: &ChainCell) -> Value {
@@ -409,7 +540,25 @@ fn public_cell(cell: &ChainCell) -> Value {
 }
 
 fn capabilities(r: &Value) -> Result<Value> {
-    let mut output = json!({"profile":crate::fifty_manifest::PROFILE,"ready":true,"operations":["fifty-make-manifest","fifty-prepare-create","fifty-prepare-finalize","fifty-finalize","fifty-head"],"source_policy":crate::fifty_manifest::SOURCE_POLICY,"broadcast":false});
+    let profile = r
+        .get("profile")
+        .and_then(Value::as_str)
+        .unwrap_or(crate::fifty_manifest::PROFILE);
+    ensure!(
+        profile == crate::fifty_manifest::PROFILE || profile == crate::fifty_manifest::PROFILE_V2,
+        "unsupported pinned profile"
+    );
+    let mut operations = vec![
+        "fifty-make-manifest",
+        "fifty-prepare-create",
+        "fifty-prepare-finalize",
+        "fifty-finalize",
+        "fifty-head",
+    ];
+    if profile == crate::fifty_manifest::PROFILE_V2 {
+        operations.push("fifty-prepare-anchor-reclaim");
+    }
+    let mut output = json!({"profile":profile,"supported_profiles":[crate::fifty_manifest::PROFILE,crate::fifty_manifest::PROFILE_V2],"stake_protocol":if profile==crate::fifty_manifest::PROFILE_V2{5}else{4},"ready":true,"operations":operations,"source_policy":crate::fifty_manifest::SOURCE_POLICY,"broadcast":false});
     if r["require_live_head"] == true {
         let check = (|| -> Result<()> {
             let path = std::path::Path::new(

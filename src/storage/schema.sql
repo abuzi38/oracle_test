@@ -98,3 +98,12 @@ CREATE TABLE IF NOT EXISTS fifty_cells(txid TEXT NOT NULL,output_index INTEGER N
 CREATE TABLE IF NOT EXISTS fifty_conflicts(txid TEXT NOT NULL,anchor TEXT NOT NULL,PRIMARY KEY(txid,anchor));
 CREATE TABLE IF NOT EXISTS fifty_variants(txid TEXT PRIMARY KEY,family_id TEXT NOT NULL,payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS fifty_variant_family ON fifty_variants(family_id);
+
+-- Finalized public results, compressed after the complete reorg window expires.
+CREATE TABLE IF NOT EXISTS fifty_closed_archive(
+ job_id TEXT PRIMARY KEY,genesis_txid TEXT,head_txid TEXT NOT NULL,head_index INTEGER NOT NULL,
+ anchor TEXT NOT NULL,record BLOB NOT NULL,decoded_bytes INTEGER NOT NULL CHECK(decoded_bytes>=0)
+);
+CREATE INDEX IF NOT EXISTS fifty_archive_genesis ON fifty_closed_archive(genesis_txid);
+CREATE UNIQUE INDEX IF NOT EXISTS fifty_archive_head ON fifty_closed_archive(head_txid,head_index);
+CREATE INDEX IF NOT EXISTS fifty_events_anchor ON fifty_events(anchor);

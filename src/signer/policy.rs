@@ -23,6 +23,11 @@ pub(super) fn authorize(uid: u32, worker: u32, operation: &str) -> Result<()> {
             | "attested-register"
             | "attested-withdraw"
             | "attested-reclaim"
+            | "stake-v5-register"
+            | "stake-v5-topup"
+            | "stake-v5-withdraw-partial"
+            | "stake-v5-withdraw"
+            | "stake-v5-reclaim"
             | "job-create"
             | "job-refund"
     );
@@ -206,6 +211,12 @@ mod tests {
             "send-token",
             "attested-withdraw",
             "attested-register",
+            "attested-reclaim",
+            "stake-v5-register",
+            "stake-v5-topup",
+            "stake-v5-withdraw-partial",
+            "stake-v5-withdraw",
+            "stake-v5-reclaim",
             "job-create",
         ] {
             assert!(authorize(996, 996, operation).is_err());

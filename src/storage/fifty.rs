@@ -5,9 +5,9 @@ impl Store {
         crate::config::hex32(&json!(id))?;
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(10))?;
-        let row:Option<(String,String,Option<String>)>=db.query_row("SELECT record,status,anchor FROM fifty_heads WHERE job_id=?1 OR json_extract(record,'$.genesis_txid')=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        row.map(|(record,status,anchor)|Ok(json!({"job_id":id,"record":serde_json::from_str::<Value>(&record)?,"status":status,"anchor":anchor}))).transpose()
+        super::fifty_archive::lookup(&db, id)
     }
+
     pub fn fifty_head(&self, id: &str) -> Result<Option<Value>> {
         self.fifty_job(id)
     }
@@ -22,11 +22,10 @@ impl Store {
         Ok(rows)
     }
     pub fn fifty_job(&self, id: &str) -> Result<Option<Value>> {
-        Ok(self
-            .fifty_jobs()?
-            .into_iter()
-            .find(|r| r["job_id"] == id || r["record"]["genesis_txid"] == id))
+        crate::config::hex32(&json!(id))?;
+        super::fifty_archive::lookup(&self.db, id)
     }
+
     pub(super) fn apply_fifty_updates(&self, updates: &[Value]) -> Result<()> {
         for update in updates {
             let id = crate::config::hex32(&update["job_id"])?;
@@ -41,20 +40,43 @@ impl Store {
                 raw.len() as i64 <= self.limits["max_report_bytes"],
                 "Fifty head exceeds capacity"
             );
+            let baseline = if !self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fifty_heads WHERE job_id=?)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                super::fifty_archive::lookup(&self.db, id)?
+            } else {
+                None
+            };
             let count: i64 = self
                 .db
                 .query_row("SELECT count(*) FROM fifty_events", [], |r| r.get(0))?;
             ensure!(
-                count < self.limits["max_reports"],
-                "Fifty journal capacity reached; cursor retained"
+                count + 1 + i64::from(baseline.is_some()) <= self.limits["max_reports"],
+                "Fifty journal capacity reached; cursor retained; increase storage.max_reports or inspect retained reorg and financial evidence"
             );
-            let head_count: i64 =
-                self.db
-                    .query_row("SELECT count(*) FROM fifty_heads", [], |r| r.get(0))?;
+            let head_count: i64 = self.db.query_row(
+                "SELECT count(*) FROM fifty_heads WHERE status!='closed'",
+                [],
+                |r| r.get(0),
+            )?;
             ensure!(
-                head_count < self.limits["max_jobs"] || self.fifty_job(id)?.is_some(),
-                "Fifty job capacity reached"
+                status == "closed"
+                    || head_count < self.limits["max_jobs"]
+                    || self.fifty_job(id)?.is_some_and(|r| r["status"] != "closed"),
+                "Fifty active job capacity reached; cursor retained; increase storage.max_jobs or resolve active jobs"
             );
+            // If an archived terminal head is inspected, preserve its baseline
+            // until the new acceptance suffix leaves the recovery window.
+            if let Some(old) = baseline {
+                self.db.execute(
+                    "INSERT INTO fifty_events(job_id,anchor,record,status) VALUES(?,?,?,'closed')",
+                    params![id, field(&old, "anchor")?, canonical(&old["record"])?],
+                )?;
+            }
+            self.db
+                .execute("DELETE FROM fifty_closed_archive WHERE job_id=?", [id])?;
             self.db.execute(
                 "INSERT INTO fifty_events(job_id,anchor,record,status) VALUES(?,?,?,?)",
                 params![id, anchor, raw, status],
@@ -66,6 +88,7 @@ impl Store {
     pub(super) fn prune_fifty_history(&self) -> Result<()> {
         self.db.execute("DELETE FROM fifty_cells WHERE spent_anchor IS NOT NULL AND spent_anchor NOT IN(SELECT anchor FROM scan_history)",[])?;
         self.db.execute("DELETE FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) AND sequence NOT IN(SELECT max(sequence) FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) GROUP BY job_id)",[])?;
+        self.archive_closed_fifty()?;
         Ok(())
     }
     pub(super) fn rewind_fifty(&self, removed: &[String]) -> Result<()> {
@@ -159,7 +182,12 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+        if let Some(raw) = raw {
+            return Ok(Some(serde_json::from_str(&raw)?));
+        }
+        Ok(self
+            .fifty_job(id)?
+            .and_then(|head| head["record"]["local_observations"].get(node).cloned()))
     }
     /// The signed transaction shares reservations with wallet payments and old reports.
     /// Head comparison and persistence occur under one SQLite write transaction.
@@ -334,7 +362,7 @@ impl Store {
                 serde_json::from_value(payload["next_states"].clone())?;
             for (index, actor, state) in next {
                 let cell = crate::fifty::ChainCell::from_tx(&tx, index, 0, actor, state)?;
-                crate::fifty::FiftyAdapter::embedded()?.validate_cell(&cell)?;
+                crate::fifty::adapter_for_cell(&cell)?;
                 let raw = canonical(&serde_json::to_value(cell)?)?;
                 let count: i64 =
                     self.db

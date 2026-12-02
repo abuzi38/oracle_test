@@ -103,7 +103,7 @@ def check_update(config_path):
     worker = json.loads(path.read_bytes())
     require(isinstance(worker, dict) and 'registration' not in worker, UPGRADE_HELP)
     registration = worker.get('governance_registration')
-    require(registration is None or isinstance(registration, dict) and registration.get('protocol') == 4, UPGRADE_HELP)
+    require(registration is None or isinstance(registration, dict) and registration.get('protocol') in (4, 5), UPGRADE_HELP)
     name = worker.get('database')
     require(isinstance(name, str) and name, UPGRADE_HELP)
     database = pathlib.Path(name)

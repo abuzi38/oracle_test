@@ -10,8 +10,17 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+pub(crate) fn live_v5_stakes(
+    chain: &Chain,
+    config: &Config,
+    store: &Store,
+    key: &str,
+) -> Result<Vec<Value>> {
+    super::stake_v5::live_stakes(chain, store, config, key)
+}
+
 /// Serialize operator stake selection across processes; daemon discovery stays free.
-fn operator_lock(wallet: &Wallet) -> Result<std::fs::File> {
+pub(super) fn operator_lock(wallet: &Wallet) -> Result<std::fs::File> {
     use std::os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -41,6 +50,14 @@ fn operator_lock(wallet: &Wallet) -> Result<std::fs::File> {
 
 /// Decimal token amounts are parsed without floating point or silent rounding.
 pub fn token_amount(text: &str) -> Result<u64> {
+    let amount = positive_token_amount(text)?;
+    ensure!(
+        amount >= governance::MIN_STAKE,
+        "stake must be at least 7000 SOLUNI504E and fit the token contract"
+    );
+    Ok(amount)
+}
+pub fn positive_token_amount(text: &str) -> Result<u64> {
     let parts: Vec<_> = text.split('.').collect();
     ensure!((1..=2).contains(&parts.len()), "invalid SOLUNI504E amount");
     ensure!(
@@ -67,8 +84,8 @@ pub fn token_amount(text: &str) -> Result<u64> {
         .and_then(|v| v.checked_add(fraction))
         .context("amount overflow")?;
     ensure!(
-        (governance::MIN_STAKE..=i64::MAX as u64).contains(&amount),
-        "stake must be at least 7000 SOLUNI504E and fit the token contract"
+        (1..=i64::MAX as u64).contains(&amount),
+        "stake amount must be positive and fit the token contract"
     );
     Ok(amount)
 }
@@ -104,7 +121,7 @@ fn live_stakes(chain: &Chain, config: &Config, store: &Store, key: &str) -> Resu
     }
     Ok(live)
 }
-fn funding(mut cells: Vec<Value>, key: &str) -> Result<Vec<Value>> {
+pub(super) fn funding(mut cells: Vec<Value>, key: &str) -> Result<Vec<Value>> {
     cells.retain(|c| {
         c["asset"] == "kas"
             && c["utxoEntry"]["covenantId"].is_null()
@@ -136,7 +153,7 @@ fn prepare(wallet: &Wallet, chain: &Chain, operation: &str, request: &Value) -> 
     operator::validate_prepared(&p)?;
     Ok(p)
 }
-fn build_funded(
+pub(super) fn build_funded(
     wallet: &Wallet,
     chain: &Chain,
     operation: &str,
@@ -157,7 +174,7 @@ fn build_funded(
     anyhow::bail!("not enough available KAS funding for stake, carriers and fee")
 }
 /// A manual command may replace its rejected attempt, never use other inputs.
-fn reuse(
+pub(super) fn reuse(
     wallet: &Wallet,
     chain: &Chain,
     store: &Store,

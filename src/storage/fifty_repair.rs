@@ -99,7 +99,7 @@ impl Store {
                     && after.job.utxo.block_daa_score != before.job.utxo.block_daa_score,
                 "fifty_repair_activation_birth_differs"
             );
-            crate::fifty::FiftyAdapter::embedded()?
+            crate::fifty::adapter_for_cell(&after.job)?
                 .validate_job_origin(&after.job, &after.job_origin)?;
         } else {
             let before: ReceiptRequest =
@@ -136,7 +136,7 @@ impl Store {
                         != crate::config::uint(&old["fifty_origin"]["origin_daa"])?,
                 "fifty_repair_birth_unchanged"
             );
-            crate::fifty::FiftyAdapter::embedded()?
+            crate::fifty::adapter_for_cell(&after.job)?
                 .validate_job_origin(&after.job, &after.job_origin)?;
         }
         ensure!(

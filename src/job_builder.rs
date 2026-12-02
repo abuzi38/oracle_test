@@ -77,6 +77,23 @@ pub fn validate_payment(manifest: &Value) -> Result<()> {
     Ok(())
 }
 pub fn make_manifest(settings: &Value, key: &str, now: u64, nonce: &str) -> Result<Value> {
+    make_transport_manifest(settings, key, now, nonce, false)
+}
+pub(crate) fn make_collection_manifest(
+    settings: &Value,
+    key: &str,
+    now: u64,
+    nonce: &str,
+) -> Result<Value> {
+    make_transport_manifest(settings, key, now, nonce, true)
+}
+fn make_transport_manifest(
+    settings: &Value,
+    key: &str,
+    now: u64,
+    nonce: &str,
+    collection: bool,
+) -> Result<Value> {
     protocol::hex32(&json!(key))?;
     protocol::hex32(&json!(nonce))?;
     protocol::fields(settings, &["name", "sources", "query_at"], &["output"])?;
@@ -91,7 +108,11 @@ pub fn make_manifest(settings: &Value, key: &str, now: u64, nonce: &str) -> Resu
         "policy":{"min":sources.len(),"aggregate":"none","fresh":false},
         "budget":{"sompi":(BUDGET+RESERVE).to_string(),"nodes":300,"report":REWARD.to_string(),"reserve":RESERVE.to_string()},
         "payment":{"profile":PAYMENT_PROFILE,"reward_sompi":REWARD.to_string(),"budget_sompi":BUDGET.to_string(),"reserve_sompi":RESERVE.to_string(),"payment_output":PAYMENT_OUTPUT}});
-    protocol::validate(&manifest)?;
+    if collection {
+        protocol::validate_collection(&manifest)?;
+    } else {
+        protocol::validate(&manifest)?;
+    }
     Ok(manifest)
 }
 pub fn programs(manifest: &Value, compiler: &Path) -> Result<Value> {

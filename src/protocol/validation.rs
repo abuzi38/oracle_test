@@ -270,6 +270,13 @@ pub fn source_validate(s: &Value) -> Result<()> {
     Ok(())
 }
 pub fn validate(j: &Value) -> Result<()> {
+    validate_with_limit(j, 4096)
+}
+/// Internal synthetic collection metadata; never an OJOB wire manifest.
+pub(crate) fn validate_collection(j: &Value) -> Result<()> {
+    validate_with_limit(j, 16384)
+}
+fn validate_with_limit(j: &Value, max_bytes: usize) -> Result<()> {
     integer(&j["v"], 2, 2)?;
     fields(
         j,
@@ -323,6 +330,6 @@ pub fn validate(j: &Value) -> Result<()> {
     let nodes = integer(&b["nodes"], 1, 100000)? as u128;
     ensure!(step >= end - start, "exactly one query required");
     ensure!(total >= nodes * report + reserve, "insufficient budget");
-    ensure!(canonical(j)?.len() <= 4096, "manifest profile limit");
+    ensure!(canonical(j)?.len() <= max_bytes, "manifest profile limit");
     Ok(())
 }

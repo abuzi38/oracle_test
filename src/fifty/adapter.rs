@@ -16,6 +16,12 @@ impl FiftyAdapter {
                 .collect::<std::result::Result<_, _>>()?,
         })
     }
+    pub fn from_artifacts(artifacts: Vec<Artifact>) -> Result<Self> {
+        ensure!(!artifacts.is_empty(), "contract artifacts required");
+        let adapter = Self { artifacts };
+        adapter.builder()?;
+        Ok(adapter)
+    }
     pub fn builder(&self) -> Result<TxBuilder<'_>> {
         let mut b = ArtifactBundle::new(&self.artifacts[0])?;
         for a in &self.artifacts[1..] {
@@ -114,7 +120,7 @@ impl FiftyAdapter {
         ensure!(c.utxo.amount == amount, "job pool amount");
         Ok(view)
     }
-    fn finish(
+    pub(crate) fn finish(
         &self,
         ctx: TxContext,
         entries: Vec<UtxoEntry>,
@@ -132,6 +138,8 @@ impl FiftyAdapter {
                         if a.entry.name == "admit" { 768 } else { 256 }
                     } else if a.actor.actor == "Consumer" {
                         256
+                    } else if a.actor.actor == "Stake" && a.state.contains_key("totalAtoms") {
+                        96
                     } else {
                         64
                     }
@@ -196,9 +204,9 @@ impl FiftyAdapter {
                 "receipt mismatch {field}"
             );
         }
-        let atoms = int(&r.stake.state, "lockedAtoms")?;
+        let atoms = stake_atoms(&r.stake.state)?;
         ensure!(
-            atoms >= STAKE_ATOMS && atoms == int(&r.receipt.state, "lockedAtoms")?,
+            atoms >= STAKE_ATOMS && atoms == stake_atoms(&r.receipt.state)?,
             "stake amount"
         );
         let birth = positive(bytes(&r.stake.state, "birthDaa")?)?;
@@ -392,7 +400,7 @@ impl FiftyAdapter {
         );
         let gate = self.builder()?.genesis_output(STAKE, next.clone(), KAS)?;
         let tokens = token_state(
-            int(&r.stake.state, "lockedAtoms")?,
+            stake_atoms(&r.stake.state)?,
             gate.script_public_key.script()[2..34].to_vec(),
             3,
         );
@@ -463,6 +471,40 @@ impl FiftyAdapter {
         )
     }
     pub fn prepare_genesis(&self, r: &GenesisRequest) -> Result<PreparedTransaction> {
+        self.prepare_genesis_merged(r, &[])
+    }
+    /// KCC permits one leader and two delegators. All share the exact owner and token ID.
+    pub(crate) fn prepare_genesis_merged(
+        &self,
+        r: &GenesisRequest,
+        extra_tokens: &[ChainCell],
+    ) -> Result<PreparedTransaction> {
+        ensure!(
+            extra_tokens.len() <= 2,
+            "KCC permits at most three token inputs"
+        );
+        let mut total_atoms = 0i64;
+        let mut carriers = 0u64;
+        for token in std::iter::once(&r.token).chain(extra_tokens) {
+            self.validate_cell(token)?;
+            ensure!(
+                token.actor == TOKEN_ACTOR && token.id()?.to_string() == TOKEN,
+                "pledge token"
+            );
+            ensure!(
+                bytes(&token.state, "owner")? == r.wallet_owner
+                    && int(&token.state, "owner_scheme")? == 0,
+                "wallet token ownership"
+            );
+            let atoms = int(&token.state, "amount")?;
+            ensure!(atoms > 0, "positive token amount required");
+            total_atoms = total_atoms
+                .checked_add(atoms)
+                .context("token amount overflow")?;
+            carriers = carriers
+                .checked_add(token.utxo.amount)
+                .context("token carrier overflow")?;
+        }
         ensure!(
             (1..=3).contains(&r.source_count) && r.query_at >= 500_000_000_000,
             "source/query bounds"
@@ -476,10 +518,7 @@ impl FiftyAdapter {
             r.token.actor == TOKEN_ACTOR && r.token.id()?.to_string() == TOKEN,
             "pledge token"
         );
-        ensure!(
-            int(&r.token.state, "amount")? >= PLEDGE_ATOMS,
-            "at least 210 tokens required"
-        );
+        ensure!(total_atoms >= PLEDGE_ATOMS, "at least 210 tokens required");
         ensure!(
             bytes(&r.token.state, "owner")? == r.wallet_owner
                 && int(&r.token.state, "owner_scheme")? == 0,
@@ -500,7 +539,7 @@ impl FiftyAdapter {
             gate.script_public_key.script()[2..34].to_vec(),
             3,
         );
-        let remainder = int(&r.token.state, "amount")? - PLEDGE_ATOMS;
+        let remainder = total_atoms - PLEDGE_ATOMS;
         let token_change = if remainder > 0 {
             Some(token_state(remainder, r.wallet_owner.to_vec(), 0))
         } else {
@@ -512,7 +551,22 @@ impl FiftyAdapter {
         }
         let args = args![token_outputs, vec![0u8; 66]];
         let ctx = fund(TxContext::new(), &r.funding);
-        let mut ctx = actor(ctx, &r.token, "transfer", args.clone())
+        let mut ctx = actor(ctx, &r.token, "transfer", args.clone());
+        let mut entries = vec![r.funding.utxo.clone(), r.token.utxo.clone()];
+        let mut slots = vec![slot(1, &r.token, "transfer", args.clone(), 1)];
+        for token in extra_tokens {
+            let call_args = args![vec![0u8; 65]];
+            ctx = actor(ctx, token, "transfer_delegator", call_args.clone());
+            slots.push(slot(
+                entries.len(),
+                token,
+                "transfer_delegator",
+                call_args,
+                0,
+            ));
+            entries.push(token.utxo.clone());
+        }
+        let mut ctx = ctx
             .actor_genesis_output(0, "launch::job", JOB, st.clone(), 101 * KAS)
             .actor_genesis_output(0, "launch::pledge", PLEDGE, pledge.clone(), KAS)
             .actor_output(
@@ -543,7 +597,7 @@ impl FiftyAdapter {
                 r.funding.change_script.clone(),
                 None,
                 change(&r.funding, 0)?
-                    .checked_add(r.token.utxo.amount)
+                    .checked_add(carriers)
                     .and_then(|n| n.checked_sub(103 * KAS + extra))
                     .filter(|n| *n > 0)
                     .context("insufficient genesis/carrier funding")?,
@@ -558,13 +612,7 @@ impl FiftyAdapter {
             } else {
                 r.manifest.clone()
             });
-        self.finish(
-            ctx,
-            vec![r.funding.utxo.clone(), r.token.utxo.clone()],
-            states,
-            vec![slot(1, &r.token, "transfer", args, 1)],
-            0,
-        )
+        self.finish(ctx, entries, states, slots, 0)
     }
     pub fn prepare_activation(&self, r: &ActivationRequest) -> Result<PreparedTransaction> {
         self.validate_job_origin(&r.job, &r.job_origin)?;

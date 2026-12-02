@@ -1,0 +1,33 @@
+{
+  "app": "JobPledge",
+  "root": "oracle-node-stake-next/contracts/fifty-v2/contracts/job_pledge.ag",
+  "modules": [
+    "oracle-node-stake-next/contracts/fifty-v2/contracts/job_pledge.ag"
+  ],
+  "templates": [
+    { "actor": "Pledge", "symbol": "gen__pledge_template", "hash": null }
+  ],
+  "actors": [
+    {
+      "name": "Pledge",
+      "state": "PledgeState",
+      "sil": "sil/Pledge.sil",
+      "entries": [
+        {
+          "name": "activate",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Pledge"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Pledge", "state": "successor" } }]
+        },
+        {
+          "name": "finalize",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

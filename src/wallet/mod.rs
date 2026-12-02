@@ -2,7 +2,9 @@
 pub(crate) mod native;
 pub mod operator;
 pub mod operator_runtime;
+pub mod receipts;
 pub mod stake;
+pub mod stake_v5;
 pub mod state;
 pub mod submission;
 pub mod token_index;

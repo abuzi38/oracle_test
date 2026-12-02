@@ -117,11 +117,6 @@ else
     chown "0:$GROUP_ID" "$CONFIG"
     chmod 640 "$CONFIG"
 fi
-install -d -m 755 "$PREFIX" "$PREFIX/bin"
-case "$NODE_SOURCE" in /*) ;; *) NODE_SOURCE=$PROJECT/$NODE_SOURCE ;; esac
-SIGNER_SOURCE=$PROJECT/bin/oracle-signer
-[ -x "$SIGNER_SOURCE" ] || SIGNER_SOURCE=$PROJECT/target/release/oracle-signer
-sh "$PROJECT/tools/stage-executables.sh" "$PREFIX/bin" "$NODE_SOURCE" "$SIGNER_SOURCE" "$PROJECT/bin/silverc"
 # Local signer identity and data are separate from the worker and Kaspa.
 SIGNER_ACCOUNT=oracle-signer2
 SIGNER_STATE=$TEST_ROOT/var/lib/oracle-node2-signer
@@ -165,6 +160,12 @@ else:
     with os.fdopen(fd,'w') as f: json.dump(expected,f,indent=2);f.write('\n');f.flush();os.fsync(f.fileno())
     os.chown(p,0,int(sgid))
 SIGNERJSON
+# Existing root-owned signer policy must match before any executable changes.
+install -d -m 755 "$PREFIX" "$PREFIX/bin"
+case "$NODE_SOURCE" in /*) ;; *) NODE_SOURCE=$PROJECT/$NODE_SOURCE ;; esac
+SIGNER_SOURCE=$PROJECT/bin/oracle-signer
+[ -x "$SIGNER_SOURCE" ] || SIGNER_SOURCE=$PROJECT/target/release/oracle-signer
+sh "$PROJECT/tools/stage-executables.sh" "$PREFIX/bin" "$NODE_SOURCE" "$SIGNER_SOURCE" "$PROJECT/bin/silverc"
 install -d -m 755 "$PREFIX/libexec"
 install -m 755 "$PROJECT/tools/manage-signer.py" "$PREFIX/libexec/oracle-wallet-provision"
 # Fixture mode never touches the host's real credential store.

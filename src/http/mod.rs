@@ -90,7 +90,7 @@ impl HttpWorker {
         let sources = job["sources"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("missing sources"))?;
-        for source in sources {
+        let source_authorized = |source: &Value| -> Result<()> {
             for auth in Self::auth_items(source) {
                 let c = &self.credentials[auth["ref"].as_str().unwrap_or("")];
                 ensure!(
@@ -103,6 +103,15 @@ impl HttpWorker {
                     c["public_response"] == true,
                     "credential_response_not_public"
                 );
+            }
+            Ok(())
+        };
+        // Historical profiles require every requested credential up front.
+        // Fifty permits one successful source: an unauthorized source is skipped,
+        // never fetched and never allowed to block independent public sources.
+        if minimum.is_none() {
+            for source in sources {
+                source_authorized(source)?;
             }
         }
         let start = job["time"]["start"].as_u64().unwrap_or(0);
@@ -127,9 +136,11 @@ impl HttpWorker {
                 .iter()
                 .enumerate()
                 .map(|(index, source)| {
+                    let authorized=source_authorized(source).is_ok();
                     std::thread::Builder::new()
                         .name(format!("oracle-source-{index}"))
                         .spawn_scoped(scope, move || {
+                            if !authorized {return json!({"source_index":index,"status":"error","error":"credential_unavailable_or_unauthorized"});}
                             self.collect_source(
                                 job,
                                 index,
@@ -139,6 +150,7 @@ impl HttpWorker {
                                 started,
                                 deadline,
                                 cancellation,
+                                minimum.is_some(),
                             )
                         })
                 })
@@ -182,6 +194,7 @@ impl HttpWorker {
         started: Instant,
         collection_deadline: Instant,
         cancellation: &Cancellation,
+        collection: bool,
     ) -> Value {
         let mut observation = json!({"source_index":index,"status":"error","error":"fetch_failed"});
         for attempt in 0..source["tries"].as_u64().unwrap_or(1) {
@@ -235,8 +248,13 @@ impl HttpWorker {
             };
             let limit = source["limit"].as_u64().unwrap_or(1048576) as usize;
             let decoded = decode(&response.bytes, &response.encoding, limit);
-            let extracted = decoded
-                .and_then(|bytes| crate::protocol::extract_bytes(job, index, &bytes, target));
+            let extracted = decoded.and_then(|bytes| {
+                if collection {
+                    crate::protocol::extract_collection_bytes(job, index, &bytes, target)
+                } else {
+                    crate::protocol::extract_bytes(job, index, &bytes, target)
+                }
+            });
             match extracted {
                 Ok(Value::Object(mut map)) if Instant::now() < deadline => {
                     map.insert("source_index".into(), json!(index));
