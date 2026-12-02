@@ -1,0 +1,14 @@
+[package]
+name = "argent-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+argent-artifact = { path = "../argent-artifact" }
+blake2b_simd = "1.0.2"
+blake3 = "1.8.5"
+kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+kaspa-txscript = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+kaspa-txscript-errors = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+silverscript-abi = { git = "https://github.com/kaspanet/silverscript", rev = "3ed973335b59269293564805cc2c58a14595ec03" }
+thiserror = "2"

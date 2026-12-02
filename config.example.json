@@ -1,0 +1,38 @@
+{
+  "network": "kaspa-mainnet",
+  "rpc_server": "127.0.0.1:16110",
+  "database": "state/attested-v4.sqlite3",
+  "wallet": "state/wallet.json",
+  "compiler": "bin/silverc",
+  "poll_seconds": 5,
+  "workers": 4,
+  "max_fee_sompi": 25000000,
+  "governance_registration": null,
+  "storage": {
+    "max_jobs": 256,
+    "max_reports": 4096,
+    "max_wallet_cells": 2048,
+    "max_report_bytes": 2097152,
+    "max_db_bytes": 67108864,
+    "max_outbox_bytes": 33554432,
+    "max_wallet_bytes": 8388608
+  },
+  "max_funding_inputs": 20,
+  "shutdown_grace_seconds": 5,
+  "http": {
+    "concurrency": 8,
+    "dns_concurrency": 8,
+    "attempt_timeout_ms": 30000,
+    "retry_backoff_ms": 100
+  },
+  "scan": {
+    "max_anchors_per_scan": 32,
+    "bootstrap_depth": 64,
+    "max_reorg_anchors": 128,
+    "max_block_bytes": 8388608,
+    "max_scan_bytes": 8388608,
+    "max_cache_bytes": 16777216,
+    "max_response_bytes": 8388608,
+    "max_merge_blocks": 4096
+  }
+}

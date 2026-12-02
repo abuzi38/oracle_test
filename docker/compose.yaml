@@ -1,0 +1,45 @@
+name: oracle-node2
+
+services:
+  oracle:
+    image: oracle-node2:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 240s
+    cgroup: private
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+      - seccomp:unconfined
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp:rw,size=2g
+    volumes:
+      - oracle-state:/var/lib/oracle-node2
+      - signer-state:/var/lib/oracle-node2-signer
+      - signer-credentials:/var/lib/oracle-node2-credentials
+      - oracle-config:/etc/oracle-node2
+      - kaspa-private-state:/var/lib/private
+      - kaspa-code:/opt/oracle-node2-kaspa
+      - systemd-units:/etc/systemd/system
+      - oracle-backups:/var/backups
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+# Keep these volumes when updating or recreating the container.
+volumes:
+  oracle-state:
+  signer-state:
+  signer-credentials:
+  oracle-config:
+  kaspa-private-state:
+  kaspa-code:
+  systemd-units:
+  oracle-backups:

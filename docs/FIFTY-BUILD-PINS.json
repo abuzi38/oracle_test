@@ -1,0 +1,11 @@
+{
+  "version": "4.0.0-preview.2",
+  "rust": "1.94.0",
+  "network": "kaspa-mainnet",
+  "tx_version": 1,
+  "kaspa_revision": "a41a333b08848f41bf737b72592e463a6011b8ac",
+  "silverscript_revision": "3ed973335b59269293564805cc2c58a14595ec03",
+  "cargo_lock_sha256": "60dc0e250ca2e9b22cb5db920d9bccc8fe22afcb557226700dabcb0cd4fb8c8d",
+  "live_wallet_e2e": false,
+  "real_funds_spent": false
+}

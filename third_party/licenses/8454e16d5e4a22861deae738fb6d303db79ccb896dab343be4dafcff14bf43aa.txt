@@ -1,0 +1,10 @@
+Generated source-notice excerpts; original lines and relative source paths.
+
+Cargo.toml
+32: license = "MIT OR Apache-2.0"
+
+README.md
+6: <img alt="license" src="https://img.shields.io/crates/l/workflow-panic-hook.svg?maxAge=2592000&color=6ac&style=for-the-badge&logoColor=fff" height="20">
+
+src/lib.rs
+6: //! <img alt="license" src="https://img.shields.io/crates/l/workflow-panic-hook.svg?maxAge=2592000&color=6ac&style=for-the-badge&logoColor=fff" height="20">

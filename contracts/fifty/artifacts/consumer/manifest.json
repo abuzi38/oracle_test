@@ -1,0 +1,50 @@
+{
+  "app": "FiftyConsumer",
+  "root": "orakel-50-atomic-safe/contracts/fifty_consumer.ag",
+  "modules": [
+    "orakel-50-atomic-safe/contracts/fifty_consumer.ag",
+    "orakel-50-atomic-safe/contracts/oracle_fifty.ag",
+    "orakel-50-atomic-safe/vendor/attested_stake.ag",
+    "orakel-50-atomic-safe/contracts/job_pledge.ag"
+  ],
+  "templates": [
+    { "actor": "Consumer", "symbol": "gen__consumer_template", "hash": null }
+  ],
+  "actors": [
+    {
+      "name": "Consumer",
+      "state": "ConsumerState",
+      "sil": "sil/Consumer.sil",
+      "entries": [
+        {
+          "name": "request",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Consumer"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Consumer", "state": "updated" } }]
+        },
+        {
+          "name": "finalize",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Consumer"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Consumer", "state": "updated" } }]
+        },
+        {
+          "name": "reclaimUnused",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Consumer"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Consumer", "state": "unchanged" } }]
+        },
+        {
+          "name": "withdraw",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

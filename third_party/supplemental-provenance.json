@@ -1,0 +1,147 @@
+{
+  "description": "Retained authentic upstream license files from previously reviewed same-version source provenance; standard SPDX/GNU texts are identified separately.",
+  "upstream_files": [
+    {
+      "name": "ark-snark",
+      "version": "0.6.0",
+      "original_url": "https://raw.githubusercontent.com/arkworks-rs/snark/d027f19d699d3af459ae4924366d71159231bc82/LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "text": "licenses/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+    },
+    {
+      "name": "ark-snark",
+      "version": "0.6.0",
+      "original_url": "https://raw.githubusercontent.com/arkworks-rs/snark/d027f19d699d3af459ae4924366d71159231bc82/LICENSE-MIT",
+      "sha256": "8f71659370c5268d9a1dc962a46232540e8fca63462586d8efaa95aab492a208",
+      "text": "licenses/8f71659370c5268d9a1dc962a46232540e8fca63462586d8efaa95aab492a208.txt"
+    },
+    {
+      "name": "blake2b_simd",
+      "version": "1.0.5",
+      "original_url": "https://raw.githubusercontent.com/oconnor663/blake2_simd/47714dc3c424e82213d7f2eb4a833e3843017be5/LICENSE",
+      "sha256": "27e0387973d6b8507cb15f825f6f26e0278d4d5857082c1f56b49a7b39a90183",
+      "text": "licenses/27e0387973d6b8507cb15f825f6f26e0278d4d5857082c1f56b49a7b39a90183.txt"
+    },
+    {
+      "name": "defmt-parser",
+      "version": "1.0.0",
+      "original_url": "https://raw.githubusercontent.com/knurling-rs/defmt/4a8cdb44891ed57b8ff5a023b6bec7137c48708f/LICENSE-APACHE",
+      "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+      "text": "licenses/8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90.txt"
+    },
+    {
+      "name": "defmt-parser",
+      "version": "1.0.0",
+      "original_url": "https://raw.githubusercontent.com/knurling-rs/defmt/4a8cdb44891ed57b8ff5a023b6bec7137c48708f/LICENSE-MIT",
+      "sha256": "2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50",
+      "text": "licenses/2710a622a896bba67356913d4d0492cab5465f61b2ecce6d880aeb483834fb50.txt"
+    },
+    {
+      "name": "parse-variants-derive",
+      "version": "1.0.2",
+      "original_url": "https://raw.githubusercontent.com/geo-ant/parse-variants/8f0fe7edac930c1e5922ce08c9211643f751bfb7/LICENSE",
+      "sha256": "b3164bcdb18a2587f93d0a1e7c395482c6c516f7172e4d4c57082d5b3dd5fc37",
+      "text": "licenses/b3164bcdb18a2587f93d0a1e7c395482c6c516f7172e4d4c57082d5b3dd5fc37.txt"
+    },
+    {
+      "name": "risc0-binfmt",
+      "version": "3.0.4",
+      "original_url": "https://raw.githubusercontent.com/risc0/risc0/ba889fc049830b777de63fddbeea5f9776618d7d/LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "text": "licenses/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt"
+    },
+    {
+      "name": "risc0-circuit-recursion",
+      "version": "4.0.4",
+      "original_url": "https://raw.githubusercontent.com/risc0/risc0/ba889fc049830b777de63fddbeea5f9776618d7d/LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "text": "licenses/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt"
+    },
+    {
+      "name": "risc0-core",
+      "version": "3.0.1",
+      "original_url": "https://raw.githubusercontent.com/risc0/risc0/ba889fc049830b777de63fddbeea5f9776618d7d/LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "text": "licenses/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt"
+    },
+    {
+      "name": "risc0-zkp",
+      "version": "3.0.4",
+      "original_url": "https://raw.githubusercontent.com/risc0/risc0/ba889fc049830b777de63fddbeea5f9776618d7d/LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "text": "licenses/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt"
+    },
+    {
+      "name": "risc0-zkvm-platform",
+      "version": "2.2.2",
+      "original_url": "https://raw.githubusercontent.com/risc0/risc0/ba889fc049830b777de63fddbeea5f9776618d7d/LICENSE",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "text": "licenses/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt"
+    },
+    {
+      "name": "ruint",
+      "version": "1.20.0",
+      "original_url": "https://raw.githubusercontent.com/alloy-rs/ruint/0fccc1071272affc25d50887c24a9f9a97b746f4/LICENSE",
+      "sha256": "9de1e5b5b50b059e58009b7044705557dd07ec87555bca518bef8b5acc002908",
+      "text": "licenses/9de1e5b5b50b059e58009b7044705557dd07ec87555bca518bef8b5acc002908.txt"
+    },
+    {
+      "name": "ruint-macro",
+      "version": "1.2.1",
+      "original_url": "https://raw.githubusercontent.com/recmo/uint/89d58efbd4c6de4994e5e404ed6450b8bb927202/LICENSE",
+      "sha256": "9de1e5b5b50b059e58009b7044705557dd07ec87555bca518bef8b5acc002908",
+      "text": "licenses/9de1e5b5b50b059e58009b7044705557dd07ec87555bca518bef8b5acc002908.txt"
+    },
+    {
+      "name": "valuable",
+      "version": "0.1.1",
+      "original_url": "https://raw.githubusercontent.com/tokio-rs/valuable/9efc29b6e58cef28f6566a47aa7e142a55fead77/LICENSE",
+      "sha256": "ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44",
+      "text": "licenses/ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44.txt"
+    }
+  ],
+  "standard_texts": [
+    {
+      "license": "Apache-2.0",
+      "provenance": "Previously retained SPDX standard license text; a template, not a package-specific copyright notice.",
+      "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+      "text": "licenses/074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff.txt"
+    },
+    {
+      "license": "BSD-2-Clause",
+      "provenance": "Previously retained SPDX standard license text; a template, not a package-specific copyright notice.",
+      "sha256": "f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df",
+      "text": "licenses/f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df.txt"
+    },
+    {
+      "license": "ISC",
+      "provenance": "Previously retained SPDX standard license text; a template, not a package-specific copyright notice.",
+      "sha256": "0ff61769b238634e042ab759dddfd104a8e69d091e3600ae3410e401a6164381",
+      "text": "licenses/0ff61769b238634e042ab759dddfd104a8e69d091e3600ae3410e401a6164381.txt"
+    },
+    {
+      "license": "MIT",
+      "provenance": "Previously retained SPDX standard license text; a template, not a package-specific copyright notice.",
+      "sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
+      "text": "licenses/b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0.txt"
+    },
+    {
+      "license": "Unicode-3.0",
+      "provenance": "Previously retained SPDX standard license text; a template, not a package-specific copyright notice.",
+      "sha256": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443",
+      "text": "licenses/f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443.txt"
+    },
+    {
+      "license": "GPL-3.0",
+      "provenance": "GNU license text retained from corresponding-source licensing material.",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "text": "licenses/3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986.txt"
+    },
+    {
+      "license": "LGPL-3.0",
+      "provenance": "GNU license text retained from corresponding-source licensing material.",
+      "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
+      "text": "licenses/e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118.txt"
+    }
+  ]
+}

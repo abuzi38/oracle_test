@@ -1,0 +1,42 @@
+// Reference adapter: owner explicitly authorizes this exact use transaction.
+// Job performs the authenticated aggregation and verifies this output transition.
+state ConsumerState {
+    pubkey owner;
+    byte[32] nonce;
+    byte[32] boundJobId;
+    byte[32] manifestHash;
+    int finalValue;
+    int finalStatus;
+}
+actor Consumer owns ConsumerState {
+    entry use(cov_id jobId, int result, int status, sig ownerSig) emits next: Consumer {
+        byte[] signature = byte[](ownerSig);
+        require(signature.length == 65 && signature[64] == 0x01);
+        require(checkSig(ownerSig,owner));
+        require(boundJobId == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(finalStatus == 0 && finalValue == 0);
+        require(status == 1 || status == 2);
+        if (status == 2) { require(result == 0); }
+        require(this.activeInputIndex == 1);
+        require(OpCovInputCount(self.cov_id) == 1 && OpCovOutputCount(self.cov_id) == 1);
+        require(OpAuthOutputIdx(1,0) == 1);
+        require(OpCovInputCount(jobId) == 1 && OpCovOutputCount(jobId) == 1);
+        require(OpCovInputIdx(jobId,0) == 0 && OpCovOutputIdx(jobId,0) == 0);
+        require(next.value == self.value);
+        ConsumerState updated = ConsumerState { owner:owner,nonce:nonce,boundJobId:byte[32](jobId),manifestHash:manifestHash,finalValue:result,finalStatus:status };
+        become next <- Consumer(updated);
+    }
+    entry reclaim(sig ownerSig, int outputIndex) emits none {
+        byte[] signature = byte[](ownerSig);
+        require(signature.length == 65 && signature[64] == 0x01);
+        require(checkSig(ownerSig,owner));
+        // The owner may cancel an unused consumer as well. This prevents later
+        // use, while the independent job keeps its existing timed refund path.
+        require(finalStatus == 0 || finalStatus == 1 || finalStatus == 2);
+        require(OpCovInputCount(self.cov_id) == 1 && OpCovOutputCount(self.cov_id) == 0);
+        require(outputIndex >= 0 && outputIndex < tx.outputs.length);
+        require(tx.outputs[outputIndex].value == self.value);
+        require(tx.outputs[outputIndex].scriptPubKey == byte[](new ScriptPubKeyP2PK(owner)));
+    }
+}
+app OracleConsumer { actor Consumer; }

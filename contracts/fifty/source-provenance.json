@@ -1,0 +1,417 @@
+{
+  "format": 1,
+  "profile": "oracle-fifty-atomic-safe-setup-v3",
+  "transaction_version": 1,
+  "compiler": {
+    "repository": "https://github.com/argent-lang/argent",
+    "revision": "9a9f4b107116d0b259fae629f200fa3b663e7e9d",
+    "silverscript_revision": "3ed973335b59269293564805cc2c58a14595ec03",
+    "kaspa_revision": "a41a333b08848f41bf737b72592e463a6011b8ac"
+  },
+  "actual_argent_revision": "9a9f4b107116d0b259fae629f200fa3b663e7e9d",
+  "compiler_binary": {
+    "sha256": "9ceb5ae7ac69820468a02db23a91616625fd33f8a88dfff39c3885227e90fe18",
+    "bytes": 200182144
+  },
+  "compiler_lock": {
+    "sha256": "613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6",
+    "bytes": 108239
+  },
+  "prior_profile_manifest": {
+    "sha256": "08828f419f8ef2937e5e530aea0c8bb4e2d6f256f34b4363ab60983f8b602a99",
+    "bytes": 16167
+  },
+  "atomic_predecessor_manifest": {
+    "sha256": "1da7f3fb4142cb668c03aed2d492b83ed2d2cb2489fed2e92876c68b6c0fb082",
+    "bytes": 18212
+  },
+  "files": {
+    "contracts/closed_reader.ag": {
+      "sha256": "c6856e5d4f738df9cf700899daaf88569be2d67b03e9999e1a4a1d80e81137ee",
+      "bytes": 2328
+    },
+    "contracts/fifty_consumer.ag": {
+      "sha256": "06e8d0ba9171cdd2f29d796bef2e897df593949405a956c6c4a7cbcecdc95249",
+      "bytes": 9036
+    },
+    "contracts/job_pledge.ag": {
+      "sha256": "10544af5413a0bbc27aeabe92a8ab2cf79536342ef8bba41784222b4476dde62",
+      "bytes": 8856
+    },
+    "contracts/oracle_fifty.ag": {
+      "sha256": "907e3b7d7a5f194591fdec81b452e001ce36dbb1619422c411100313a802b92b",
+      "bytes": 16755
+    },
+    "vendor/attested_stake.ag": {
+      "sha256": "c32cac4c5cd5e6cd94a911d39af7659779355b12d2471ba9b972a28633500dab",
+      "bytes": 22472
+    },
+    "src/evidence.rs": {
+      "sha256": "44e79a87294032a2ca6f4f6750ea1827bcca6dc1d1a150492121419ed8ef071a",
+      "bytes": 1910
+    },
+    "src/exact.rs": {
+      "sha256": "0cebcc141cccb943d79df7dde324df4adc28d04f102e0184381350fd3dccc242",
+      "bytes": 883
+    },
+    "src/lab.rs": {
+      "sha256": "d730d872ec41bd2e2835d100849775279ea67ff1275e3f451c4940b4b27fd5fc",
+      "bytes": 12679
+    },
+    "src/main.rs": {
+      "sha256": "2f2765c52daa5d58208a5dc19a3b7e77c16eecd7805c784f501b1d10ebba5c34",
+      "bytes": 58500
+    },
+    "src/reader_tests.rs": {
+      "sha256": "7babeb06d4bdb34b628e3b03324b3b96fe75e26c1f6fc8335b11855d13bda629",
+      "bytes": 6429
+    },
+    "src/setup_tests.rs": {
+      "sha256": "a2105e26daf923d53511c29fed425f7bb6acdbb16bb1d3104b3d72bbf6372db5",
+      "bytes": 8586
+    },
+    "artifacts/consumer/apps/AttestedStake/artifact.json": {
+      "sha256": "ce26018e2358b09fcaf8b453cac766d28ca4bf7892a7563e0d26e02e46cfd492",
+      "bytes": 87467
+    },
+    "artifacts/consumer/apps/AttestedStake/manifest.json": {
+      "sha256": "a809b57b07aebdc1af7173ea09a9ec06bfd63abe6c1c588c6b91c5232d15be0b",
+      "bytes": 1893
+    },
+    "artifacts/consumer/apps/AttestedStake/sil/Stake.sil": {
+      "sha256": "2ae7a639e34d719f9bf2721532bf4d5bf75ed0dab1fe11a4978dd78961212107",
+      "bytes": 26000
+    },
+    "artifacts/consumer/apps/JobPledge/artifact.json": {
+      "sha256": "38250baf3e36fc2cdab55d2859d9b5345ffe29aa6a2a31f3befe12261edf4243",
+      "bytes": 37330
+    },
+    "artifacts/consumer/apps/JobPledge/manifest.json": {
+      "sha256": "a07d842647bcc281686eb5f8132904025a06fe619e5ae129e53f8659e820443d",
+      "bytes": 904
+    },
+    "artifacts/consumer/apps/JobPledge/sil/Pledge.sil": {
+      "sha256": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+      "bytes": 10403
+    },
+    "artifacts/consumer/apps/OracleFifty/artifact.json": {
+      "sha256": "464ead404b86623c588576f62bffaa35aff4eb32d6ac545aeff09c6b04f5f65a",
+      "bytes": 736326
+    },
+    "artifacts/consumer/apps/OracleFifty/manifest.json": {
+      "sha256": "9d26bbbd6215075d813e12e1cc86f0019894c4421ef7e9affbfe2e9d2c14dff3",
+      "bytes": 1832
+    },
+    "artifacts/consumer/apps/OracleFifty/sil/Job.sil": {
+      "sha256": "112ce334287f76bf5fb3ac691dd435761f162cb8f599191c49ec265cce8f3fde",
+      "bytes": 27288
+    },
+    "artifacts/consumer/artifact.json": {
+      "sha256": "99688e974913477b4a2aba9c393263ac60d587e9360b4ed86a19cc78cf4c3e55",
+      "bytes": 75004
+    },
+    "artifacts/consumer/manifest.json": {
+      "sha256": "43d0d9b0a291d83feb44124b7bdba1db97fd312510ac34f4e06bbb6113312a19",
+      "bytes": 1786
+    },
+    "artifacts/consumer/sil/Consumer.sil": {
+      "sha256": "725b64b412b88bf3d48e703fd778c4f351c4626120a6ad5ceb5de5ed7efa91d4",
+      "bytes": 21241
+    },
+    "artifacts/job/apps/AttestedStake/artifact.json": {
+      "sha256": "ce26018e2358b09fcaf8b453cac766d28ca4bf7892a7563e0d26e02e46cfd492",
+      "bytes": 87467
+    },
+    "artifacts/job/apps/AttestedStake/manifest.json": {
+      "sha256": "a809b57b07aebdc1af7173ea09a9ec06bfd63abe6c1c588c6b91c5232d15be0b",
+      "bytes": 1893
+    },
+    "artifacts/job/apps/AttestedStake/sil/Stake.sil": {
+      "sha256": "2ae7a639e34d719f9bf2721532bf4d5bf75ed0dab1fe11a4978dd78961212107",
+      "bytes": 26000
+    },
+    "artifacts/job/apps/JobPledge/artifact.json": {
+      "sha256": "38250baf3e36fc2cdab55d2859d9b5345ffe29aa6a2a31f3befe12261edf4243",
+      "bytes": 37330
+    },
+    "artifacts/job/apps/JobPledge/manifest.json": {
+      "sha256": "a07d842647bcc281686eb5f8132904025a06fe619e5ae129e53f8659e820443d",
+      "bytes": 904
+    },
+    "artifacts/job/apps/JobPledge/sil/Pledge.sil": {
+      "sha256": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+      "bytes": 10403
+    },
+    "artifacts/job/artifact.json": {
+      "sha256": "464ead404b86623c588576f62bffaa35aff4eb32d6ac545aeff09c6b04f5f65a",
+      "bytes": 736326
+    },
+    "artifacts/job/manifest.json": {
+      "sha256": "9d26bbbd6215075d813e12e1cc86f0019894c4421ef7e9affbfe2e9d2c14dff3",
+      "bytes": 1832
+    },
+    "artifacts/job/sil/Job.sil": {
+      "sha256": "112ce334287f76bf5fb3ac691dd435761f162cb8f599191c49ec265cce8f3fde",
+      "bytes": 27288
+    },
+    "artifacts/pledge/artifact.json": {
+      "sha256": "38250baf3e36fc2cdab55d2859d9b5345ffe29aa6a2a31f3befe12261edf4243",
+      "bytes": 37330
+    },
+    "artifacts/pledge/manifest.json": {
+      "sha256": "a07d842647bcc281686eb5f8132904025a06fe619e5ae129e53f8659e820443d",
+      "bytes": 904
+    },
+    "artifacts/pledge/sil/Pledge.sil": {
+      "sha256": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+      "bytes": 10403
+    },
+    "artifacts/reader/apps/AttestedStake/artifact.json": {
+      "sha256": "ce26018e2358b09fcaf8b453cac766d28ca4bf7892a7563e0d26e02e46cfd492",
+      "bytes": 87467
+    },
+    "artifacts/reader/apps/AttestedStake/manifest.json": {
+      "sha256": "a809b57b07aebdc1af7173ea09a9ec06bfd63abe6c1c588c6b91c5232d15be0b",
+      "bytes": 1893
+    },
+    "artifacts/reader/apps/AttestedStake/sil/Stake.sil": {
+      "sha256": "2ae7a639e34d719f9bf2721532bf4d5bf75ed0dab1fe11a4978dd78961212107",
+      "bytes": 26000
+    },
+    "artifacts/reader/apps/JobPledge/artifact.json": {
+      "sha256": "38250baf3e36fc2cdab55d2859d9b5345ffe29aa6a2a31f3befe12261edf4243",
+      "bytes": 37330
+    },
+    "artifacts/reader/apps/JobPledge/manifest.json": {
+      "sha256": "a07d842647bcc281686eb5f8132904025a06fe619e5ae129e53f8659e820443d",
+      "bytes": 904
+    },
+    "artifacts/reader/apps/JobPledge/sil/Pledge.sil": {
+      "sha256": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+      "bytes": 10403
+    },
+    "artifacts/reader/apps/OracleFifty/artifact.json": {
+      "sha256": "464ead404b86623c588576f62bffaa35aff4eb32d6ac545aeff09c6b04f5f65a",
+      "bytes": 736326
+    },
+    "artifacts/reader/apps/OracleFifty/manifest.json": {
+      "sha256": "9d26bbbd6215075d813e12e1cc86f0019894c4421ef7e9affbfe2e9d2c14dff3",
+      "bytes": 1832
+    },
+    "artifacts/reader/apps/OracleFifty/sil/Job.sil": {
+      "sha256": "112ce334287f76bf5fb3ac691dd435761f162cb8f599191c49ec265cce8f3fde",
+      "bytes": 27288
+    },
+    "artifacts/reader/artifact.json": {
+      "sha256": "f8552a8b5028d39ca385a67dae424e0ff1972109dd410995ccc488b72a79a9c7",
+      "bytes": 38655
+    },
+    "artifacts/reader/manifest.json": {
+      "sha256": "5c49503ae4d6855de19afeac0a533d5fc43ae146c675273139fc6b7e42811618",
+      "bytes": 1072
+    },
+    "artifacts/reader/sil/Reader.sil": {
+      "sha256": "fe76ebc33ab99812a50ed5ce96e9dd5bdc8ec56c153e48a1b7e30a44dd366e8e",
+      "bytes": 11567
+    },
+    "fixtures/aborted0.json": {
+      "sha256": "c36c9b43fd6e36cdff543cb29377ea45d232fd77bf1c93bbe2fc1ce8458ccedd",
+      "bytes": 12938
+    },
+    "fixtures/accepted50.json": {
+      "sha256": "be0b4af6913e8deaa0e03cb7d47da6723b1476864a5c8d0ddf849f64cf15b5b5",
+      "bytes": 25441
+    },
+    "fixtures/decimal.json": {
+      "sha256": "f686f26286b55e3569340a983f7c2fb4da03d906090082d8cf97464742ab32f8",
+      "bytes": 10831
+    },
+    "fixtures/finalized4.json": {
+      "sha256": "d5d6376f49884f37c0b7174d62731198229b29b18d521b944dec86791a57ceff",
+      "bytes": 13940
+    },
+    "fixtures/finalized50.json": {
+      "sha256": "397058157aa371d1dd84bd93860027a5dfd726e161945c34e131a0635cc99916",
+      "bytes": 25441
+    },
+    "fixtures/zero_answer.json": {
+      "sha256": "78cf274075011c133dda7b13ff0e194a5df212168a2733b7b8cbb310cbdcc521",
+      "bytes": 13190
+    },
+    "docs/ABI.txt": {
+      "sha256": "82ebffd80fd98bc748709be4c1ce64f180306f6f3847904905b95edbe25273e5",
+      "bytes": 1761
+    },
+    "docs/PRUEFUNG.txt": {
+      "sha256": "bbcac5e53df63d36b3fc584c4ee9c6f654fc172c751b4458d9525e0f9f94575c",
+      "bytes": 5180
+    },
+    "docs/REGELMATRIX.txt": {
+      "sha256": "1f5c1cd677a1d656ed417f7aeaf4700d09e22ce16565a9aef4a487ed241ebc55",
+      "bytes": 3100
+    },
+    "docs/REVIEW.txt": {
+      "sha256": "d8a41ce8bab39afa468c2f0b81ffe08fdd6830ea17556be5d5350f5d15ce3f00",
+      "bytes": 2029
+    },
+    "docs/archive.log": {
+      "sha256": "a251601bed2e79eae5d4562e53ca652583b23e8bb3aec006cae6a55c7a12c518",
+      "bytes": 1719
+    },
+    "docs/build.log": {
+      "sha256": "2e6d6bc44bff2a512124f96e647e9273a62e06153b73d1d283d10d82a4028a44",
+      "bytes": 227
+    },
+    "docs/decimal-tests.log": {
+      "sha256": "03422489f1c07b049b34e86e591da78c0c2bae52e9a1e7fff71e459eb6fbb5ff",
+      "bytes": 1449
+    },
+    "docs/fix-report.json": {
+      "sha256": "f1250119d0624940be7d6a6a0efba13fb2212b511e3f14a4330f97b2e95424fb",
+      "bytes": 2132
+    },
+    "docs/measurements.json": {
+      "sha256": "71ff042caab301bea6ffa1c1228cbe5a64e29f0ef19c5e3ddcf1239640a7cc99",
+      "bytes": 170592
+    },
+    "docs/predecessor-provenance.json": {
+      "sha256": "1da7f3fb4142cb668c03aed2d492b83ed2d2cb2489fed2e92876c68b6c0fb082",
+      "bytes": 18212
+    },
+    "docs/setup.log": {
+      "sha256": "53e13580088d9a867edb4b0cd8c4ebbf382be894a04fe13840b02b18f0b3a098",
+      "bytes": 19154
+    },
+    "docs/smoke.log": {
+      "sha256": "685e8c04f80d4db08017e831afa1758c555379ca53f85bfcc85713b89acddec2",
+      "bytes": 3258
+    },
+    "docs/source-freeze.json": {
+      "sha256": "4bbc0b72d895b4f579da5a2f7a0f159d5ac8c3287aa9952a2f0b5d3c42e50de9",
+      "bytes": 1027
+    },
+    "docs/vm-all.log": {
+      "sha256": "408658ee9f667e5f21739f724fcc8fe2bef192ed4260b7096f1d04ec5433c26b",
+      "bytes": 133388
+    },
+    "README.md": {
+      "sha256": "c9b858b60b27c12b810d35a2ef7e185b8079dfc76f86ad07e492064cfebad174",
+      "bytes": 4520
+    },
+    "Cargo.toml": {
+      "sha256": "a74da8d971aa74d3d8ed1f51abaf7c7ba015c6079d8d89ba0f668037a10aa5bf",
+      "bytes": 811
+    },
+    "Cargo.lock": {
+      "sha256": "5f8243a6ebbb68698d054a2616e957ffa63433a841bf66c6e626e335bffb6fb5",
+      "bytes": 96154
+    },
+    "build.sh": {
+      "sha256": "0a90b86099992db460851ed1e7702426de676cf8f93b436f375e554361034746",
+      "bytes": 897
+    },
+    "verify.sh": {
+      "sha256": "0c83e2a0f0d91102449b0cbd8d653bdd2fdab16d52b02c545b227fdc3fb8e53f",
+      "bytes": 1110
+    },
+    "decimal_codec.py": {
+      "sha256": "ae56e5d063135471965882d81f8e5655fbc608996f427a2eaf28a8d42b62901d",
+      "bytes": 13283
+    },
+    "test_decimal_codec.py": {
+      "sha256": "f1a953bded88c13716a1421c63d8fb82596b128554385225088acbcbbe49f2b7",
+      "bytes": 9788
+    },
+    "provenance.py": {
+      "sha256": "e64309abcfb47ddcbd936d59fdecadbd74b6d1c9d471e5bdaef002b87a7f1444",
+      "bytes": 2316
+    },
+    "summarize.py": {
+      "sha256": "80912168956e432b4739c47e31e564b6b0999ec1277f0ebd076c40a4bc1b8a74",
+      "bytes": 1684
+    }
+  },
+  "external_test_and_token_inputs": {
+    "/var/orakel/orakel 2.0/tests/support/job_governance/mod.rs": {
+      "sha256": "a51fe92392ba0fffd08401d8c281885e0a3ac44077e3fc4aec9998425f38db4b",
+      "bytes": 3994
+    },
+    "/var/orakel/orakel 2.0/contracts/vendor/kcc20/upstream-token-artifact.json": {
+      "sha256": "150957d0caf5b3524d1dba3d0520ad996585ac031ba10b2de795a55b52d5d432",
+      "bytes": 110224
+    },
+    "/var/orakel/orakel 2.0/contracts/attested/stake-build/artifact.json": {
+      "sha256": "71d696716bf2991fb95578d7d9c8e61d1099695b7be9ec99d554996f73d660fb",
+      "bytes": 87447
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-runtime/Cargo.toml": {
+      "sha256": "8683b88bb2ca026eb6680d011d1fd4a744174594cec6eae76fbfdfaa3ca5a331",
+      "bytes": 683
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-runtime/src/context.rs": {
+      "sha256": "530c0aa617ed7b0244625b327b69892390dc7d956ab222ee8ccd2b876771c183",
+      "bytes": 19489
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-runtime/src/lib.rs": {
+      "sha256": "63891404e9e4903b3becf8618f666651bb585b7cc8f197a13c1573a1d9b4eeee",
+      "bytes": 100889
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-runtime/src/resolve.rs": {
+      "sha256": "79bff0c6f85e72ee879378af736dc8e974c019a3e366d8daebb9ef93e794f29c",
+      "bytes": 81577
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-runtime/src/stdlib.rs": {
+      "sha256": "ff9e62d87853e34f3c410507fd4abc4d88cd93d44d0cee9337c6ec523b013f3b",
+      "bytes": 3779
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-artifact/Cargo.toml": {
+      "sha256": "9ccf05fc47159a5a046913a77dec149339b7217ce02742ed09e60e9727a57c7a",
+      "bytes": 480
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-artifact/src/cardinality.rs": {
+      "sha256": "b29be97def5adabfb12244c9c2b8038904c15ed3cfb95c884ab146a991068ebf",
+      "bytes": 15253
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-artifact/src/lib.rs": {
+      "sha256": "6d37f70c172e75d4c3b3cd78ff122120b476427332a295ded346db9766fffa80",
+      "bytes": 125229
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-artifact/src/template_frames.rs": {
+      "sha256": "62e7d8d6a5f33e15b27466a2d42c5232f1c50ed6d8cc2a3b151b633828094426",
+      "bytes": 14249
+    },
+    "/var/orakel/orakel 2.0/vendor/argent-artifact/src/verify_spawns.rs": {
+      "sha256": "2e62df409ddd8271555b5e38644ef91559167cd8acab26eafa38a5212fc16706",
+      "bytes": 15130
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/Cargo.toml": {
+      "sha256": "5507f5ccf4e2865a5406da9a702c1ef3337a34e020e37b8118fc561a8d576ae3",
+      "bytes": 514
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/src/lib.rs": {
+      "sha256": "96450161628d5a3045993e56d485c74f5caae8b8f4ede51bb3b95419a4e045af",
+      "bytes": 2272
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/src/processes/transaction_validator/errors.rs": {
+      "sha256": "ac452c8c2a8cdef99d1a7f3100a83f60381f6bc681b9a122aa317e74632febcb",
+      "bytes": 130
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/src/processes/transaction_validator/mod.rs": {
+      "sha256": "641713f53479bfe7b9849e3c703e09f89e19a2f0a4ef37cf921efedc1490dc9b",
+      "bytes": 2711
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/src/processes/transaction_validator/tx_validation_in_header_context.rs": {
+      "sha256": "7b6c07f3880fbfd926c2db4118844b7be97ee3d94741d7b552c5dac5041ebf57",
+      "bytes": 4266
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/src/processes/transaction_validator/tx_validation_in_isolation.rs": {
+      "sha256": "835fb2e58b1f35cc39685151230ab48decbfe55ee12a806cdf72b5dd43a94c54",
+      "bytes": 22044
+    },
+    "/var/orakel/orakel 2.0/tests/support/job_governance/consensus_adapter/src/processes/transaction_validator/tx_validation_in_utxo_context.rs": {
+      "sha256": "52fb7c8f8319230ec8a81e82988a2a1a0f38bf1030394bead3e40ff5cbb4d63e",
+      "bytes": 50696
+    }
+  },
+  "evidence": "docs/PRUEFUNG.txt and docs/vm-all.log; synthetic native UTXOs, no live deployment"
+}

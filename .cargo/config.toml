@@ -1,0 +1,2 @@
+[env]
+PROTOC = { value = "tools/protoc.sh", relative = true }

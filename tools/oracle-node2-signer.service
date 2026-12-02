@@ -1,0 +1,43 @@
+[Unit]
+Description=Oracle Node local restricted wallet signer
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/oracle-node2/signer.json
+ConditionPathExists=/etc/oracle-node2/wallet-public.json
+ConditionPathExists=/etc/oracle-node2/wallet-ready
+ConditionPathExists=/var/lib/oracle-node2-credentials/oracle-wallet.credential
+
+[Service]
+Type=simple
+User=oracle-signer2
+Group=oracle-signer2
+SupplementaryGroups=oracle-node2
+WorkingDirectory=/opt/oracle-node2
+ExecStart=/opt/oracle-node2/bin/oracle-signer --config /etc/oracle-node2/signer.json
+LoadCredentialEncrypted=oracle-wallet:/var/lib/oracle-node2-credentials/oracle-wallet.credential
+Restart=on-failure
+RestartSec=2
+StateDirectory=oracle-node2-signer
+StateDirectoryMode=0700
+RuntimeDirectory=oracle-node2-signer
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/oracle-node2-signer /run/oracle-node2-signer
+ReadOnlyPaths=/etc/oracle-node2
+InaccessiblePaths=/var/lib/oracle-node2 /var/lib/oracle-node2-credentials -/var/lib/oracle-node2-kaspa -/var/backups
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

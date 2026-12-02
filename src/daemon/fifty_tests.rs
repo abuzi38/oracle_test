@@ -1,0 +1,530 @@
+//! Full executor with a synthetic accepted chain and the real native wallet/VM.
+use super::*;
+use crate::{
+    chain::{
+        contracts::{TOKEN_ID, address, spk, token_program},
+        rpc::Rpc,
+    },
+    http::{FetchError, Request, Response, Transport},
+};
+use argent_runtime::state;
+use kaspa_consensus_core::{
+    hashing::{
+        sighash::{SigHashReusedValuesUnsync, calc_schnorr_signature_hash},
+        sighash_type::SIG_HASH_ALL,
+    },
+    tx::{Transaction, TransactionOutpoint, UtxoEntry},
+};
+use secp256k1::{Message, SECP256K1};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+fn hash(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+struct Api(Mutex<usize>);
+impl Transport for Api {
+    fn fetch(&self, _: Request, _: Instant) -> std::result::Result<Response, FetchError> {
+        *self.0.lock().unwrap() += 1;
+        Ok(Response {
+            bytes: br#"{"price":1.230000000000000000000000000000000000000000000000001e-8}"#
+                .to_vec(),
+            encoding: "identity".into(),
+        })
+    }
+}
+struct Ledger {
+    entries: Vec<Value>,
+    blocks: BTreeMap<String, Value>,
+    order: Vec<String>,
+    sent: Vec<Value>,
+    ambiguous: bool,
+}
+struct Node {
+    db: PathBuf,
+    ledger: Mutex<Ledger>,
+}
+fn proof(point: TransactionOutpoint, u: &UtxoEntry) -> Value {
+    crate::wallet::native::fifty::proof(&point, u)
+}
+
+impl Node {
+    fn accept(&self, tx: &Transaction, daa: u64) -> Result<()> {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.entries.retain(|row| {
+            !tx.inputs.iter().any(|i| {
+                row["outpoint"]["transactionId"] == i.previous_outpoint.transaction_id.to_string()
+                    && row["outpoint"]["index"] == i.previous_outpoint.index
+            })
+        });
+        for (i, o) in tx.outputs.iter().enumerate() {
+            ledger.entries.push(proof(
+                TransactionOutpoint::new(tx.id(), i as u32),
+                &UtxoEntry::new(
+                    o.value,
+                    o.script_public_key.clone(),
+                    daa,
+                    false,
+                    o.covenant.map(|c| c.covenant_id),
+                ),
+            ));
+        }
+        let anchor = hash(20 + ledger.order.len() as u8);
+        let previous = ledger.order.last().cloned().unwrap_or(hash(19));
+        let mut wire = crate::wallet::native::rpc(tx);
+        wire["verboseData"] = json!({"transactionId":tx.id().to_string(),"hash":tx.id().to_string(),"computeMass":0,"blockHash":anchor,"blockTime":now()*1000});
+        ledger.blocks.insert(anchor.clone(),json!({"verboseData":{"hash":anchor,"selectedParentHash":previous,"isChainBlock":true},"header":{"timestamp":now()*1000,"blueScore":daa,"daaScore":daa},"transactions":[wire]}));
+        ledger.order.push(anchor);
+        Ok(())
+    }
+    fn accept_last(&self, daa: u64) -> Result<()> {
+        let value = self
+            .ledger
+            .lock()
+            .unwrap()
+            .sent
+            .last()
+            .cloned()
+            .context("missing submitted transaction")?;
+        let tx: Transaction = crate::chain::rpc::to_native_transaction(&value)?.try_into()?;
+        self.accept(&tx, daa)
+    }
+}
+impl Rpc for Node {
+    fn call(&self, method: &str, p: &Value) -> Result<Value> {
+        let mut ledger = self.ledger.lock().unwrap();
+        Ok(match method {
+            "getInfo" => json!({"isSynced":true,"isUtxoIndexed":true}),
+            "getBlockDagInfo" => {
+                json!({"networkName":"kaspa-mainnet","pastMedianTime":now()*1000,"virtualDaaScore":"2000000"})
+            }
+            "getBlock" => {
+                json!({"block":ledger.blocks.get(text(&p["hash"])?) .context("unknown block")?})
+            }
+            "getVirtualChainFromBlock" => {
+                let start = ledger
+                    .order
+                    .iter()
+                    .position(|a| p["startHash"] == *a)
+                    .context("unknown cursor")?;
+                let added = &ledger.order[start + 1..];
+                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":added,"acceptedTransactionIds":added.iter().map(|a|json!({"acceptingBlockHash":a,"acceptedTransactionIds":ledger.blocks[a]["transactions"].as_array().unwrap().iter().map(|tx|tx["verboseData"]["transactionId"].clone()).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+            }
+            "getUtxosByAddresses" => {
+                let wanted = p["addresses"].as_array().context("addresses")?;
+                json!({"entries":ledger.entries.iter().filter(|row|hex::decode(row["utxoEntry"]["scriptPublicKey"]["scriptPublicKey"].as_str().unwrap_or("")).ok().and_then(|s|address(&s).ok()).is_some_and(|a|wanted.iter().any(|v|v==&a))).cloned().collect::<Vec<_>>()})
+            }
+            "getMempoolEntry" => anyhow::bail!("fixture unknown mempool disposition"),
+            "getFeeEstimate" => json!({"estimate":{"priorityBucket":{"feerate":1}}}),
+            "submitTransaction" => {
+                let tx: Transaction =
+                    crate::chain::rpc::to_native_transaction(&p["transaction"])?.try_into()?;
+                let store = Store::open(&self.db, None)?;
+                let row = store
+                    .fifty_transactions()?
+                    .into_iter()
+                    .find(|r| r["txid"] == tx.id().to_string())
+                    .context("send without durable intent")?;
+                assert_eq!(row["status"], "submitted");
+                assert_eq!(row["payload"]["transaction"], p["transaction"]);
+                ledger.sent.push(p["transaction"].clone());
+                if ledger.ambiguous {
+                    ledger.ambiguous = false;
+                    anyhow::bail!("fixture timeout after send");
+                }
+                json!({"transactionId":tx.id().to_string()})
+            }
+            _ => anyhow::bail!("unexpected RPC {method}"),
+        })
+    }
+}
+fn executor(config: &Config, node: Arc<Node>, api: Arc<Api>) -> Result<Executor> {
+    Ok(Executor {
+        store: Store::open(&config.database, None)?,
+        chain: Chain::new(node, &config.compiler),
+        config: config.clone(),
+        wallet: Wallet::new(&config.wallet),
+        identity: WalletState::new(&Wallet::new(&config.wallet))?,
+        rewards: rewards::Rewards::new(config, false)?.unwrap(),
+        http: HttpWorker::with_transport(json!({}), api)?,
+        token: Cancellation::default(),
+        after: None,
+        cooldown: BTreeMap::new(),
+    })
+}
+fn scan(e: &mut Executor) -> Result<()> {
+    let scan = e.chain.scan_events(e.store.get_cursor()?.as_deref())?;
+    let updates = e.chain.fifty_updates(&e.store, &scan.events)?;
+    e.store.apply_scan(&json!({"cursor":scan.cursor,"fifty_updates":updates,"fifty_events":scan.events,"accepted_txids":scan.events.iter().map(|e|e["txid"].clone()).collect::<Vec<_>>(),"scan_anchors":scan.anchors,"scan_anchor_details":scan.details,"now":now()}))
+}
+fn sign(prepared: crate::fifty::PreparedTransaction, wallet: &Path) -> Result<Transaction> {
+    let key = crate::wallet::native::load_key(wallet)?;
+    let mut prepared = prepared;
+    prepared.prepare_for_signing()?;
+    let populated = kaspa_consensus_core::tx::PopulatedTransaction::new(
+        &prepared.transaction,
+        prepared.entries.clone(),
+    );
+    let mut signatures = BTreeMap::new();
+    for &i in &prepared.signature_slots {
+        let digest = calc_schnorr_signature_hash(
+            &populated,
+            i,
+            SIG_HASH_ALL,
+            &SigHashReusedValuesUnsync::new(),
+        );
+        let sig = SECP256K1
+            .sign_schnorr_no_aux_rand(&Message::from_digest_slice(&digest.as_bytes())?, &key);
+        let mut bytes = sig.as_ref().to_vec();
+        bytes.push(1);
+        signatures.insert(i, bytes);
+    }
+    let tx = prepared.complete_signatures(&signatures)?;
+    let mut checked = tx.clone();
+    argent_runtime::execute_transaction_with_covenants(&mut checked, prepared.entries)?;
+    Ok(tx)
+}
+#[test]
+fn accepted_executor_activates_collects_restarts_rebuilds_and_receives_two_kas() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let wallet = Wallet::new(&tmp.path().join("wallet.json"));
+    let identity = wallet.init()?;
+    let key = text(&identity["node_key"])?;
+    let token = token_program(crate::attested::MIN_STAKE, &hex::decode(key)?, 0)?;
+    let registered=wallet.call("attested-register",json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":key,"amount_raw":crate::attested::MIN_STAKE.to_string(),"token_utxos":[{"amount_raw":crate::attested::MIN_STAKE.to_string(),"outpoint":{"transactionId":hash(70),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(71),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
+    let mut stake = registered["stake_state"].clone();
+    for name in ["gate", "token"] {
+        stake[name]["utxoEntry"]["blockDaaScore"] = json!("100");
+    }
+    let config = Config::from_value(
+        &json!({"database":"state.sqlite3","wallet":"wallet.json","governance_registration":stake,"max_fee_sompi":25_000_000}),
+        tmp.path(),
+    )?;
+    let genesis_entries = vec![stake["gate"].clone(), stake["token"].clone()];
+    let node = Arc::new(Node {
+        db: config.database.clone(),
+        ledger: Mutex::new(Ledger {
+            entries: genesis_entries,
+            blocks: BTreeMap::from([(
+                hash(19),
+                json!({"verboseData":{"hash":hash(19),"selectedParentHash":hash(18),"isChainBlock":true},"header":{"timestamp":now()*1000,"blueScore":999999,"daaScore":999999},"transactions":[]}),
+            )]),
+            order: vec![hash(19)],
+            sent: vec![],
+            ambiguous: false,
+        }),
+    });
+    let adapter = FiftyAdapter::embedded()?;
+    let query_at = now() - 60;
+    let manifest = crate::fifty_manifest::make_manifest(
+        &json!({"name":"Runtime price","query_at":query_at,"sources":[{"url":"https://api.example.com/price","profile":"get-json/1","select":{"kind":"pointer","path":"/price"},"as":"json","stamp":null,"limit":4096}]}),
+        key,
+        &hash(21),
+    )?;
+    let ts = state! {amount:crate::fifty::PLEDGE_ATOMS,owner:hex::decode(key)?,owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0u8;32],extension_commitment:vec![0u8;32]};
+    let token = ChainCell {
+        actor: TOKEN_ACTOR.into(),
+        state: ts.clone(),
+        outpoint: TransactionOutpoint::new(hash(72).parse()?, 0),
+        utxo: adapter.builder()?.covenant_utxo(
+            TOKEN_ACTOR,
+            ts,
+            crate::fifty::KAS,
+            100,
+            false,
+            Some(TOKEN_ID.parse()?),
+        )?,
+    };
+    let funding = FundingInput {
+        outpoint: TransactionOutpoint::new(hash(73).parse()?, 0),
+        utxo: UtxoEntry::new(
+            400 * crate::fifty::KAS,
+            crate::wallet::native::p2pk(&hex::decode(key)?),
+            100,
+            false,
+            None,
+        ),
+        change_script: crate::wallet::native::p2pk(&hex::decode(key)?),
+        fee: 25_000_000,
+    };
+    let g = crate::fifty::GenesisRequest {
+        network: crate::governance::network_id("kaspa-mainnet"),
+        manifest: crate::protocol::canonical(&manifest)?,
+        query_at: query_at as i64 * 1000,
+        wallet_owner: hex::decode(key)?.try_into().unwrap(),
+        caller_id: [0; 32],
+        source_count: 1,
+        token,
+        funding,
+    };
+    let genesis = sign(adapter.prepare_genesis(&g)?, &wallet.path)?;
+    node.accept(&genesis, 1_000_000)?;
+    let api = Arc::new(Api(Mutex::new(0)));
+    let mut e = executor(&config, node.clone(), api.clone())?;
+    e.store.set_cursor(&hash(19))?;
+    scan(&mut e)?;
+    let id = e.store.fifty_jobs()?[0]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    e.step().context("activation preparation")?;
+    assert_eq!(e.store.fifty_transactions()?[0]["status"], "prepared");
+    assert!(node.ledger.lock().unwrap().sent.is_empty());
+    let original_activation = e.store.fifty_transactions()?[0]["payload"]["transaction"].clone();
+    let activation_reservations = e.store.reserved_inputs()?;
+    let genesis_points: Vec<_> = (0..3)
+        .map(|index| json!({"transactionId":genesis.id().to_string(),"index":index}))
+        .collect();
+    for row in &mut node.ledger.lock().unwrap().entries {
+        if genesis_points.contains(&row["outpoint"]) {
+            row["utxoEntry"]["blockDaaScore"] = json!("1000010");
+        }
+    }
+    e.step()
+        .context("activation first-birth repair and durable send")?;
+    let repaired_activation = node.ledger.lock().unwrap().sent.last().unwrap().clone();
+    assert_ne!(repaired_activation, original_activation);
+    assert_eq!(e.store.reserved_inputs()?, activation_reservations);
+    e.store.prune_expired(now() as i64)?;
+    for row in &mut node.ledger.lock().unwrap().entries {
+        if genesis_points.contains(&row["outpoint"]) {
+            row["utxoEntry"]["blockDaaScore"] = json!("1000000");
+        }
+    }
+    e.step()
+        .context("activation exact original DAA restoration")?;
+    assert_eq!(
+        node.ledger.lock().unwrap().sent.last().unwrap(),
+        &original_activation
+    );
+    assert_eq!(e.store.reserved_inputs()?, activation_reservations);
+    for row in &mut node.ledger.lock().unwrap().entries {
+        if genesis_points.contains(&row["outpoint"]) {
+            row["utxoEntry"]["blockDaaScore"] = json!("1000010");
+        }
+    }
+    e.step()
+        .context("activation exact repaired DAA restoration")?;
+    assert_eq!(
+        node.ledger.lock().unwrap().sent.last().unwrap(),
+        &repaired_activation
+    );
+    node.accept_last(1_000_011)?;
+    scan(&mut e)?;
+    e.step().context("receipt preparation and collection")?;
+    assert_eq!(*api.0.lock().unwrap(), 1);
+    let choice = e.store.fifty_observation(&id, key)?.unwrap();
+    drop(e);
+    let mut e = executor(&config, node.clone(), api.clone())?;
+    node.ledger.lock().unwrap().ambiguous = true;
+    assert!(e.step().is_err());
+    let frozen = node.ledger.lock().unwrap().sent.last().unwrap().clone();
+    drop(e);
+    let mut e = executor(&config, node.clone(), api.clone())?;
+    e.step().context("unknown receipt resend after restart")?;
+    assert_eq!(node.ledger.lock().unwrap().sent.last().unwrap(), &frozen);
+    assert_eq!(*api.0.lock().unwrap(), 1);
+    // A reorganization reaccepts the still-uninitialized stake at another DAA.
+    // The receipt must change its born state, while every financial input stays.
+    let reservations = e.store.reserved_inputs()?;
+    let birth_points = [
+        stake["gate"]["outpoint"].clone(),
+        stake["token"]["outpoint"].clone(),
+    ];
+    for row in &mut node.ledger.lock().unwrap().entries {
+        if birth_points.contains(&row["outpoint"]) {
+            row["utxoEntry"]["blockDaaScore"] = json!("101");
+        }
+    }
+    e.step().context("first-birth receipt repair")?;
+    let repaired = node.ledger.lock().unwrap().sent.last().unwrap().clone();
+    assert_ne!(repaired, frozen);
+    assert_eq!(e.store.reserved_inputs()?, reservations);
+    assert_eq!(e.store.fifty_observation(&id, key)?.unwrap(), choice);
+    assert_eq!(*api.0.lock().unwrap(), 1);
+    // Force the archived original out of the ordinary wallet table; the repair
+    // archive must still revive its exact signatures when its DAA returns.
+    e.store.prune_expired(now() as i64)?;
+    for row in &mut node.ledger.lock().unwrap().entries {
+        if birth_points.contains(&row["outpoint"]) {
+            row["utxoEntry"]["blockDaaScore"] = json!("100");
+        }
+    }
+    e.step()
+        .context("first-birth receipt old-DAA restoration")?;
+    assert_eq!(node.ledger.lock().unwrap().sent.last().unwrap(), &frozen);
+    assert_eq!(e.store.reserved_inputs()?, reservations);
+    assert_eq!(*api.0.lock().unwrap(), 1);
+    let archived: i64 = rusqlite::Connection::open(&config.database)?.query_row(
+        "SELECT count(*) FROM fifty_variants",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        archived, 4,
+        "both activation and receipt signed variants remain archived"
+    );
+    node.accept_last(1_000_002)?;
+    scan(&mut e)?;
+    e.step().context("admission preparation")?;
+    let old = e
+        .store
+        .fifty_transactions()?
+        .into_iter()
+        .find(|r| r["status"] == "prepared")
+        .unwrap();
+    // A different real node wins the mutable head before our signed admission.
+    let other = Wallet::new(&tmp.path().join("other-wallet.json"));
+    let other_identity = other.init()?;
+    let other_key = text(&other_identity["node_key"])?;
+    let other_token = token_program(crate::attested::MIN_STAKE, &hex::decode(other_key)?, 0)?;
+    let other_registered=other.call("attested-register",json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":other_key,"amount_raw":crate::attested::MIN_STAKE.to_string(),"token_utxos":[{"amount_raw":crate::attested::MIN_STAKE.to_string(),"outpoint":{"transactionId":hash(80),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&other_token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(81),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{other_key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
+    let mut other_stake = other_registered["stake_state"].clone();
+    for name in ["gate", "token"] {
+        other_stake[name]["utxoEntry"]["blockDaaScore"] = json!("100");
+    }
+    node.ledger
+        .lock()
+        .unwrap()
+        .entries
+        .extend([other_stake["gate"].clone(), other_stake["token"].clone()]);
+    let state = crate::attested::builder::stake_from_descriptor(&other_stake)?;
+    let (point, entry) = crate::wallet::native::entry(&other_stake["gate"])
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let other_gate = ChainCell {
+        actor: STAKE.into(),
+        state: state.to_state()?,
+        outpoint: point,
+        utxo: entry,
+    };
+    let artifacts = crate::attested::artifacts()?;
+    let builder = artifacts.builder()?;
+    let (point, entry) = crate::wallet::native::entry(&other_stake["token"])
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let other_tokens = ChainCell {
+        actor: TOKEN_ACTOR.into(),
+        state: crate::attested::builder::locked_token_state(&builder, &state)?,
+        outpoint: point,
+        utxo: entry,
+    };
+    let other_script = crate::wallet::native::p2pk(&hex::decode(other_key)?);
+    let other_funding = FundingInput {
+        outpoint: TransactionOutpoint::new(hash(82).parse()?, 0),
+        utxo: UtxoEntry::new(
+            200 * crate::fifty::KAS,
+            other_script.clone(),
+            100,
+            false,
+            None,
+        ),
+        change_script: other_script.clone(),
+        fee: 1_000_000,
+    };
+    node.ledger
+        .lock()
+        .unwrap()
+        .entries
+        .push(proof(other_funding.outpoint, &other_funding.utxo));
+    let head: ChainCell =
+        serde_json::from_value(e.store.fifty_job(&id)?.unwrap()["record"]["job"].clone())?;
+    let other_value = crate::fifty::parse_decimal("99")?;
+    let rr = ReceiptRequest {
+        job: head.clone(),
+        job_origin: g.funding.outpoint,
+        stake: other_gate,
+        token: other_tokens,
+        stake_origin: state.origin_author.native()?,
+        value: other_value,
+        funding: other_funding,
+    };
+    let receipt = other.call(
+        "fifty-receipt",
+        json!({"receipt":rr,"node_key":other_key,"max_fee_sompi":"25000000"}),
+    )?;
+    let receipt_tx: Transaction =
+        crate::chain::rpc::to_native_transaction(&receipt["transaction"])?.try_into()?;
+    node.accept(&receipt_tx, 1_000_003)?;
+    scan(&mut e)?;
+    let mut other_cells: Vec<_> =
+        serde_json::from_value::<Vec<(u32, String, crate::fifty::State)>>(
+            receipt["next_states"].clone(),
+        )?
+        .into_iter()
+        .map(|(i, a, s)| ChainCell::from_tx(&receipt_tx, i, 1_000_003, a, s))
+        .collect::<Result<_>>()?;
+    let other_gate = other_cells.remove(0);
+    let other_tokens = other_cells.remove(0);
+    let other_receipt = other_cells.remove(0);
+    let funding_output = &receipt_tx.outputs[3];
+    let other_funding = FundingInput {
+        outpoint: TransactionOutpoint::new(receipt_tx.id(), 3),
+        utxo: UtxoEntry::new(
+            funding_output.value,
+            other_script.clone(),
+            1_000_003,
+            false,
+            None,
+        ),
+        change_script: other_script,
+        fee: 1_000_000,
+    };
+    let ar = AdmissionRequest {
+        job: head,
+        stake: other_gate,
+        token: other_tokens,
+        receipt: other_receipt,
+        job_origin: g.funding.outpoint,
+        stake_origin: state.origin_author.native()?,
+        value: other_value,
+        funding: other_funding,
+        current_daa: 2_000_000,
+    };
+    let admission = other.call(
+        "fifty-admit",
+        json!({"admission":ar,"node_key":other_key,"max_fee_sompi":"25000000"}),
+    )?;
+    let admission_tx: Transaction =
+        crate::chain::rpc::to_native_transaction(&admission["transaction"])?.try_into()?;
+    node.accept(&admission_tx, 1_000_004)?;
+    scan(&mut e)?;
+    assert_eq!(
+        e.store
+            .wallet_transactions(None)?
+            .into_iter()
+            .find(|r| r["txid"] == old["txid"])
+            .unwrap()["status"],
+        "expired"
+    );
+    e.step()
+        .context("same-choice admission rebuild after accepted competitor")?;
+    assert_eq!(*api.0.lock().unwrap(), 1);
+    assert_eq!(e.store.fifty_observation(&id, key)?.unwrap(), choice);
+    let rebuilt = e
+        .store
+        .fifty_transactions()?
+        .into_iter()
+        .find(|r| r["status"] == "prepared")
+        .unwrap();
+    assert_ne!(old["txid"], rebuilt["txid"]);
+    e.step().context("admission durable send")?;
+    node.accept_last(1_000_005)?;
+    scan(&mut e)?;
+    let head: ChainCell =
+        serde_json::from_value(e.store.fifty_job(&id)?.unwrap()["record"]["job"].clone())?;
+    let view = adapter.validate_job(&head)?;
+    assert_eq!(view.count, 2);
+    assert_eq!(
+        view.median,
+        crate::fifty::parse_decimal(text(&choice["selected_value"])?)?
+    );
+    assert_eq!(
+        rebuilt["payload"]["transaction"]["outputs"][4]["amount"],
+        "200000000"
+    );
+    assert_eq!(head.utxo.amount, 97 * crate::fifty::KAS);
+    e.step()?;
+    assert_eq!(*api.0.lock().unwrap(), 1);
+    assert!(e.store.reserved_inputs()?.is_empty());
+    Ok(())
+}

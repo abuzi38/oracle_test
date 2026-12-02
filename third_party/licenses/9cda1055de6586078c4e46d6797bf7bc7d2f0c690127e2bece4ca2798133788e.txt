@@ -1,0 +1,13 @@
+Generated source-notice excerpts; original lines and relative source paths.
+
+Cargo.toml
+29: license = "MIT OR Apache-2.0"
+
+README.md
+23: ## License
+25: Licensed under either of
+27: - Apache License, Version 2.0 ([LICENSE-APACHE](../LICENSE-APACHE) or
+28:   <http://www.apache.org/licenses/LICENSE-2.0>)
+30: - MIT license ([LICENSE-MIT](../LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+37: for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+38: licensed as above, without any additional terms or conditions.

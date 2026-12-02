@@ -1,0 +1,123 @@
+{
+  "protocol": 4,
+  "scope": "Local synthetic/offline tests of current stake-attested sources; no transaction submission or production service change",
+  "checks": [
+    {
+      "name": "contract_reproduction_and_targeted_integration",
+      "passed": true,
+      "test_count": 22,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/protocol-reproduction.log",
+      "log_sha256": "bf2179818bab26b009a3c4c61f540e6fcf50d027cc6bbc6d35c7a4db3e800f76"
+    },
+    {
+      "name": "job_builder_library",
+      "passed": true,
+      "test_count": 9,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/job-builder-unit.log",
+      "log_sha256": "0455295d89be9d8c314bda3c5328a46a9c4f48478f4971e43d2da8d8c03c5572"
+    },
+    {
+      "name": "web_javascript_staged",
+      "passed": true,
+      "test_count": 47,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/web-app-tests.log",
+      "log_sha256": "a9e824645d883718f9dc9233dc1b198236a415756ecb98f91a04219e29f967d2"
+    },
+    {
+      "name": "installer_layout_synthetic",
+      "passed": true,
+      "test_count": 15,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/installer-layout.log",
+      "log_sha256": "4ae020630baeb4b2374f772d4e471a479c686e82cbad2df33194ed92a9adc135"
+    },
+    {
+      "name": "web_python_staged_current_rust_bridge",
+      "passed": true,
+      "test_count": 29,
+      "evidence": "Executed staged test_json_schedule, test_paid_rust_bridge, test_builder, test_tx_builder and test_kascov with newly compiled current Rust CLI; no retained combined output log."
+    },
+    {
+      "name": "encrypted_wallet_provisioning_real_signer",
+      "passed": true,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/signer-provision.log",
+      "log_sha256": "47fe4929513e2b43c94b565ee79870cae23e09203251661aef07a7634d7426c4",
+      "test_count": 11
+    },
+    {
+      "name": "real_systemd_signer_restart_and_container_recreation",
+      "passed": true,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/signer-service-result.json",
+      "log_sha256": "39379224383b75ad0f75ab37997f10898427e5e813bde98555b7b2ef48485749"
+    },
+    {
+      "name": "full_regression",
+      "passed": true,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/full-suite-release.log",
+      "log_sha256": "0d1d10875d9ea1ea3f6735d70024818d403e81399a2329a086b9ce171d9996de",
+      "test_count": 306
+    },
+    {
+      "name": "clippy_all_targets",
+      "passed": true,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/clippy-final.log",
+      "log_sha256": "c36a1759bbe6e1bc78bc17237a2cb0bdc17c103e2b53baf24c1daf597069d8b4"
+    },
+    {
+      "name": "priority100_fee_measurements",
+      "passed": true,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/fees-priority100-results.json",
+      "log_sha256": "e13436602404dfa8b8e74f624371ab7d050fe9ef72abe48192189d8bf723d0f9",
+      "test_count": 3
+    },
+    {
+      "name": "release_archives_and_disposable_install",
+      "passed": true,
+      "local_log": "/var/orakel/.local/answer-stake-implementation/package-check-final.log",
+      "log_sha256": "1eb5287dac0543248238c35a3acdb572eaf37263ce81a14dd4e4ed8214856646",
+      "installer_checks": 15
+    }
+  ],
+  "contract_artifact_sha256": {
+    "stake": "71d696716bf2991fb95578d7d9c8e61d1099695b7be9ec99d554996f73d660fb",
+    "payment": "4483406ca17ab5568c084060c48a93a26ed593349275269cf9a9a214dad6ec6b"
+  },
+  "not_established_by_this_record": [
+    "funded_mainnet_lifecycle",
+    "github_ci",
+    "published_downloads",
+    "production_update",
+    "full_consensus_DAG_execution"
+  ],
+  "signer_lifecycle": {
+    "image": "oracle-attested-provision-check:v3",
+    "image_id": "sha256:057102db7584369aa3671ab3d70ba78e5a04e736336437974556d909bc8bdb69",
+    "tested_signer_binary_sha256": "b45b72f65c7df7c271fa5ca8c9de6b50ff17a321299d330320b58348967fcf36",
+    "network": "none",
+    "synthetic_wallet": true,
+    "transactions_submitted": 0,
+    "result": {
+      "real_systemd": true,
+      "real_rust_signer": true,
+      "synthetic_wallet": true,
+      "rpc_mocked_no_network": true,
+      "transactions_submitted": 0,
+      "passed": true,
+      "eight_persistent_volumes_and_shared_private_run": true,
+      "fresh_no_auto_wallet": true,
+      "signer_uid": 994,
+      "credential_loaded_under_systemd_private_mount": true,
+      "worker_cannot_read_private_material": true,
+      "worker_arbitrary_digest_rejected": true,
+      "signer_restart_same_identity_no_password": true,
+      "container_recreation_same_credential_machine_id_and_public_wallet": true,
+      "confirmed_init_repeat_no_password_or_key_output": true,
+      "test_resources_cleaned": true
+    }
+  },
+  "release_build": {
+    "version": "3.0.0-preview.1",
+    "node_sha256": "1028037b89ec02fcc5845a0380c6374c1cd901ac34d0d3ce0b48e71cd6879239",
+    "signer_sha256": "2d8ed9b41b4f3283fa1aa73e1e3e3b5d3d5d6270a4dfd8965e810125d1544018",
+    "note": "Signer lifecycle evidence above records an earlier tested ELF; GitHub CI must repeat lifecycle checks for the published build."
+  }
+}

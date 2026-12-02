@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/kaspanet/rusty-kaspa",
+  "revision": "a41a333b08848f41bf737b72592e463a6011b8ac",
+  "files": {
+    "consensus/src/processes/transaction_validator/errors.rs": "ac452c8c2a8cdef99d1a7f3100a83f60381f6bc681b9a122aa317e74632febcb",
+    "consensus/src/processes/transaction_validator/mod.rs": "641713f53479bfe7b9849e3c703e09f89e19a2f0a4ef37cf921efedc1490dc9b",
+    "consensus/src/processes/transaction_validator/tx_validation_in_header_context.rs": "7b6c07f3880fbfd926c2db4118844b7be97ee3d94741d7b552c5dac5041ebf57",
+    "consensus/src/processes/transaction_validator/tx_validation_in_isolation.rs": "835fb2e58b1f35cc39685151230ab48decbfe55ee12a806cdf72b5dd43a94c54",
+    "consensus/src/processes/transaction_validator/tx_validation_in_utxo_context.rs": "52fb7c8f8319230ec8a81e82988a2a1a0f38bf1030394bead3e40ff5cbb4d63e"
+  }
+}

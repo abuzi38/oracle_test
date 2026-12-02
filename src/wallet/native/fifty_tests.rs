@@ -1,0 +1,255 @@
+use super::*;
+use crate::fifty::{self, GenesisRequest, PreparedTransaction, State};
+use anyhow::Context;
+use argent_runtime::{TxContext, state};
+const BIRTH: u64 = 500_000_000;
+type SignedFixture = (Transaction, Vec<(u32, String, State)>);
+fn point(tag: u8) -> TransactionOutpoint {
+    TransactionOutpoint::new(kaspa_consensus_core::Hash::from_bytes([tag; 32]), 0)
+}
+fn funding(tag: u8, key: &Keypair) -> FundingInput {
+    let script = p2pk(&key.x_only_public_key().0.serialize());
+    FundingInput {
+        outpoint: point(tag),
+        utxo: UtxoEntry::new(400 * fifty::KAS, script.clone(), BIRTH - 1, false, None),
+        change_script: script,
+        fee: 20_000_000,
+    }
+}
+fn sign(mut prepared: PreparedTransaction, key: &Keypair) -> anyhow::Result<SignedFixture> {
+    prepared.prepare_for_signing()?;
+    let populated = PopulatedTransaction::new(&prepared.transaction, prepared.entries.clone());
+    let mut signatures = BTreeMap::new();
+    for &index in &prepared.signature_slots {
+        let hash = calc_schnorr_signature_hash(
+            &populated,
+            index,
+            SIG_HASH_ALL,
+            &SigHashReusedValuesUnsync::new(),
+        );
+        let mut bytes = SECP256K1
+            .sign_schnorr_no_aux_rand(&Message::from_digest_slice(&hash.as_bytes())?, key)
+            .as_ref()
+            .to_vec();
+        bytes.push(1);
+        signatures.insert(index, bytes);
+    }
+    let tx = prepared.complete_signatures(&signatures)?;
+    let mut executed = tx.clone();
+    argent_runtime::execute_transaction_with_covenants(&mut executed, prepared.entries)?;
+    anyhow::ensure!(
+        tx.inputs
+            .iter()
+            .zip(&executed.inputs)
+            .all(
+                |(signed, actual)| signed.compute_commit.compute_budget().unwrap_or_default()
+                    >= actual.compute_commit.compute_budget().unwrap_or_default()
+            ),
+        "fixture frozen budget exceeded"
+    );
+    Ok((tx, prepared.next_states))
+}
+fn cells(
+    tx: &Transaction,
+    states: Vec<(u32, String, State)>,
+    daa: u64,
+) -> anyhow::Result<Vec<ChainCell>> {
+    states
+        .into_iter()
+        .map(|(i, a, s)| ChainCell::from_tx(tx, i, daa, a, s))
+        .collect()
+}
+fn unpack(value: &Value, daa: u64) -> anyhow::Result<Vec<ChainCell>> {
+    let native = crate::chain::rpc::to_native_transaction(&value["transaction"])?;
+    let tx: Transaction = native.try_into()?;
+    cells(
+        &tx,
+        serde_json::from_value(value["next_states"].clone())?,
+        daa,
+    )
+}
+fn validate_public_input_api(prepared: &Value) -> anyhow::Result<()> {
+    struct PublicInputs(Value);
+    impl crate::chain::rpc::Rpc for PublicInputs {
+        fn call(&self, method: &str, _: &Value) -> anyhow::Result<Value> {
+            match method {
+                "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                "getBlockDagInfo" => Ok(
+                    json!({"networkName":"kaspa-mainnet","pastMedianTime":(crate::config::now()*1000).to_string(),"virtualDaaScore":(BIRTH+fifty::WAIT+3).to_string()}),
+                ),
+                "getUtxosByAddresses" => Ok(json!({"entries":self.0})),
+                _ => anyhow::bail!("unexpected public-input RPC"),
+            }
+        }
+    }
+    let chain = crate::chain::Chain::new(
+        std::sync::Arc::new(PublicInputs(prepared["input_utxos"].clone())),
+        std::path::Path::new("/unused"),
+    );
+    crate::wallet::operator::validate_inputs(&chain, prepared)
+}
+#[test]
+fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> anyhow::Result<()> {
+    let key = Keypair::from_seckey_slice(SECP256K1, &[19; 32])?;
+    let node = key.x_only_public_key().0.serialize();
+    let adapter = FiftyAdapter::embedded()?;
+    let network = crate::governance::network_id("kaspa-mainnet");
+    // Synthetic public chain cells. No credential files, RPC or broadcasts.
+    let stake_origin = point(90);
+    let stake_state = state! {receipt:false,birthDaa:vec![0;8],jobId:vec![0;32],answerHash:vec![0;32],round:vec![0;8],network:network.to_vec(),nodeKey:node.to_vec(),tokenId:hex::decode(fifty::TOKEN)?,tokenTemplateHash:hex::decode(fifty::TEMPLATE)?,tokenPrefixLen:1i64,tokenSuffixLen:3885i64,tokenExtension:vec![0;32],tokenDecimals:8i64,lockedAtoms:fifty::STAKE_ATOMS};
+    let gate = adapter
+        .builder()?
+        .genesis_output(fifty::STAKE, stake_state.clone(), fifty::KAS)?;
+    let locked = state! {amount:fifty::STAKE_ATOMS,owner:gate.script_public_key.script()[2..34].to_vec(),owner_scheme:3u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]};
+    let f = funding(90, &key);
+    let tx = adapter.builder()?.build_unsigned(
+        &TxContext::new()
+            .input(stake_origin, f.utxo.clone(), vec![], 0)
+            .actor_genesis_output(
+                0,
+                "launch::stake",
+                fifty::STAKE,
+                stake_state.clone(),
+                fifty::KAS,
+            )
+            .actor_output(
+                fifty::TOKEN_ACTOR,
+                locked.clone(),
+                CovenantBinding::new(0, fifty::TOKEN.parse()?),
+                fifty::KAS,
+            ),
+    )?;
+    let stake = ChainCell::from_tx(&tx, 0, BIRTH, fifty::STAKE, stake_state)?;
+    let stake_token = ChainCell::from_tx(&tx, 1, BIRTH, fifty::TOKEN_ACTOR, locked)?;
+    let pledge_tokens = state! {amount:fifty::PLEDGE_ATOMS,owner:node.to_vec(),owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0;32],extension_commitment:vec![0;32]};
+    let token = ChainCell {
+        actor: fifty::TOKEN_ACTOR.into(),
+        state: pledge_tokens.clone(),
+        outpoint: point(91),
+        utxo: adapter.builder()?.covenant_utxo(
+            fifty::TOKEN_ACTOR,
+            pledge_tokens,
+            fifty::KAS,
+            BIRTH,
+            false,
+            Some(fifty::TOKEN.parse()?),
+        )?,
+    };
+    let manifest = br#"{"sources":[{"url":"https://example.test/price"}]}"#.to_vec();
+    let genesis = GenesisRequest {
+        network,
+        manifest: manifest.clone(),
+        query_at: 1_800_000_000_000,
+        wallet_owner: node,
+        caller_id: [0; 32],
+        source_count: 1,
+        token,
+        funding: funding(92, &key),
+    };
+    let (tx, states) = sign(adapter.prepare_genesis(&genesis)?, &key).context("genesis signing")?;
+    let mut roots = cells(&tx, states, BIRTH + 10)?;
+    let activation = ActivationRequest {
+        job: roots.remove(0),
+        pledge: roots.remove(0),
+        token: roots.remove(0),
+        job_origin: genesis.funding.outpoint,
+        consumer: None,
+        manifest,
+        funding: funding(93, &key),
+    };
+    let activated = build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation signing")?;
+    assert!(
+        !activated["input_addresses"]
+            .as_array()
+            .context("activation addresses")?
+            .is_empty()
+    );
+    validate_public_input_api(&activated)?;
+    assert!(activated["fifty_activation_request"].is_object());
+    let mut reaccepted_activation = activation.clone();
+    reaccepted_activation.job.utxo.block_daa_score = BIRTH + 9;
+    reaccepted_activation.pledge.utxo.block_daa_score = BIRTH + 9;
+    reaccepted_activation.token.utxo.block_daa_score = BIRTH + 9;
+    let changed_activation=build(&json!({"operation":"fifty-activate","activation":reaccepted_activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation reacceptance signing")?;
+    validate_public_input_api(&changed_activation)?;
+    assert_ne!(changed_activation["txid"], activated["txid"]);
+    let restored_activation=build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("restored activation signing")?;
+    assert_eq!(restored_activation["transaction"], activated["transaction"]);
+    let mut active = unpack(&activated, BIRTH + 11)?;
+    let job = active.remove(0);
+    let receipt = ReceiptRequest {
+        job: job.clone(),
+        job_origin: genesis.funding.outpoint,
+        stake,
+        token: stake_token,
+        stake_origin,
+        value: fifty::parse_decimal("-123.4567890123456789")?,
+        funding: funding(94, &key),
+    };
+    let request = json!({"operation":"fifty-receipt","receipt":receipt,"node_key":hex::encode(node),"max_fee_sompi":"25000000"});
+    let mut redirect = request.clone();
+    let mut changed = receipt.clone();
+    changed.funding.change_script = p2pk(&[2; 32]);
+    redirect["receipt"] = serde_json::to_value(changed)?;
+    assert!(build(&redirect, &key).is_err());
+    let published = build(&request, &key)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("receipt signing")?;
+    assert!(
+        !published["input_addresses"]
+            .as_array()
+            .context("receipt addresses")?
+            .is_empty()
+    );
+    validate_public_input_api(&published)?;
+    assert_eq!(published["fifty_origin"]["gate_birth_daa"], 0);
+    assert_eq!(published["fifty_origin"]["origin_daa"], BIRTH);
+    let mut changed_birth = receipt.clone();
+    changed_birth.stake.utxo.block_daa_score = BIRTH + 1;
+    changed_birth.token.utxo.block_daa_score = BIRTH + 1;
+    let mut repair_request = request.clone();
+    repair_request["receipt"] = serde_json::to_value(changed_birth)?;
+    let repaired = build(&repair_request, &key)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("first-birth repair signing")?;
+    validate_public_input_api(&repaired)?;
+    assert_ne!(repaired["txid"], published["txid"]);
+    assert_eq!(repaired["fifty_origin"]["origin_daa"], BIRTH + 1);
+    let restored = build(&request, &key)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("restored birth signing")?;
+    assert_eq!(restored["transaction"], published["transaction"]);
+    let mut new_stake = unpack(&published, BIRTH + 12)?;
+    let admission = AdmissionRequest {
+        job,
+        stake: new_stake.remove(0),
+        token: new_stake.remove(0),
+        receipt: new_stake.remove(0),
+        job_origin: genesis.funding.outpoint,
+        stake_origin,
+        value: receipt.value,
+        funding: funding(95, &key),
+        current_daa: BIRTH + fifty::WAIT + 2,
+    };
+    let paid = build(&json!({"operation":"fifty-admit","admission":admission,"node_key":hex::encode(node),"max_fee_sompi":"25000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("admission signing")?;
+    assert_eq!(
+        paid["transaction"]["outputs"][4]["amount"],
+        fifty::REWARD.to_string()
+    );
+    assert_eq!(
+        paid["transaction"]["outputs"][4]["scriptPublicKey"]["scriptPublicKey"],
+        hex::encode(p2pk(&node).script())
+    );
+    assert_eq!(paid["vm_checked"], true);
+    validate_public_input_api(&paid)?;
+    assert!(
+        !paid["input_addresses"]
+            .as_array()
+            .context("admission addresses")?
+            .is_empty()
+    );
+    let mut too_expensive = request;
+    too_expensive["max_fee_sompi"] = json!("1");
+    assert!(build(&too_expensive, &key).is_err());
+    Ok(())
+}

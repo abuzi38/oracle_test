@@ -1,0 +1,112 @@
+pragma silverscript ^0.1.0;
+
+// OJ/2 requestor-pledge authority for the pinned KCC-20 reference profile.
+// This is NOT a replacement token: the original KCC-20 lineage/program remains
+// responsible for conservation. Its locked owner is P2SH(this gate), scheme03,
+// with borrowed receive disabled. The gate has no token covenant ID of its own.
+// Lock transaction output positions: 0 Job, 1 this gate, 2 real KCC-20 token.
+// Refund input positions:          0 Job, 1 this gate, 2 real KCC-20 token.
+// Refund outputs: 0 token to requestor, 1 combined Job/gate native KAS refund.
+// Extra inputs from position3 may sponsor fees; their own scripts must execute.
+// The builder/indexer validates all initial scripts and profile parameters.
+contract OraclePledge(
+    pubkey requestor,
+    byte[32] manifestHash,
+    temporal endAt,
+    byte[32] tokenId,
+    byte[32] tokenTemplateHash,
+    int tokenPrefixLen,
+    int tokenSuffixLen,
+    byte[32] tokenExtension,
+    int tokenDecimals
+) {
+    // The pinned Argent KCC-20 reference has a generated routing field before
+    // the six standard KCC20State fields. This is its authenticated runtime
+    // layout, not a claim that every conforming KCC-20 program has this layout.
+    struct TokenRuntimeState {
+        byte[32] route_template;
+        int amount;
+        byte[32] owner;
+        byte owner_scheme;
+        byte borrow_scheme;
+        byte[32] borrow_guard;
+        byte[32] extension_commitment;
+    }
+
+    entry refund(sig requestorSig, byte[32] disclosedJobHash) {
+        // Bound every index and every arithmetic operand before use.
+        require(tx.inputs.length >= 3);
+        require(tx.outputs.length >= 2);
+        require(this.activeInputIndex == 1);
+        require(tx.inputs[0].outpointIndex == 0);
+        require(tx.inputs[1].outpointIndex == 1);
+        require(tx.inputs[2].outpointIndex == 2);
+        require(tx.inputs[0].outpointTxId == tx.inputs[1].outpointTxId);
+        require(tx.inputs[2].outpointTxId == tx.inputs[1].outpointTxId);
+        require(disclosedJobHash == manifestHash);
+        require(endAt >= temporal(500000000000));
+        require(tx.time >= endAt);
+
+        // 2100 whole token units, derived inside the gate without trusting a
+        // caller-supplied atomic amount. 2100*10^15 fits signed64 arithmetic.
+        require(tokenDecimals >= 0);
+        require(tokenDecimals <= 15);
+        int scale = 1;
+        for (decimal_index, 0, tokenDecimals, 15) {
+            scale = scale * 10;
+        }
+        int requiredAtoms = 2100 * scale;
+        require(tokenPrefixLen >= 0);
+        require(tokenPrefixLen <= 1000000);
+        require(tokenSuffixLen >= 0);
+        require(tokenSuffixLen <= 1000000);
+
+        require(OpInputCovenantId(2) == tokenId);
+        require(OpCovInputCount(tokenId) == 1);
+        require(OpCovInputIdx(tokenId, 0) == 2);
+        require(OpCovOutputCount(tokenId) == 1);
+        require(OpCovOutputIdx(tokenId, 0) == 0);
+        require(OpAuthOutputCount(2) == 1);
+        require(OpAuthOutputIdx(2, 0) == 0);
+
+        // Runtime layout is 145 bytes with explicit KCC-1 state pushes. Prevent
+        // a negative script-slice base before the authenticated state reader.
+        require(OpTxInputScriptSigLen(2) >= tokenPrefixLen + 145 + tokenSuffixLen);
+        TokenRuntimeState locked = readInputStateWithTemplate(
+            2, tokenPrefixLen, tokenSuffixLen, tokenTemplateHash
+        );
+        require(locked.route_template == tokenTemplateHash);
+        require(locked.amount == requiredAtoms);
+        require(locked.owner_scheme == 0x03);
+        require(tx.inputs[1].scriptPubKey == byte[](new ScriptPubKeyP2SH(locked.owner)));
+        require(locked.borrow_scheme == 0x00);
+        require(locked.borrow_guard == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(locked.extension_commitment == tokenExtension);
+
+        TokenRuntimeState returned = TokenRuntimeState {
+            route_template: locked.route_template,
+            amount: requiredAtoms,
+            owner: byte[32](requestor),
+            owner_scheme: 0x00,
+            borrow_scheme: 0x00,
+            borrow_guard: byte[32](0x0000000000000000000000000000000000000000000000000000000000000000),
+            extension_commitment: tokenExtension
+        };
+        validateOutputStateWithInputTemplate(
+            0, returned, 2, tokenPrefixLen, tokenSuffixLen, tokenTemplateHash
+        );
+        require(tx.outputs[0].value >= tx.inputs[2].value);
+
+        require(tx.inputs[0].value >= 0);
+        require(tx.inputs[1].value >= 0);
+        require(tx.inputs[0].value <= 9223372036854775807 - tx.inputs[1].value);
+        int nativeRefund = tx.inputs[0].value + tx.inputs[1].value;
+        require(tx.outputs[1].value == nativeRefund);
+        require(tx.outputs[1].scriptPubKey == byte[](new ScriptPubKeyP2PK(requestor)));
+
+        byte[] signatureBytes = byte[](requestorSig);
+        require(signatureBytes.length == 65);
+        require(signatureBytes[64] == 0x01);
+        require(checkSig(requestorSig, requestor));
+    }
+}

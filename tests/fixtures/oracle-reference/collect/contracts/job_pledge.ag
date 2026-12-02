@@ -1,0 +1,143 @@
+// New job pledge profile. Existing node stake and token contracts are unchanged.
+// Binding occurs only while spending the actual job/gate/token genesis cells.
+state PledgeState {
+    pubkey owner;
+    temporal refundAfter;
+    byte[32] tokenId;
+    byte[32] tokenTemplateHash;
+    int tokenPrefixLen;
+    int tokenSuffixLen;
+    byte[32] tokenExtension;
+    int tokenDecimals;
+    byte[32] boundJobId;
+}
+
+state PledgeTokenState {
+    byte[32] route_template;
+    int amount;
+    byte[32] owner;
+    byte owner_scheme;
+    byte borrow_scheme;
+    byte[32] borrow_guard;
+    byte[32] extension_commitment;
+}
+
+actor Pledge owns PledgeState {
+    entry activate(byte[32] expectedJobId, byte[32] nextGateHash) emits next: Pledge {
+        require(boundJobId == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(expectedJobId != byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(this.activeInputIndex == 1);
+        require(tx.inputs.length >= 3);
+        require(tx.outputs.length >= 3);
+        require(tx.inputs[0].outpointIndex == 0);
+        require(tx.inputs[1].outpointIndex == 1);
+        require(tx.inputs[2].outpointIndex == 2);
+        require(tx.inputs[0].outpointTxId == tx.inputs[1].outpointTxId);
+        require(tx.inputs[0].outpointTxId == tx.inputs[2].outpointTxId);
+        require(OpInputCovenantId(0) == expectedJobId);
+        require(OpCovInputCount(expectedJobId) == 1);
+        require(OpCovInputCount(self.cov_id) == 1);
+        require(OpCovOutputCount(self.cov_id) == 1);
+        require(OpCovOutputIdx(self.cov_id, 0) == 1);
+        require(OpAuthOutputCount(1) == 1);
+        require(OpAuthOutputIdx(1, 0) == 1);
+        require(self.value == 100000000);
+        require(next.value == self.value);
+        require(refundAfter >= temporal(500000000000));
+        require(tokenId == byte[32](0xbc25bca8b5a69315aac8513a8d44cf61fb8a91fe6b87d20be718e38fed42039e));
+        require(tokenTemplateHash == byte[32](0x9703112ee6e3555107cd168858992b77d3b74f655205b2b463b1f9ec2ec73cf7));
+        require(tokenPrefixLen == 1);
+        require(tokenSuffixLen == 3885);
+        require(tokenExtension == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(tokenDecimals == 8);
+        require(OpInputCovenantId(2) == tokenId);
+        require(OpCovInputCount(tokenId) == 1);
+        require(OpCovInputIdx(tokenId, 0) == 2);
+        require(OpCovOutputCount(tokenId) == 1);
+        require(OpCovOutputIdx(tokenId, 0) == 2);
+        require(OpAuthOutputCount(2) == 1);
+        require(OpAuthOutputIdx(2, 0) == 2);
+        require(OpTxInputScriptSigLen(2) >= tokenPrefixLen + 145 + tokenSuffixLen);
+        PledgeTokenState locked = readInputStateWithTemplate(2, tokenPrefixLen, tokenSuffixLen, tokenTemplateHash);
+        require(locked.route_template == tokenTemplateHash);
+        require(locked.amount == 210000000000);
+        require(locked.owner_scheme == 0x03);
+        require(tx.inputs[1].scriptPubKey == byte[](new ScriptPubKeyP2SH(locked.owner)));
+        require(locked.borrow_scheme == 0x00);
+        require(locked.borrow_guard == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(locked.extension_commitment == tokenExtension);
+        require(tx.outputs[1].scriptPubKey == byte[](new ScriptPubKeyP2SH(nextGateHash)));
+        PledgeTokenState returned = {
+            route_template: locked.route_template, amount: locked.amount,
+            owner: nextGateHash, owner_scheme: 0x03, borrow_scheme: 0x00,
+            borrow_guard: locked.borrow_guard, extension_commitment: tokenExtension,
+        };
+        validateOutputStateWithInputTemplate(2, returned, 2, tokenPrefixLen, tokenSuffixLen, tokenTemplateHash);
+        require(tx.outputs[2].value >= tx.inputs[2].value);
+        PledgeState successor = {
+            owner: owner, refundAfter: refundAfter, tokenId: tokenId,
+            tokenTemplateHash: tokenTemplateHash, tokenPrefixLen: tokenPrefixLen,
+            tokenSuffixLen: tokenSuffixLen, tokenExtension: tokenExtension,
+            tokenDecimals: tokenDecimals, boundJobId: expectedJobId,
+        };
+        become next <- Pledge(successor);
+    }
+
+    entry refund(sig ownerSig, int tokenOutputIndex, int carrierOutputIndex) emits none {
+        require(this.activeInputIndex == 1);
+        require(tx.inputs.length >= 3);
+        require(self.value == 100000000);
+        require(refundAfter >= temporal(500000000000));
+        require(tx.time >= refundAfter);
+        require(byte[](ownerSig).length == 65);
+        require(byte[](ownerSig)[64] == 0x01);
+        require(checkSig(ownerSig, owner));
+        require(OpCovInputCount(self.cov_id) == 1);
+        require(OpCovOutputCount(self.cov_id) == 0);
+        if (boundJobId != byte[32](0x0000000000000000000000000000000000000000000000000000000000000000)) {
+            // Refund must destroy the real bound job in the same transaction.
+            // A locktime is only a lower bound, never a proof of current time.
+            require(OpInputCovenantId(0) == boundJobId);
+            require(OpCovInputCount(boundJobId) == 1);
+            require(OpCovOutputCount(boundJobId) == 0);
+        }
+        require(tokenId == byte[32](0xbc25bca8b5a69315aac8513a8d44cf61fb8a91fe6b87d20be718e38fed42039e));
+        require(tokenTemplateHash == byte[32](0x9703112ee6e3555107cd168858992b77d3b74f655205b2b463b1f9ec2ec73cf7));
+        require(tokenPrefixLen == 1);
+        require(tokenSuffixLen == 3885);
+        require(tokenExtension == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(tokenDecimals == 8);
+        require(tokenOutputIndex >= 0);
+        require(tokenOutputIndex < tx.outputs.length);
+        require(carrierOutputIndex >= 0);
+        require(carrierOutputIndex < tx.outputs.length);
+        require(tokenOutputIndex != carrierOutputIndex);
+        require(OpInputCovenantId(2) == tokenId);
+        require(OpCovInputCount(tokenId) == 1);
+        require(OpCovInputIdx(tokenId, 0) == 2);
+        require(OpCovOutputCount(tokenId) == 1);
+        require(OpCovOutputIdx(tokenId, 0) == tokenOutputIndex);
+        require(OpAuthOutputCount(2) == 1);
+        require(OpAuthOutputIdx(2, 0) == tokenOutputIndex);
+        require(OpTxInputScriptSigLen(2) >= tokenPrefixLen + 145 + tokenSuffixLen);
+        PledgeTokenState locked = readInputStateWithTemplate(2, tokenPrefixLen, tokenSuffixLen, tokenTemplateHash);
+        require(locked.route_template == tokenTemplateHash);
+        require(locked.amount == 210000000000);
+        require(locked.owner_scheme == 0x03);
+        require(tx.inputs[1].scriptPubKey == byte[](new ScriptPubKeyP2SH(locked.owner)));
+        require(locked.borrow_scheme == 0x00);
+        require(locked.borrow_guard == byte[32](0x0000000000000000000000000000000000000000000000000000000000000000));
+        require(locked.extension_commitment == tokenExtension);
+        PledgeTokenState returned = {
+            route_template: locked.route_template, amount: locked.amount,
+            owner: byte[32](owner), owner_scheme: 0x00, borrow_scheme: 0x00,
+            borrow_guard: locked.borrow_guard, extension_commitment: tokenExtension,
+        };
+        validateOutputStateWithInputTemplate(tokenOutputIndex, returned, 2, tokenPrefixLen, tokenSuffixLen, tokenTemplateHash);
+        require(tx.outputs[tokenOutputIndex].value >= tx.inputs[2].value);
+        require(tx.outputs[carrierOutputIndex].value == self.value);
+        require(tx.outputs[carrierOutputIndex].scriptPubKey == byte[](new ScriptPubKeyP2PK(owner)));
+    }
+}
+
+app JobPledge { actor Pledge; }

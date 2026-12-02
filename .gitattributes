@@ -1,0 +1,6 @@
+*.rs text eol=lf
+*.sil text eol=lf
+*.json text eol=lf
+*.sh text eol=lf
+bin/silverc binary
+packages/compiler-sources/*.part* binary

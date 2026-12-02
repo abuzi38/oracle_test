@@ -1,0 +1,71 @@
+{
+  "checked_on": "2026-11-30",
+  "upstream_repository": "https://github.com/argent-lang/kcc20-reference",
+  "inspected_commit": "27f8403fee55863125b044c73b2c9449d997a6ca",
+  "inspected_tree": "6f5b9f7c416b21d96a123d7bac21ceb8aa40ea3a",
+  "declared_license": "ISC",
+  "standalone_license_file_found": false,
+  "copyright_notice_found_in_inspected_sources": false,
+  "upstream_tree_source": "https://api.github.com/repos/argent-lang/kcc20-reference/git/trees/6f5b9f7c416b21d96a123d7bac21ceb8aa40ea3a?recursive=1",
+  "upstream_paths": [
+    ".gitattributes",
+    ".gitignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "README.md",
+    "contracts",
+    "contracts/kcc20.ag",
+    "contracts/public_mint.ag",
+    "contracts/token_seed.ag",
+    "examples",
+    "examples/build_contracts.rs",
+    "fixtures",
+    "fixtures/kcc20",
+    "fixtures/kcc20/conformance.json",
+    "fixtures/public-mint",
+    "fixtures/public-mint/artifact.json",
+    "fixtures/public-mint/kcc20.json",
+    "fixtures/public-mint/manifest.json",
+    "fixtures/public-mint/sil",
+    "fixtures/public-mint/sil/KCC20.sil",
+    "fixtures/public-mint/sil/PublicMint.sil",
+    "fixtures/public-mint/sil/TokenSeed.sil",
+    "rust-toolchain.toml",
+    "src",
+    "src/bin",
+    "src/bin/kcc20",
+    "src/bin/kcc20/chain_borrow.rs",
+    "src/bin/kcc20/main.rs",
+    "src/bin/kcc20/public_mint.rs",
+    "src/bin/kcc20/public_mint",
+    "src/bin/kcc20/public_mint/tests.rs",
+    "src/bin/kcc20/public_mint/tests",
+    "src/bin/kcc20/public_mint/tests/lifecycle.rs",
+    "src/bin/kcc20/support.rs",
+    "src/bin/kcc20/tests.rs",
+    "src/bin/kcc20/tests",
+    "src/bin/kcc20/tests/conformance_vectors.rs"
+  ],
+  "files": [
+    {
+      "path": "contracts/vendor/kcc20/KCC20.upstream.sil",
+      "sha256": "9c61d62a1b90ad541bbf5c48ec53faaff1826cbc6f26bd42fa429df5c295316c",
+      "git_blob_sha1": "cab6cc21f1ea3d1e0be1caa0907f3996bcd0ea04",
+      "exact_upstream_match": "fixtures/public-mint/sil/KCC20.sil"
+    },
+    {
+      "path": "contracts/vendor/kcc20/upstream-token-artifact.json",
+      "sha256": "150957d0caf5b3524d1dba3d0520ad996585ac031ba10b2de795a55b52d5d432",
+      "git_blob_sha1": "7d125956074d46d599e52a7da7bd6546eb5143c5",
+      "exact_upstream_match": null,
+      "note": "Matches local adjacent reference artifact; differs from upstream fixtures/public-mint/artifact.json at the inspected commit (upstream blob 381de343337b86ad5956c978ba11cfce3ffb4903). Generator version alone does not establish source revision."
+    },
+    {
+      "path": "contracts/vendor/kcc20/KCC20.sil",
+      "sha256": "c7f4bfc9b79ba6664192ecf12a2626b8265b80e202bd152963876411f27f97dd",
+      "git_blob_sha1": "373ec4fcc9ed7a16c8277b90d77d01ddba0d12d3",
+      "exact_upstream_match": null,
+      "note": "Local derivative documented in contracts/vendor/kcc20/README.md; not an unchanged upstream source."
+    }
+  ]
+}
