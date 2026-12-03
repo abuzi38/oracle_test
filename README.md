@@ -1,23 +1,24 @@
 # Oracle Node 1.0
 
 Linux x86_64 · StakeV5 · `oracle-fifty-atomic/2`
+
 ## Install
 
-Requires systemd, Python 3, Rust 1.94.0, a C/C++ toolchain, `pkg-config` and `protoc`. Clone the 1.0 branch:
+Requires Linux x86_64, systemd, Python 3 and glibc 2.39 or newer. No Rust build is required.
 
 ```sh
-git clone -b oracle-node-1.0 https://github.com/abuzi38/oracle_test.git
-cd oracle_test
-sh tools/verify-compiler.sh
-cargo +1.94.0 build --locked --release --bins
+curl -fLO https://github.com/abuzi38/oracle_test/releases/download/v1.0.0/oracle-node-1.0.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/abuzi38/oracle_test/releases/download/v1.0.0/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf oracle-node-1.0.0-linux-x86_64.tar.gz
+cd oracle-node-1.0.0-linux-x86_64
 sudo sh install.sh --software-only
 ```
 
 ## Set up, in order
 
 1. **Connect Kaspa:** use synchronized mainnet gRPC with UTXO indexing (`kaspad --utxoindex`).
-   Set `rpc_server` identically in both files below;
-   preserve their other settings. Default: `127.0.0.1:16110`.
+   Set `rpc_server` identically in both files below; preserve other settings. Default: `127.0.0.1:16110`.
 
    ```sh
    sudoedit /etc/oracle-node2/config.json /etc/oracle-node2/signer.json
@@ -87,8 +88,7 @@ sudo systemctl start oracle-node2.service
 | `--receipt-reclaim TXID:INDEX` | Return one 0.5-KAS carrier; consumes its answer proof. |
 | `--prepare-request FILE` / `--submit-prepared FILE` | Prepare / submit an operator transaction. |
 
-Withdrawals need separate KAS fee funding. Reclaim receipts only after answer admission.
-`--job-builder FILE` and `--fifty-builder FILE` build or validate jobs without broadcasting.
+Withdrawals need separate KAS fee funding. Reclaim receipts only after answer admission. `--job-builder FILE` and `--fifty-builder FILE` build or validate jobs without broadcasting.
 
 | Service command | Purpose |
 | --- | --- |
