@@ -13,7 +13,7 @@ impl Daemon {
                 // A fresh reorg proof can disappear while RPC reads complete.
                 // Nothing was committed: let the next turn read the new view.
                 self.discovery_more = true;
-                crate::logging::event("discovery_view_changed");
+                self.scan_activity = "view_changed";
                 return Ok(0);
             }
         }
@@ -33,7 +33,7 @@ impl Daemon {
                     self.recover_reorg(&reorg)
                         .context("discovery phase: reorganization")?;
                     self.discovery_more = true;
-                    crate::logging::event("discovery_reorganization_applied");
+                    self.scan_activity = "reorganization";
                     return Ok(0);
                 }
                 return Err(error.context("discovery phase: accepted_chain"));
@@ -52,7 +52,10 @@ impl Daemon {
         } else {
             json!({"upserts":[],"spent":[],"hints":[],"local_effect":false})
         };
-        let before = uint(&self.store.counts().context("discovery phase: commit")?["fifty_jobs"])?;
+        let before = self
+            .store
+            .fifty_job_count()
+            .context("discovery phase: commit")?;
         let accepted: Vec<_> = scan.events.iter().map(|e| e["txid"].clone()).collect();
         self.store
             .apply_scan(&json!({
@@ -80,7 +83,13 @@ impl Daemon {
             "now":time
             }))
             .context("discovery phase: commit")?;
-        let after = uint(&self.store.counts().context("discovery phase: commit")?["fifty_jobs"])?;
+        let after = self
+            .store
+            .fifty_job_count()
+            .context("discovery phase: commit")?;
+        if cursor.as_deref() != Some(scan.cursor.as_str()) || !scan.anchors.is_empty() {
+            self.scan_activity = "advance";
+        }
         self.discovery_more = scan.more;
         self.discovery_healthy = true;
         Ok(after.saturating_sub(before) as usize)

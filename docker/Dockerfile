@@ -24,10 +24,12 @@ COPY docs/ /opt/oracle-release/docs/
 COPY third_party/ /opt/oracle-release/third_party/
 COPY packages/compiler-sources/ /opt/oracle-release/packages/compiler-sources/
 COPY docker/entrypoint.sh /usr/local/sbin/oracle-container
+COPY docker/journald.conf /etc/systemd/journald.conf.d/oracle.conf
 RUN chmod 755 /usr/local/sbin/oracle-container \
     && ORACLE_INSTALL_NO_HOST_KEY=1 sh /opt/oracle-release/install.sh --software-only \
     && install -d -m 700 /var/lib/private /var/backups \
-    && install -d -m 755 /opt/oracle-node2-kaspa
+    && install -d -m 755 /opt/oracle-node2-kaspa \
+    && ln -s /dev/null /etc/systemd/system/systemd-machine-id-commit.service
 
 STOPSIGNAL SIGRTMIN+3
 ENTRYPOINT ["/usr/local/sbin/oracle-container"]

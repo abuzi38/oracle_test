@@ -115,11 +115,17 @@ impl Chain {
     }
     pub fn scan_events(&mut self, cursor: Option<&str>) -> Result<Scan> {
         let result = self.scan_snapshot(cursor);
-        if result.is_err() {
+        if let Err(error) = &result {
             // Failed candidates cannot establish that cached RPC bodies are
             // complete and internally consistent. Retry from the journal with
             // fresh bytes instead of retaining a malformed body indefinitely.
-            self.discard_scan_cache();
+            if error.is::<Reorganization>() {
+                // A proved selected-chain transition is not a malformed body.
+                // Keep bounded immutable bodies, but never provisional origins.
+                self.origins.clear();
+            } else {
+                self.discard_scan_cache();
+            }
         }
         result
     }

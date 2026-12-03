@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1
+
+- Reduce empty-scan database work and retain immutable block data across verified reorganizations.
+- Wake job processing for actual work and completed collections without losing concurrent notifications.
+- Emit compact daemon heartbeats while retaining immediate error diagnostics and CLI JSON output.
+- Bound Docker journal storage without changing wallet or financial journal retention.
+
 ## 1.0.0
 
 - Establish the standalone Oracle Node 1.0 source and release layout.

@@ -163,3 +163,61 @@ fn scanner_pause_during_preparation_does_not_penalize_current_job() -> Result<()
         Ok(())
     }))
 }
+
+#[test]
+fn empty_executor_does_not_probe_rpc_or_reconcile_without_work() -> Result<()> {
+    executor_profile_with(Some(|e, _node, _api, _genesis| {
+        let empty = tempfile::tempdir()?;
+        e.store = Store::open(&empty.path().join("empty.sqlite3"), None)?;
+        e.chain.rpc = Arc::new(FailedReadiness);
+        assert!(!e.store.has_executor_work(now())?);
+        e.step()?;
+        assert!(e.cooldown.is_empty());
+        assert!(!e.collections_busy());
+        Ok(())
+    }))
+}
+
+#[test]
+fn failed_completion_commit_retains_result_and_retries_without_recollection() -> Result<()> {
+    executor_profile_with(Some(|e, node, api, _genesis| {
+        activate(e, node)?;
+        let id = e.store.fifty_jobs()?[0]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        e.step()?;
+        e.store = Store::open(&e.config.database, Some(json!({"max_report_bytes":1})))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if e.flush_collections().is_err() {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "completion did not reach failing commit"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(e.collections_commit_pending());
+        assert!(e.collections_busy());
+        assert!(
+            e.store
+                .fifty_observation(&id, &e.identity.node_key)?
+                .is_none()
+        );
+        assert!(e.flush_collections().is_err());
+        assert_eq!(*api.0.lock().unwrap(), 1);
+        e.store = Store::open(&e.config.database, None)?;
+        e.flush_collections()?;
+        assert!(!e.collections_commit_pending());
+        assert!(!e.collections_busy());
+        assert!(
+            e.store
+                .fifty_observation(&id, &e.identity.node_key)?
+                .is_some()
+        );
+        assert_eq!(*api.0.lock().unwrap(), 1);
+        Ok(())
+    }))
+}

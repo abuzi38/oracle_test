@@ -81,3 +81,35 @@ fn slow_job_cannot_hold_fast_job_completion_and_pool_is_bounded() -> Result<()> 
     assert_eq!(pool.completed.len(), 2);
     Ok(())
 }
+
+#[test]
+fn collection_completion_wakes_worker_after_result_is_available() -> Result<()> {
+    let http = HttpWorker::with_transport(
+        json!({}),
+        Arc::new(Delayed {
+            entered: Arc::new((Mutex::new(false), Condvar::new())),
+            release: Arc::new((Mutex::new(true), Condvar::new())),
+        }),
+    )?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let wake = Wake::new(sender);
+    let mut pool = Collections::new(1);
+    pool.set_wake(wake.clone());
+    assert!(pool.start(
+        "finished",
+        &manifest("fast"),
+        &http,
+        &Cancellation::default()
+    )?);
+    receiver.recv_timeout(Duration::from_secs(2))?;
+    wake.begin();
+    pool.poll();
+    assert_eq!(
+        pool.completed["finished"].as_ref().unwrap()["selected_value"],
+        "42"
+    );
+    assert!(pool.active.is_empty());
+    assert!(pool.busy(), "uncommitted completion must retain capacity");
+    wake.finish();
+    Ok(())
+}

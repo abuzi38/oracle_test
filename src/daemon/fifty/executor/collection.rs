@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, sync::mpsc};
 
 pub(in crate::daemon::fifty) struct Collections {
     maximum: usize,
+    wake: Option<Wake>,
     sender: mpsc::SyncSender<(String, Result<Value>)>,
     receiver: mpsc::Receiver<(String, Result<Value>)>,
     active: BTreeMap<String, JoinHandle<()>>,
@@ -15,11 +16,15 @@ impl Collections {
         let (sender, receiver) = mpsc::sync_channel(maximum);
         Self {
             maximum,
+            wake: None,
             sender,
             receiver,
             active: BTreeMap::new(),
             completed: BTreeMap::new(),
         }
+    }
+    pub(in crate::daemon::fifty) fn set_wake(&mut self, wake: Wake) {
+        self.wake = Some(wake);
     }
     pub(super) fn busy(&self) -> bool {
         !self.active.is_empty() || !self.completed.is_empty()
@@ -42,6 +47,7 @@ impl Collections {
         let http = http.clone();
         let cancellation = cancellation.clone();
         let sender = self.sender.clone();
+        let wake = self.wake.clone();
         let key = id.clone();
         let handle = thread::Builder::new()
             .name("oracle-collection".into())
@@ -50,7 +56,11 @@ impl Collections {
                     http.collect_fifty(&manifest, Some(now()), &cancellation)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("collection worker panicked")));
-                let _ = sender.send((id, result));
+                if sender.send((id, result)).is_ok()
+                    && let Some(wake) = wake
+                {
+                    wake.pulse();
+                }
             })?;
         self.active.insert(key, handle);
         Ok(true)
@@ -67,6 +77,9 @@ impl Collections {
 impl Executor {
     pub(in crate::daemon::fifty) fn collections_busy(&self) -> bool {
         self.collections.busy()
+    }
+    pub(in crate::daemon::fifty) fn collections_commit_pending(&self) -> bool {
+        !self.collections.completed.is_empty()
     }
     pub(in crate::daemon::fifty) fn flush_collections(&mut self) -> Result<()> {
         self.collections.poll();

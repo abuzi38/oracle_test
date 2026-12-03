@@ -1,6 +1,9 @@
 use super::*;
 impl WalletState {
     pub fn touches_own(&self, _chain: &Chain, store: &Store, events: &[Value]) -> Result<bool> {
+        if events.is_empty() {
+            return Ok(false);
+        }
         let mut known = store
             .wallet_cells()?
             .iter()
@@ -29,6 +32,9 @@ impl WalletState {
     }
     pub fn deltas(&self, chain: &Chain, store: &Store, events: &[Value]) -> Result<Value> {
         self.check_chain(chain)?;
+        if events.is_empty() {
+            return Ok(json!({"upserts":[],"spent":[],"hints":[],"local_effect":false}));
+        }
         let local_effect = self.touches_own(chain, store, events)?;
         let mut known = store
             .wallet_cells()?

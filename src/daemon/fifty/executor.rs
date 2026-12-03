@@ -40,6 +40,9 @@ impl Executor {
         if !self.chain_healthy.load(Ordering::Acquire) {
             return Ok(());
         }
+        if !self.store.has_executor_work(now())? {
+            return Ok(());
+        }
         wallet_reconcile::reconcile(&self.store, &self.chain)?;
         self.chain.state()?;
         let pending = self

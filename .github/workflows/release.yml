@@ -109,7 +109,7 @@ jobs:
   publish:
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/oracle-node-1.0' && contains(github.event.head_commit.message, '[release v1.0.0]'))
+      (github.event_name == 'push' && github.ref == 'refs/heads/oracle-node-1.0' && contains(github.event.head_commit.message, '[release v1.0.1]'))
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -130,7 +130,7 @@ jobs:
           version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
           assert re.fullmatch(r'1\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version), 'Expected an Oracle Node 1.x version'
           if os.environ.get('GITHUB_EVENT_NAME') == 'push':
-              assert version == '1.0.0', 'The explicit release marker authorizes only version 1.0.0'
+              assert version == '1.0.1', 'The explicit release marker authorizes only version 1.0.1'
           expected = {
               f'oracle-node-{version}-source.tar.gz',
               f'oracle-node-{version}-linux-x86_64.tar.gz',

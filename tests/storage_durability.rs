@@ -352,6 +352,39 @@ fn noop_pruning_does_not_force_a_wal_checkpoint() {
 }
 
 #[test]
+fn repeated_empty_ingestion_preserves_signed_state_and_wal_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("idle.sqlite3");
+    let store = Store::open(&path, None).unwrap();
+    store
+        .apply_scan(&json!({"cursor":"tip","scan_anchors":["tip"]}))
+        .unwrap();
+    store
+        .save_wallet_transaction(
+            &json!({"txid":"unknown","inputs":[{"txid":"fund","index":0}],"raw":"immutable"}),
+            "submitted",
+        )
+        .unwrap();
+    let before = store.recovery_snapshot().unwrap();
+    let wal = path.with_extension("sqlite3-wal");
+    let wal_bytes = std::fs::metadata(&wal).unwrap().len();
+    for _ in 0..32 {
+        store
+            .apply_scan(&json!({"cursor":"tip","scan_anchors":[],"scan_anchor_details":[]}))
+            .unwrap();
+        store.prune_expired(2_000_000_000).unwrap();
+    }
+    assert_eq!(store.recovery_snapshot().unwrap(), before);
+    assert_eq!(std::fs::metadata(wal).unwrap().len(), wal_bytes);
+    assert!(
+        store
+            .reserved_inputs()
+            .unwrap()
+            .contains(&("fund".into(), 0))
+    );
+}
+
+#[test]
 fn unmarked_rpc_confirmation_with_unknown_inputs_is_reserved_after_verified_reorg() {
     let store = Store::open(std::path::Path::new(":memory:"), None).unwrap();
     store

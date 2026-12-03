@@ -351,3 +351,6 @@ mod scaling_tests;
 
 #[cfg(test)]
 mod reliability_tests;
+
+#[cfg(test)]
+mod idle_tests;

@@ -11,9 +11,44 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-pub(super) struct FiftyWorker {
+/// A queued wake is acknowledged before work starts, so new work cannot be lost.
+#[derive(Clone)]
+pub(super) struct Wake {
     sender: mpsc::SyncSender<()>,
     pending: Arc<AtomicBool>,
+    processing: Arc<AtomicBool>,
+}
+impl Wake {
+    fn new(sender: mpsc::SyncSender<()>) -> Self {
+        Self {
+            sender,
+            pending: Arc::new(AtomicBool::new(false)),
+            processing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub(super) fn pulse(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            match self.sender.try_send(()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
+                Err(mpsc::TrySendError::Disconnected(())) => {
+                    self.pending.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+    fn begin(&self) {
+        self.processing.store(true, Ordering::Release);
+        self.pending.store(false, Ordering::Release);
+    }
+    fn finish(&self) {
+        self.processing.store(false, Ordering::Release);
+    }
+    fn idle(&self) -> bool {
+        !self.pending.load(Ordering::Acquire) && !self.processing.load(Ordering::Acquire)
+    }
+}
+pub(super) struct FiftyWorker {
+    wake: Wake,
     collecting: Arc<AtomicBool>,
     chain_healthy: Arc<AtomicBool>,
     cancellation: Cancellation,
@@ -24,8 +59,8 @@ impl FiftyWorker {
         let (sender, receiver) = mpsc::sync_channel(1);
         let cancellation = Cancellation::default();
         let token = cancellation.clone();
-        let pending = Arc::new(AtomicBool::new(false));
-        let running = pending.clone();
+        let wake = Wake::new(sender);
+        let worker_wake = wake.clone();
         let collecting = Arc::new(AtomicBool::new(false));
         let active_collections = collecting.clone();
         let chain_healthy = Arc::new(AtomicBool::new(false));
@@ -44,8 +79,10 @@ impl FiftyWorker {
                     .name("oracle-fifty".into())
                     .spawn(move || {
                         let worker = (|| -> Result<Executor> {
+                            let mut collections = executor::collection::Collections::new(config.workers);
+                            collections.set_wake(worker_wake.clone());
                             Ok(Executor {
-                                collections: executor::collection::Collections::new(config.workers),
+                                collections,
                                 chain_healthy: healthy,
                                 store: Store::open(&config.database, config.storage.clone())?,
                                 wallet: Wallet::new(&config.wallet),
@@ -67,23 +104,27 @@ impl FiftyWorker {
                             crate::logging::event("fifty_executor_initialization_failed");
                             return;
                         };
+                        let mut retry_after = Instant::now();
                         while !token.is_cancelled() {
-                            match receiver.recv_timeout(Duration::from_millis(100)) {
-                                Ok(()) => {}
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    if let Err(error) = worker.flush_collections() {
-                                        crate::logging::event(&format!(
-                                            "collection_commit_deferred {}",
-                                            crate::logging::discovery_failure(&error)
-                                        ));
-                                    }
-                                    active_collections
-                                        .store(worker.collections_busy(), Ordering::Release);
-                                    continue;
+                            let retry = worker.collections_commit_pending();
+                            let timeout = if retry {
+                                // Failed durable commits must not spin on frequent chain pulses.
+                                thread::sleep(retry_after.saturating_duration_since(Instant::now()));
+                                Duration::ZERO
+                            } else {
+                                Duration::from_secs(1)
+                            };
+                            match receiver.recv_timeout(timeout) {
+                                Ok(()) => worker_wake.begin(),
+                                Err(mpsc::RecvTimeoutError::Timeout) if retry => {
+                                    // No wake was consumed: do not acknowledge a concurrent pulse.
+                                    worker_wake.processing.store(true, Ordering::Release);
                                 }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                                 Err(_) => break,
                             }
                             if token.is_cancelled() {
+                                worker_wake.finish();
                                 break;
                             }
                             if let Err(error) = worker.step() {
@@ -101,14 +142,16 @@ impl FiftyWorker {
                             // A pending collection must not suppress healthy scan
                             // pulses; queued work is bounded by the channel.
                             active_collections.store(worker.collections_busy(), Ordering::Release);
-                            running.store(false, Ordering::Release);
+                            if worker.collections_commit_pending() {
+                                retry_after = Instant::now() + Duration::from_millis(100);
+                            }
+                            worker_wake.finish();
                         }
                     })?,
             )
         };
         Ok(Self {
-            sender,
-            pending,
+            wake,
             collecting,
             chain_healthy,
             cancellation,
@@ -119,21 +162,19 @@ impl FiftyWorker {
         self.chain_healthy.store(healthy, Ordering::Release);
     }
     pub fn pulse(&self) {
-        if self.handle.is_some()
-            && !self.pending.swap(true, Ordering::AcqRel)
-            && self.sender.try_send(()).is_err()
-        {
-            self.pending.store(false, Ordering::Release);
+        if self.handle.is_some() {
+            self.wake.pulse();
         }
     }
     pub fn enabled(&self) -> bool {
         self.handle.is_some()
     }
     pub fn idle(&self) -> bool {
-        !self.pending.load(Ordering::Acquire) && !self.collecting.load(Ordering::Acquire)
+        self.wake.idle() && !self.collecting.load(Ordering::Acquire)
     }
     pub fn cancel(&self) {
         self.cancellation.cancel();
+        self.wake.pulse();
     }
     pub fn join_if_finished(&mut self) -> bool {
         if self.handle.as_ref().is_some_and(|h| h.is_finished())
@@ -154,3 +195,7 @@ mod executor;
 #[cfg(test)]
 #[path = "fifty_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "fifty_worker_tests.rs"]
+mod worker_tests;

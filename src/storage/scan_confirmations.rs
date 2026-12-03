@@ -59,6 +59,9 @@ impl Store {
     }
 
     pub(super) fn advance_snapshots(&self, details: &[Value], now: i64) -> Result<()> {
+        if details.is_empty() {
+            return Ok(());
+        }
         ensure!(
             details.len() <= MAX_SCAN_HISTORY_ANCHORS,
             "too many snapshot details"

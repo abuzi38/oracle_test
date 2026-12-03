@@ -197,6 +197,9 @@ impl Store {
         })
     }
     pub(super) fn adopt_accepted_fifty_variants(&self, accepted: &BTreeSet<String>) -> Result<()> {
+        if accepted.is_empty() {
+            return Ok(());
+        }
         let variants = self.rows("SELECT * FROM fifty_variants ORDER BY family_id,txid", [])?;
         let mut winners: BTreeMap<String, &Value> = BTreeMap::new();
         for variant in &variants {

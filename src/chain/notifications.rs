@@ -40,7 +40,11 @@ impl Events {
         *generation != observed
     }
     fn notification(&self, notification: &Notification) {
-        if matches!(notification, Notification::VirtualChainChanged(_)) {
+        if let Notification::VirtualChainChanged(change) = notification
+            && (!change.removed_chain_block_hashes.is_empty()
+                || !change.added_chain_block_hashes.is_empty()
+                || !change.accepted_transaction_ids.is_empty())
+        {
             self.wake();
         }
     }
@@ -119,7 +123,19 @@ mod tests {
                 accepted_transaction_ids: Arc::new(vec![]),
             },
         ));
-        assert!(events.wait(before, Duration::ZERO));
+        assert!(!events.wait(before, Duration::ZERO));
+        for removed in [false, true] {
+            let before = events.cursor();
+            let hash = format!("{:064x}", 1).parse().unwrap();
+            events.notification(&Notification::VirtualChainChanged(
+                kaspa_rpc_core::VirtualChainChangedNotification {
+                    removed_chain_block_hashes: Arc::new(if removed { vec![hash] } else { vec![] }),
+                    added_chain_block_hashes: Arc::new(if removed { vec![] } else { vec![hash] }),
+                    accepted_transaction_ids: Arc::new(vec![]),
+                },
+            ));
+            assert!(events.wait(before, Duration::ZERO));
+        }
     }
     #[test]
     fn event_between_scan_and_wait_is_not_lost() {

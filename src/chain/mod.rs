@@ -118,6 +118,12 @@ impl Chain {
     }
     pub fn header(&self, anchor: &str, selected: bool) -> Result<Value> {
         hex32(&json!(anchor))?;
+        if !selected && let Some(cached) = self.cache.get(anchor) {
+            let mut header = Self::header_fields(anchor, &cached.body, false)?;
+            // Chain membership is mutable and must never escape as live proof.
+            header["selected"] = Value::Null;
+            return Ok(header);
+        }
         let response = self.rpc.call(
             "getBlock",
             &json!({"hash":anchor,"includeTransactions":false}),

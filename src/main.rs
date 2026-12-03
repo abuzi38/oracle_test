@@ -1,5 +1,6 @@
 //! Process lifecycle and command dispatch; domain logic belongs to library modules.
 mod app;
+mod daemon_log;
 
 use anyhow::{Context, Result, ensure};
 use app::{guard_managed_wallet, managed_wallet_init, port_occupied, setup_endpoint};
@@ -359,13 +360,19 @@ fn process_lock(database: &Path) -> Result<std::fs::File> {
 
 fn run_daemon(daemon: &mut Daemon, ticks: Option<u64>) -> Result<()> {
     let mut count = 0u64;
+    let mut status_log = daemon_log::StatusLog::default();
     while !STOP.load(Ordering::Relaxed) {
         // Capture before scanning: an event during the scan must not get lost
         // between reaching the tip and entering the notification wait.
         let observed = daemon.chain.rpc.chain_event_cursor();
         match daemon.tick() {
             Ok(status) => {
-                print(&status)?;
+                if ticks.is_some() {
+                    print(&status)?;
+                } else if let Some(summary) = status_log.record(&status, std::time::Instant::now())
+                {
+                    println!("{}", serde_json::to_string(&summary)?);
+                }
                 ensure!(
                     ticks.is_none() || status["discovery_error"] != true,
                     "discovery failed; cursor and signed state retained: {}",

@@ -27,6 +27,7 @@ struct Data {
     response: Value,
     blocks: BTreeMap<String, Value>,
     reads: Vec<String>,
+    calls: Vec<String>,
 }
 struct Fixture(Mutex<Data>);
 impl Fixture {
@@ -35,12 +36,14 @@ impl Fixture {
             response,
             blocks: blocks.into_iter().map(|(n, b)| (h(n), b)).collect(),
             reads: vec![],
+            calls: vec![],
         })))
     }
 }
 impl Rpc for Fixture {
     fn call(&self, method: &str, p: &Value) -> Result<Value> {
         let mut d = self.0.lock().unwrap();
+        d.calls.push(method.to_owned());
         Ok(match method {
             "getInfo" => json!({"isSynced":true,"isUtxoIndexed":true}),
             "getBlockDagInfo" => json!({"networkName":"kaspa-mainnet","pastMedianTime":now()*1000}),
@@ -325,4 +328,89 @@ fn accepted_utxo_birth_uses_accepting_daa_not_containing_block_daa() {
     assert_eq!(scan.events.len(), 1);
     assert_eq!(scan.events[0]["creation_daa_score"], 608057960u64);
     assert_eq!(scan.events[0]["acceptance_daa_score"], 608057962u64);
+}
+
+#[test]
+fn unchanged_tip_uses_only_readiness_and_delta_rpc() {
+    let rpc = Fixture::new(delta(&[]), vec![]);
+    let scan = chain(rpc.clone(), ScanLimits::default())
+        .scan_events(Some(&h(1)))
+        .unwrap();
+    assert_eq!(scan.cursor, h(1));
+    assert!(scan.anchors.is_empty());
+    assert!(!scan.more);
+    assert_eq!(
+        rpc.0.lock().unwrap().calls,
+        ["getInfo", "getBlockDagInfo", "getVirtualChainFromBlock"]
+    );
+}
+
+#[test]
+fn valid_reorg_keeps_shared_merge_bodies_and_headers_never_prove_cached_membership() {
+    let mut replacement = body(4, 2, vec![]);
+    replacement["verboseData"]["mergeSetBluesHashes"] = json!([h(3)]);
+    let rpc = Fixture::new(
+        delta(&[(2, vec![]), (3, vec![30])]),
+        vec![
+            (2, body(2, 1, vec![])),
+            (3, body(3, 2, vec![tx(30)])),
+            (4, replacement),
+        ],
+    );
+    let mut c = chain(rpc.clone(), ScanLimits::default());
+    assert_eq!(c.scan_events(Some(&h(1))).unwrap().cursor, h(3));
+    assert_eq!(rpc.0.lock().unwrap().reads, vec![h(2), h(3)]);
+    assert_eq!(c.header(&h(3), false).unwrap()["selected"], Value::Null);
+    assert_eq!(rpc.0.lock().unwrap().reads.len(), 2);
+    // The cached body has false membership; a selected=true read must query
+    // the current peer instead of accepting any cached membership value.
+    rpc.0.lock().unwrap().blocks.get_mut(&h(3)).unwrap()["verboseData"]["isChainBlock"] =
+        json!(true);
+    assert_eq!(c.header(&h(3), true).unwrap()["selected"], true);
+    rpc.0.lock().unwrap().blocks.get_mut(&h(3)).unwrap()["verboseData"]["isChainBlock"] =
+        json!(false);
+    assert!(
+        c.header(&h(3), true)
+            .unwrap_err()
+            .is::<oracle_node::chain::ScanViewChanged>()
+    );
+    rpc.0.lock().unwrap().reads.clear();
+    rpc.0.lock().unwrap().response = json!({
+        "removedChainBlockHashes":[h(3)], "addedChainBlockHashes":[h(4)],
+        "acceptedTransactionIds":[]
+    });
+    let error = c.scan_events(Some(&h(3))).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Reorganization>().unwrap().ancestor,
+        h(2)
+    );
+    // Removed header and ancestor use immutable bodies already in the cache.
+    assert_eq!(rpc.0.lock().unwrap().reads, vec![h(4)]);
+    rpc.0.lock().unwrap().response = delta(&[(4, vec![30])]);
+    let scan = c.scan_events(Some(&h(2))).unwrap();
+    assert_eq!(scan.cursor, h(4));
+    assert_eq!(scan.events[0]["txid"], h(30));
+    assert_eq!(scan.events[0]["accepting_block"], h(4));
+    // Shared body3 survives the reorg; only replacement body4 is fetched.
+    assert_eq!(rpc.0.lock().unwrap().reads, vec![h(4), h(4)]);
+}
+
+#[test]
+fn malformed_scan_discards_previously_warm_bodies() {
+    let rpc = Fixture::new(
+        delta(&[(2, vec![])]),
+        vec![(2, body(2, 1, vec![])), (3, body(3, 99, vec![]))],
+    );
+    let mut c = chain(rpc.clone(), ScanLimits::default());
+    c.scan_events(Some(&h(1))).unwrap();
+    rpc.0.lock().unwrap().response = delta(&[(3, vec![])]);
+    assert!(
+        c.scan_events(Some(&h(2)))
+            .unwrap_err()
+            .to_string()
+            .contains("parent differs")
+    );
+    rpc.0.lock().unwrap().response = delta(&[(2, vec![])]);
+    c.scan_events(Some(&h(1))).unwrap();
+    assert_eq!(rpc.0.lock().unwrap().reads, vec![h(2), h(3), h(2)]);
 }

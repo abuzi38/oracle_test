@@ -198,6 +198,11 @@ impl Store {
             head.is_none() || head.as_deref() == previous,
             "scan history does not match cursor"
         );
+        // No retained anchor can age out without chain progress. Preserve the
+        // continuity check above and the caller's financial maintenance below.
+        if anchors.is_empty() && previous.is_some() && head.as_deref() == previous && !affected {
+            return Ok(());
+        }
         let epoch = self.reorg_epoch()?;
         let anchors = if previous.is_none() && anchors.is_empty() {
             vec![cursor.to_string()]

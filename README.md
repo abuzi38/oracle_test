@@ -9,11 +9,11 @@ Linux x86_64 · StakeV5 · `oracle-fifty-atomic/2`
 Requires Linux x86_64, systemd, Python 3 and glibc 2.39 or newer. No Rust build is required.
 
 ```sh
-curl -fLO https://github.com/abuzi38/oracle_test/releases/download/v1.0.0/oracle-node-1.0.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/abuzi38/oracle_test/releases/download/v1.0.0/SHA256SUMS
+curl -fLO https://github.com/abuzi38/oracle_test/releases/download/v1.0.1/oracle-node-1.0.1-linux-x86_64.tar.gz
+curl -fLO https://github.com/abuzi38/oracle_test/releases/download/v1.0.1/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf oracle-node-1.0.0-linux-x86_64.tar.gz
-cd oracle-node-1.0.0-linux-x86_64
+tar -xzf oracle-node-1.0.1-linux-x86_64.tar.gz
+cd oracle-node-1.0.1-linux-x86_64
 sudo sh install.sh --software-only
 ```
 

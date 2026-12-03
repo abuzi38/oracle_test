@@ -29,6 +29,8 @@ pub struct Daemon {
     stopping: bool,
     discovery_healthy: bool,
     discovery_more: bool,
+    last_maintenance: Option<Instant>,
+    scan_activity: &'static str,
 }
 impl Daemon {
     pub fn new(config: Config, chain: Chain, observe: bool) -> Result<Self> {
@@ -61,6 +63,8 @@ impl Daemon {
             stopping: false,
             discovery_healthy: false,
             discovery_more: false,
+            last_maintenance: None,
+            scan_activity: "unchanged",
         })
     }
     /// Reconcile supported operator deliveries without automatic resubmission.
@@ -73,14 +77,22 @@ impl Daemon {
         self.discovery_healthy = false;
         self.fifty.set_chain_healthy(false);
         self.discovery_more = false;
+        self.scan_activity = "unchanged";
         let time = now();
-        self.store
-            .prune_expired(time as i64)
-            .context("discovery phase: prune")?;
+        if self
+            .last_maintenance
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(self.config.poll_seconds))
+        {
+            self.store
+                .prune_expired(time as i64)
+                .context("discovery phase: prune")?;
+            self.last_maintenance = Some(Instant::now());
+        }
         // Neither an in-flight HTTPS request nor outbox RPC can precede discovery.
         let (discovered, discovery_failure) = match self.discover(time) {
             Ok(count) => (count, None),
             Err(error) => {
+                self.scan_activity = "failed";
                 let failure = crate::logging::discovery_failure(&error);
                 crate::logging::event(&format!("discovery_failed_cursor_retained {}", failure));
                 (0, Some(failure))
@@ -88,11 +100,11 @@ impl Daemon {
         };
         let discovery_error = discovery_failure.is_some();
         self.fifty.set_chain_healthy(self.discovery_healthy);
-        if self.discovery_healthy {
+        if self.discovery_healthy && self.store.has_executor_work(now())? {
             self.fifty.pulse();
         }
         Ok(
-            json!({"discovered":discovered,"discovery_error":discovery_error,"discovery_failure":discovery_failure,"discovery_more":self.discovery_more,"counts":self.store.counts()?,
+            json!({"discovered":discovered,"discovery_error":discovery_error,"discovery_failure":discovery_failure,"discovery_more":self.discovery_more,"scan_activity":self.scan_activity,"counts":self.store.counts()?,
             "cursor":self.store.get_cursor()?,"profile":crate::fifty_manifest::PROFILE_V2,"fifty_worker_idle":self.fifty.idle()}),
         )
     }
