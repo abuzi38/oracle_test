@@ -1,3 +1,5 @@
+![Oracle Node: external data, oracle network, staking and job rewards](assets/oracle-node-header.png)
+
 # Oracle Node 1.0
 
 Linux x86_64 · StakeV5 · `oracle-fifty-atomic/2`

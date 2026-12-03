@@ -23,14 +23,14 @@ trap 'rm -rf "$STAGING"' EXIT HUP INT TERM
 SOURCE_NAME="oracle-node-$VERSION-source"
 BINARY_NAME="oracle-node-$VERSION-linux-x86_64"
 mkdir -p "$STAGING/$SOURCE_NAME/bin" "$STAGING/$BINARY_NAME/bin" "$STAGING/$BINARY_NAME/tools"
-for ITEM in Cargo.toml Cargo.lock rust-toolchain.toml .cargo .gitattributes .gitignore .github AGENTS.md README.md LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh src tests contracts docs docker tools vendor third_party packages; do
+for ITEM in Cargo.toml Cargo.lock rust-toolchain.toml .cargo .gitattributes .gitignore .github AGENTS.md README.md assets LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh src tests contracts docs docker tools vendor third_party packages; do
   cp -R "$ITEM" "$STAGING/$SOURCE_NAME/"
 done
 # Python bytecode is a local cache, never a release input.
 find "$STAGING/$SOURCE_NAME" -type f -name '*.pyc' -delete
 find "$STAGING/$SOURCE_NAME" -type d -name __pycache__ -empty -delete
 cp bin/silverc "$STAGING/$SOURCE_NAME/bin/"
-for ITEM in README.md LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh contracts docs docker third_party packages; do
+for ITEM in README.md assets LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh contracts docs docker third_party packages; do
   cp -R "$ITEM" "$STAGING/$BINARY_NAME/"
 done
 cp "$BUILD_RELEASE/oracle-node" "$BUILD_RELEASE/oracle-signer" bin/silverc "$STAGING/$BINARY_NAME/bin/"
