@@ -2,15 +2,14 @@
 //! durable delivery status; unknown disposition never releases reserved inputs.
 use super::*;
 pub(super) fn reconcile(store: &Store, chain: &Chain) -> Result<()> {
-    let fifty: std::collections::BTreeSet<_> = store
-        .fifty_transactions()?
-        .into_iter()
-        .filter_map(|r| r["txid"].as_str().map(str::to_owned))
-        .collect();
-    for row in store.wallet_transactions(Some(&["submitted"]))? {
+    let cursor = store.meta("operator_reconcile_after")?;
+    let rows = store.operator_pending_page(cursor.as_deref(), 1)?;
+    let mut after = None;
+    for row in rows {
         let id = text(&row["txid"])?;
+        after = Some(id.to_owned());
         let payload = &row["payload"];
-        if fifty.contains(id) || crate::wallet::operator::legacy_financial_payload(payload) {
+        if crate::wallet::operator::legacy_financial_payload(payload) {
             continue;
         }
         let result = (|| -> Result<()> {
@@ -34,6 +33,9 @@ pub(super) fn reconcile(store: &Store, chain: &Chain) -> Result<()> {
         if result.is_err() {
             crate::logging::event("operator_submission_unresolved");
         }
+    }
+    if let Some(after) = after {
+        store.set_meta("operator_reconcile_after", &after)?;
     }
     Ok(())
 }

@@ -1,8 +1,16 @@
 use super::*;
+use super::{builder::request, view::public_cell};
 use kaspa_consensus_core::tx::{TransactionOutpoint, UtxoEntry};
 use secp256k1::Keypair;
 fn cell(point: TransactionOutpoint, u: &UtxoEntry) -> Value {
-    json!({"outpoint":{"transactionId":point.transaction_id.to_string(),"index":point.index},"utxoEntry":{"amount":u.amount.to_string(),"scriptPublicKey":{"version":u.script_public_key.version(),"scriptPublicKey":hex::encode(u.script_public_key.script())},"blockDaaScore":u.block_daa_score.to_string(),"isCoinbase":u.is_coinbase,"covenantId":u.covenant_id.map(|c|c.to_string())}})
+    json!({"outpoint":{"transactionId":point.transaction_id.to_string(),
+"index":point.index},
+"utxoEntry":{"amount":u.amount.to_string(),
+"scriptPublicKey":{"version":u.script_public_key.version(),
+"scriptPublicKey":hex::encode(u.script_public_key.script())},
+"blockDaaScore":u.block_daa_score.to_string(),
+"isCoinbase":u.is_coinbase,
+"covenantId":u.covenant_id.map(|c|c.to_string())}})
 }
 fn create(amount: i64) -> Result<(Value, Keypair)> {
     let k = Keypair::from_seckey_slice(SECP256K1, &[37; 32])?;
@@ -19,14 +27,28 @@ fn create(amount: i64) -> Result<(Value, Keypair)> {
     );
     let fund = UtxoEntry::new(200 * KAS, p2pk(&pk), 400_000_000, false, None);
     let manifest = crate::fifty_manifest::make_manifest(
-        &json!({"name":"native wallet bridge fixture","query_at":1800000000,"sources":[{"url":"https://api.example.com/data","profile":"get-json/1","select":{"kind":"pointer","path":"/price"},"as":"json","stamp":null}]}),
+        &json!({"name":"native wallet bridge fixture",
+"query_at":1800000000,
+"sources":[{"url":"https://api.example.com/data",
+"profile":"get-json/1",
+"select":{"kind":"pointer",
+"path":"/price"},
+"as":"json",
+"stamp":null}]}),
         &hex::encode(pk),
         &"33".repeat(32),
     )?;
     let mut token = cell(TransactionOutpoint::new([2; 32].into(), 0), &token);
     token["amount_raw"] = json!(amount.to_string());
     Ok((
-        json!({"operation":"fifty-prepare-create","public_key":hex::encode(pk),"manifest":manifest,"token_utxos":[token],"funding_utxos":[cell(TransactionOutpoint::new([3;32].into(),0),&fund)],"fee_rate":"1"}),
+        json!({"operation":"fifty-prepare-create",
+"public_key":hex::encode(pk),
+"manifest":manifest,
+"token_utxos":[token],
+"funding_utxos":[cell(TransactionOutpoint::new([3;32].into(),
+0),
+&fund)],
+"fee_rate":"1"}),
         k,
     ))
 }
@@ -185,7 +207,17 @@ fn wallet_bridge_finalizes_unactivated_job_atomically() -> Result<()> {
         false,
         None,
     );
-    let refund = json!({"operation":"fifty-prepare-finalize","public_key":create_request["public_key"],"manifest":create_request["manifest"],"head":{"native_cells":{"job":cells[0],"pledge":cells[1],"token":cells[2]},"job_origin":native.funding.outpoint},"funding_utxos":[cell(TransactionOutpoint::new([8;32].into(),0),&fund)],"fee_rate":"1"});
+    let refund = json!({"operation":"fifty-prepare-finalize",
+"public_key":create_request["public_key"],
+"manifest":create_request["manifest"],
+"head":{"native_cells":{"job":cells[0],
+"pledge":cells[1],
+"token":cells[2]},
+"job_origin":native.funding.outpoint},
+"funding_utxos":[cell(TransactionOutpoint::new([8;32].into(),
+0),
+&fund)],
+"fee_rate":"1"});
     let prepared = run(&refund)?;
     let signed = sign(&refund, &k)?;
     let result = run(
@@ -373,7 +405,13 @@ fn new_wallet_job_returns_full_terminal_anchor() -> Result<()> {
             }
         }
     }
-    let row = json!({"status":"closed","anchor":"33".repeat(32),"record":{"manifest":r["manifest"],"job":job,"job_origin":native.funding.outpoint,"anchor_spent":{"anchor":"33".repeat(32),"txid":refund["transaction_id"]}}});
+    let row = json!({"status":"closed",
+"anchor":"33".repeat(32),
+"record":{"manifest":r["manifest"],
+"job":job,
+"job_origin":native.funding.outpoint,
+"anchor_spent":{"anchor":"33".repeat(32),
+"txid":refund["transaction_id"]}}});
     let chain = crate::chain::Chain::new(
         std::sync::Arc::new(ReclaimedRpc),
         std::path::Path::new("unused"),

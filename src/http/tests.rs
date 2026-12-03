@@ -27,7 +27,29 @@ impl Transport for Fixture {
     }
 }
 fn manifest() -> Value {
-    crate::job_builder::make_manifest(&json!({"name":"HTTP security fixture","query_at":1800000000u64,"sources":[{"url":"https://api.example.com/data","profile":"get-json/1","select":{"kind":"pointer","path":"/price"},"as":"json","stamp":null,"limit":4096}]}),"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",1800000000,&"22".repeat(32)).unwrap()
+    crate::job_builder::make_manifest(
+        &json!({
+        "name":"HTTP security fixture",
+        "query_at":1800000000u64,
+        "sources":[
+        {
+        "url":"https://api.example.com/data",
+        "profile":"get-json/1",
+        "select":{
+        "kind":"pointer",
+        "path":"/price"
+        },
+        "as":"json",
+        "stamp":null,
+        "limit":4096
+        }
+        ]
+        }),
+        "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+        1800000000,
+        &"22".repeat(32),
+    )
+    .unwrap()
 }
 fn fixture(bytes: Vec<u8>, encoding: &str, failures: usize) -> Arc<Fixture> {
     Arc::new(Fixture {
@@ -99,7 +121,22 @@ fn gzip_json_preserves_selected_token_without_exposing_response_body() {
 #[test]
 fn retries_and_job_authorization_are_bounded() {
     let f = fixture(br#"{"price":"1"}"#.to_vec(), "identity", 1);
-    let worker = HttpWorker::with_transport(json!({"secret":{"value":"do-not-disclose","hosts":["api.example.com"],"job_hashes":[],"public_response":true}}), f.clone()).unwrap();
+    let worker = HttpWorker::with_transport(
+        json!({
+        "secret":{
+        "value":"do-not-disclose",
+        "hosts":[
+        "api.example.com"
+        ],
+        "job_hashes":[
+
+        ],
+        "public_response":true
+        }
+        }),
+        f.clone(),
+    )
+    .unwrap();
     let mut job = manifest();
     job["sources"][0]["tries"] = json!(2);
     assert!(worker.collect(&job, 0, Some(1800000000)).is_ok());
@@ -402,7 +439,26 @@ fn authorized_header_query_and_cookie_credentials_stay_out_of_observations() {
         {"ref":"secret","in":"cookie","name":"session"}
     ]);
     let hash = hex::encode(Sha256::digest(crate::protocol::canonical(&job).unwrap()));
-    let worker = HttpWorker::with_transport(json!({"secret":{"value":"account:private-secret","hosts":["api.example.com"],"job_hashes":[hash],"public_response":true}}), fixture(br#"{"price":"1.2300","private":"exclude me"}"#.to_vec(), "identity", 0)).unwrap();
+    let worker = HttpWorker::with_transport(
+        json!({
+        "secret":{
+        "value":"account:private-secret",
+        "hosts":[
+        "api.example.com"
+        ],
+        "job_hashes":[
+        hash
+        ],
+        "public_response":true
+        }
+        }),
+        fixture(
+            br#"{"price":"1.2300","private":"exclude me"}"#.to_vec(),
+            "identity",
+            0,
+        ),
+    )
+    .unwrap();
     let request = worker.prepare(&job["sources"][0]).unwrap();
     assert_eq!(request.method, "POST");
     assert_eq!(request.body.unwrap(), br#"{"request":"price"}"#);
@@ -429,7 +485,22 @@ fn authorized_header_query_and_cookie_credentials_stay_out_of_observations() {
 
 #[test]
 fn fifty_random_selection_preserves_a_complete_source_token() -> anyhow::Result<()> {
-    let mut settings = json!({"name":"Fifty source choice","query_at":1800000000,"sources":[{"url":"https://api.example.com/data","profile":"get-json/1","select":{"kind":"pointer","path":"/price"},"as":"json","stamp":null}]});
+    let mut settings = json!({
+    "name":"Fifty source choice",
+    "query_at":1800000000,
+    "sources":[
+    {
+    "url":"https://api.example.com/data",
+    "profile":"get-json/1",
+    "select":{
+    "kind":"pointer",
+    "path":"/price"
+    },
+    "as":"json",
+    "stamp":null
+    }
+    ]
+    });
     for i in 1..3 {
         let mut source = settings["sources"][0].clone();
         source["url"] = json!(format!("https://api.example.com/{i}"));

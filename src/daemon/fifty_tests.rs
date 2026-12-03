@@ -74,7 +74,24 @@ impl Node {
         let previous = ledger.order.last().cloned().unwrap_or(hash(19));
         let mut wire = crate::wallet::native::rpc(tx);
         wire["verboseData"] = json!({"transactionId":tx.id().to_string(),"hash":tx.id().to_string(),"computeMass":0,"blockHash":anchor,"blockTime":now()*1000});
-        ledger.blocks.insert(anchor.clone(),json!({"verboseData":{"hash":anchor,"selectedParentHash":previous,"isChainBlock":true},"header":{"timestamp":now()*1000,"blueScore":daa,"daaScore":daa},"transactions":[wire]}));
+        ledger.blocks.insert(
+            anchor.clone(),
+            json!({
+            "verboseData":{
+            "hash":anchor,
+            "selectedParentHash":previous,
+            "isChainBlock":true
+            },
+            "header":{
+            "timestamp":now()*1000,
+            "blueScore":daa,
+            "daaScore":daa
+            },
+            "transactions":[
+            wire
+            ]
+            }),
+        );
         ledger.order.push(anchor);
         Ok(())
     }
@@ -109,11 +126,36 @@ impl Rpc for Node {
                     .position(|a| p["startHash"] == *a)
                     .context("unknown cursor")?;
                 let added = &ledger.order[start + 1..];
-                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":added,"acceptedTransactionIds":added.iter().map(|a|json!({"acceptingBlockHash":a,"acceptedTransactionIds":ledger.blocks[a]["transactions"].as_array().unwrap().iter().map(|tx|tx["verboseData"]["transactionId"].clone()).collect::<Vec<_>>()})).collect::<Vec<_>>()})
+                json!({
+                "removedChainBlockHashes":[
+
+                ],
+                "addedChainBlockHashes":added,
+                "acceptedTransactionIds":added.iter().map(|a|json!({
+                "acceptingBlockHash":a,
+                "acceptedTransactionIds":ledger.blocks[
+                a
+                ][
+                "transactions"
+                ].as_array().unwrap().iter().map(|tx|tx[
+                "verboseData"
+                ][
+                "transactionId"
+                ].clone()).collect::<Vec<_>>()
+                })).collect::<Vec<_>>()
+                })
             }
             "getUtxosByAddresses" => {
                 let wanted = p["addresses"].as_array().context("addresses")?;
-                json!({"entries":ledger.entries.iter().filter(|row|hex::decode(row["utxoEntry"]["scriptPublicKey"]["scriptPublicKey"].as_str().unwrap_or("")).ok().and_then(|s|address(&s).ok()).is_some_and(|a|wanted.iter().any(|v|v==&a))).cloned().collect::<Vec<_>>()})
+                json!({
+                "entries":ledger.entries.iter().filter(|row|hex::decode(row[
+                "utxoEntry"
+                ][
+                "scriptPublicKey"
+                ][
+                "scriptPublicKey"
+                ].as_str().unwrap_or("")).ok().and_then(|s|address(&s).ok()).is_some_and(|a|wanted.iter().any(|v|v==&a))).cloned().collect::<Vec<_>>()
+                })
             }
             "getMempoolEntry" => anyhow::bail!("fixture unknown mempool disposition"),
             "getFeeEstimate" => json!({"estimate":{"priorityBucket":{"feerate":1}}}),
@@ -141,6 +183,8 @@ impl Rpc for Node {
 }
 fn executor(config: &Config, node: Arc<Node>, api: Arc<Api>) -> Result<Executor> {
     Ok(Executor {
+        collections: executor::collection::Collections::new(config.workers),
+        chain_healthy: Arc::new(AtomicBool::new(true)),
         store: Store::open(&config.database, None)?,
         chain: Chain::new(node, &config.compiler),
         config: config.clone(),
@@ -149,13 +193,25 @@ fn executor(config: &Config, node: Arc<Node>, api: Arc<Api>) -> Result<Executor>
         http: HttpWorker::with_transport(json!({}), api)?,
         token: Cancellation::default(),
         after: None,
+        attempting: None,
+        pending_after: None,
         cooldown: BTreeMap::new(),
     })
 }
 fn scan(e: &mut Executor) -> Result<()> {
     let scan = e.chain.scan_events(e.store.get_cursor()?.as_deref())?;
     let updates = e.chain.fifty_updates(&e.store, &scan.events)?;
-    e.store.apply_scan(&json!({"cursor":scan.cursor,"fifty_updates":updates,"fifty_events":scan.events,"accepted_txids":scan.events.iter().map(|e|e["txid"].clone()).collect::<Vec<_>>(),"scan_anchors":scan.anchors,"scan_anchor_details":scan.details,"now":now()}))
+    e.store.apply_scan(&json!({
+    "cursor":scan.cursor,
+    "fifty_updates":updates,
+    "fifty_events":scan.events,
+    "accepted_txids":scan.events.iter().map(|e|e[
+    "txid"
+    ].clone()).collect::<Vec<_>>(),
+    "scan_anchors":scan.anchors,
+    "scan_anchor_details":scan.details,
+    "now":now()
+    }))
 }
 fn sign(prepared: crate::fifty::PreparedTransaction, wallet: &Path) -> Result<Transaction> {
     let key = crate::wallet::native::load_key(wallet)?;
@@ -190,13 +246,63 @@ fn accepted_v5_executor_preserves_choice_across_restart_reorg_and_competing_rewa
     executor_profile()
 }
 fn executor_profile() -> Result<()> {
+    executor_profile_with(None)
+}
+type PreparedHook =
+    fn(&mut Executor, &Arc<Node>, &Arc<Api>, &crate::fifty::GenesisRequest) -> Result<()>;
+fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
     let registration = "stake-v5-register";
     let tmp = tempfile::tempdir()?;
     let wallet = Wallet::new(&tmp.path().join("wallet.json"));
     let identity = wallet.init()?;
     let key = text(&identity["node_key"])?;
     let token = token_program(crate::stake_v5::TIER_ATOMS, &hex::decode(key)?, 0)?;
-    let registered=wallet.call(registration,json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":key,"amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),"token_utxos":[{"amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),"outpoint":{"transactionId":hash(70),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(71),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
+    let registered = wallet.call(
+        registration,
+        json!({
+        "network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),
+        "node_key":key,
+        "amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),
+        "token_utxos":[
+        {
+        "amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),
+        "outpoint":{
+        "transactionId":hash(70),
+        "index":0
+        },
+        "utxoEntry":{
+        "amount":"100000000",
+        "scriptPublicKey":{
+        "version":0,
+        "scriptPublicKey":hex::encode(spk(&token))
+        },
+        "blockDaaScore":"80",
+        "isCoinbase":false,
+        "covenantId":TOKEN_ID
+        }
+        }
+        ],
+        "funding_utxos":[
+        {
+        "outpoint":{
+        "transactionId":hash(71),
+        "index":0
+        },
+        "utxoEntry":{
+        "amount":"1000000000",
+        "scriptPublicKey":{
+        "version":0,
+        "scriptPublicKey":format!("20{key}ac")
+        },
+        "blockDaaScore":"80",
+        "isCoinbase":false
+        }
+        }
+        ],
+        "fee_rate_milli":"1000",
+        "max_fee_sompi":"100000000"
+        }),
+    )?;
     let mut stake = registered["stake_state"].clone();
     for name in ["gate", "token"] {
         stake[name]["utxoEntry"]["blockDaaScore"] = json!("100");
@@ -212,7 +318,21 @@ fn executor_profile() -> Result<()> {
             entries: genesis_entries,
             blocks: BTreeMap::from([(
                 hash(19),
-                json!({"verboseData":{"hash":hash(19),"selectedParentHash":hash(18),"isChainBlock":true},"header":{"timestamp":now()*1000,"blueScore":999999,"daaScore":999999},"transactions":[]}),
+                json!({
+                "verboseData":{
+                "hash":hash(19),
+                "selectedParentHash":hash(18),
+                "isChainBlock":true
+                },
+                "header":{
+                "timestamp":now()*1000,
+                "blueScore":999999,
+                "daaScore":999999
+                },
+                "transactions":[
+
+                ]
+                }),
             )]),
             order: vec![hash(19)],
             sent: vec![],
@@ -222,7 +342,23 @@ fn executor_profile() -> Result<()> {
     let adapter = crate::fifty_v2::embedded()?;
     let query_at = now() - 60;
     let mut manifest = crate::fifty_manifest::make_manifest(
-        &json!({"name":"Runtime price","query_at":query_at,"sources":[{"url":"https://api.example.com/price","profile":"get-json/1","select":{"kind":"pointer","path":"/price"},"as":"json","stamp":null,"limit":4096}]}),
+        &json!({
+        "name":"Runtime price",
+        "query_at":query_at,
+        "sources":[
+        {
+        "url":"https://api.example.com/price",
+        "profile":"get-json/1",
+        "select":{
+        "kind":"pointer",
+        "path":"/price"
+        },
+        "as":"json",
+        "stamp":null,
+        "limit":4096
+        }
+        ]
+        }),
         key,
         &hash(21),
     )?;
@@ -276,6 +412,9 @@ fn executor_profile() -> Result<()> {
     e.step().context("activation preparation")?;
     assert_eq!(e.store.fifty_transactions()?[0]["status"], "prepared");
     assert!(node.ledger.lock().unwrap().sent.is_empty());
+    if let Some(hook) = hook {
+        return hook(&mut e, &node, &api, &g);
+    }
     let original_activation = e.store.fifty_transactions()?[0]["payload"]["transaction"].clone();
     let activation_reservations = e.store.reserved_inputs()?;
     let genesis_points: Vec<_> = (0..3)
@@ -317,13 +456,22 @@ fn executor_profile() -> Result<()> {
     );
     node.accept_last(1_000_011)?;
     scan(&mut e)?;
-    e.step().context("receipt preparation and collection")?;
+    e.step().context("parallel collection dispatch")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while e.store.fifty_observation(&id, key)?.is_none() {
+        ensure!(Instant::now() < deadline, "collection fixture timed out");
+        thread::sleep(Duration::from_millis(5));
+        e.flush_collections()?;
+    }
+    e.step()
+        .context("receipt preparation from frozen collection")?;
     assert_eq!(*api.0.lock().unwrap(), 1);
     let choice = e.store.fifty_observation(&id, key)?.unwrap();
     drop(e);
     let mut e = executor(&config, node.clone(), api.clone())?;
     node.ledger.lock().unwrap().ambiguous = true;
-    assert!(e.step().is_err());
+    e.step()
+        .context("ambiguous receipt remains deferred and reserved")?;
     let frozen = node.ledger.lock().unwrap().sent.last().unwrap().clone();
     drop(e);
     let mut e = executor(&config, node.clone(), api.clone())?;
@@ -384,7 +532,52 @@ fn executor_profile() -> Result<()> {
     let other_identity = other.init()?;
     let other_key = text(&other_identity["node_key"])?;
     let other_token = token_program(crate::stake_v5::TIER_ATOMS, &hex::decode(other_key)?, 0)?;
-    let other_registered=other.call(registration,json!({"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":other_key,"amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),"token_utxos":[{"amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),"outpoint":{"transactionId":hash(80),"index":0},"utxoEntry":{"amount":"100000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(spk(&other_token))},"blockDaaScore":"80","isCoinbase":false,"covenantId":TOKEN_ID}}],"funding_utxos":[{"outpoint":{"transactionId":hash(81),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{other_key}ac")},"blockDaaScore":"80","isCoinbase":false}}],"fee_rate_milli":"1000","max_fee_sompi":"100000000"}))?;
+    let other_registered = other.call(
+        registration,
+        json!({
+        "network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),
+        "node_key":other_key,
+        "amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),
+        "token_utxos":[
+        {
+        "amount_raw":crate::stake_v5::TIER_ATOMS.to_string(),
+        "outpoint":{
+        "transactionId":hash(80),
+        "index":0
+        },
+        "utxoEntry":{
+        "amount":"100000000",
+        "scriptPublicKey":{
+        "version":0,
+        "scriptPublicKey":hex::encode(spk(&other_token))
+        },
+        "blockDaaScore":"80",
+        "isCoinbase":false,
+        "covenantId":TOKEN_ID
+        }
+        }
+        ],
+        "funding_utxos":[
+        {
+        "outpoint":{
+        "transactionId":hash(81),
+        "index":0
+        },
+        "utxoEntry":{
+        "amount":"1000000000",
+        "scriptPublicKey":{
+        "version":0,
+        "scriptPublicKey":format!("20{other_key}ac")
+        },
+        "blockDaaScore":"80",
+        "isCoinbase":false
+        }
+        }
+        ],
+        "fee_rate_milli":"1000",
+        "max_fee_sompi":"100000000"
+        }),
+    )?;
     let mut other_stake = other_registered["stake_state"].clone();
     for name in ["gate", "token"] {
         other_stake[name]["utxoEntry"]["blockDaaScore"] = json!("100");
@@ -544,3 +737,9 @@ fn executor_profile() -> Result<()> {
     assert_eq!(receipt_balance["receipt_carrier_sompi"], "50000000");
     Ok(())
 }
+
+#[path = "fifty_runtime_tests.rs"]
+mod runtime_tests;
+
+#[path = "fifty_collection_tests.rs"]
+mod collection_tests;

@@ -1,8 +1,7 @@
 [Unit]
 Description=Oracle Node 2.0 Rust worker
 After=network-online.target oracle-node2-kaspad.service oracle-node2-signer.service
-Requires=oracle-node2-signer.service
-Wants=network-online.target
+Wants=network-online.target oracle-node2-signer.service
 ConditionPathExists=/etc/oracle-node2/config.json
 ConditionPathExists=/var/lib/oracle-node2/wallet.json
 ConditionPathExists=/etc/oracle-node2/wallet-ready

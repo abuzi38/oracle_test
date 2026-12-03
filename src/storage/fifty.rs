@@ -6,14 +6,12 @@ impl Store {
     pub fn fifty_payload_supported(&self, payload: &Value) -> bool {
         crate::wallet::operator::fifty_payload_supported(payload)
     }
-
     pub fn read_fifty_head(path: &Path, id: &str) -> Result<Option<Value>> {
         crate::config::hex32(&json!(id))?;
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(10))?;
         super::fifty_archive::lookup(&db, id)
     }
-
     pub fn fifty_head(&self, id: &str) -> Result<Option<Value>> {
         self.fifty_job(id)
     }
@@ -31,10 +29,18 @@ impl Store {
         crate::config::hex32(&json!(id))?;
         super::fifty_archive::lookup(&self.db, id)
     }
-
     pub(super) fn apply_fifty_updates(&self, updates: &[Value]) -> Result<()> {
         for update in updates {
             let id = crate::config::hex32(&update["job_id"])?;
+            let retired: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fifty_job_rejections WHERE job_id=?1) \
+                 AND NOT EXISTS(SELECT 1 FROM fifty_heads WHERE job_id=?1)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if retired {
+                continue;
+            }
             let anchor = crate::config::hex32(&update["anchor"])?;
             let status = field(update, "status")?;
             ensure!(
@@ -55,24 +61,34 @@ impl Store {
             } else {
                 None
             };
-            let count: i64 = self
-                .db
-                .query_row("SELECT count(*) FROM fifty_events", [], |r| r.get(0))?;
+            let count: i64 = if self.limits["max_reports"] == i64::MAX {
+                0
+            } else {
+                self.db
+                    .query_row("SELECT count(*) FROM fifty_events", [], |r| r.get(0))?
+            };
             ensure!(
                 count + 1 + i64::from(baseline.is_some()) <= self.limits["max_reports"],
                 "Fifty journal capacity reached; cursor retained; increase storage.max_reports or inspect retained reorg and financial evidence"
             );
-            let head_count: i64 = self.db.query_row(
-                "SELECT count(*) FROM fifty_heads WHERE status!='closed'",
-                [],
-                |r| r.get(0),
-            )?;
-            ensure!(
-                status == "closed"
-                    || head_count < self.limits["max_jobs"]
-                    || self.fifty_job(id)?.is_some_and(|r| r["status"] != "closed"),
-                "Fifty active job capacity reached; cursor retained; increase storage.max_jobs or resolve active jobs"
-            );
+            if status != "closed" && self.limits["max_jobs"] != i64::MAX {
+                let already_active: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fifty_heads WHERE job_id=? AND status!='closed')",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if !already_active {
+                    let count: i64 = self.db.query_row(
+                        "SELECT count(*) FROM fifty_heads WHERE status!='closed'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(
+                        count < self.limits["max_jobs"],
+                        "Fifty active job capacity reached; cursor retained; increase storage.max_jobs or resolve active jobs"
+                    );
+                }
+            }
             // If an archived terminal head is inspected, preserve its baseline
             // until the new acceptance suffix leaves the recovery window.
             if let Some(old) = baseline {
@@ -93,7 +109,11 @@ impl Store {
     }
     pub(super) fn prune_fifty_history(&self) -> Result<()> {
         self.db.execute("DELETE FROM fifty_cells WHERE spent_anchor IS NOT NULL AND spent_anchor NOT IN(SELECT anchor FROM scan_history)",[])?;
-        self.db.execute("DELETE FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) AND sequence NOT IN(SELECT max(sequence) FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) GROUP BY job_id)",[])?;
+        self.db.execute(concat!(
+"DELETE FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) AND sequence NOT IN(SELECT ",
+"max(sequence) FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) GROUP BY job_id)"
+),[])?;
+        self.prune_rejected_fifty()?;
         self.archive_closed_fifty()?;
         Ok(())
     }
@@ -106,7 +126,10 @@ impl Store {
                 .execute("DELETE FROM fifty_conflicts WHERE anchor=?", [anchor])?;
             for conflict in conflicts {
                 let txid = field(&conflict, "txid")?;
-                self.db.execute("UPDATE wallet_transactions SET status='submitted' WHERE txid=? AND status='expired' AND NOT EXISTS(SELECT 1 FROM fifty_conflicts f WHERE f.txid=wallet_transactions.txid)",[txid])?;
+                self.db.execute(concat!(
+"UPDATE wallet_transactions SET status='submitted' WHERE txid=? AND status='expired' AND NOT EXISTS(SELECT 1 ",
+"FROM fifty_conflicts f WHERE f.txid=wallet_transactions.txid)"
+),[txid])?;
             }
             self.db
                 .execute("DELETE FROM fifty_cells WHERE anchor=?", [anchor])?;
@@ -162,11 +185,19 @@ impl Store {
             "Fifty observation exceeds capacity"
         );
         self.write(|| {
-            let job = self.fifty_job(id)?.context("unknown Fifty job")?;
-            ensure!(job["status"] == "ready", "Fifty job head is not proven");
-            let count: i64 =
+            self.fifty_job(id)?.context("unknown Fifty job")?;
+            ensure!(
+                self.fifty_job_rejection(id, node)?.is_none(),
+                "job source collection is terminal"
+            );
+            // A completed observation may outlive its accepted head during a
+            // reorg. Freezing it authorizes no spend; signing still checks ready.
+            let count: i64 = if self.limits["max_reports"] == i64::MAX {
+                0
+            } else {
                 self.db
-                    .query_row("SELECT count(*) FROM fifty_observations", [], |r| r.get(0))?;
+                    .query_row("SELECT count(*) FROM fifty_observations", [], |r| r.get(0))?
+            };
             ensure!(
                 count < self.limits["max_reports"] || self.fifty_observation(id, node)?.is_some(),
                 "Fifty observation capacity reached"
@@ -224,11 +255,9 @@ impl Store {
                 if old["txid"] == txid {
                     return Ok(false);
                 }
-                let rows = self.wallet_transactions(None)?;
+                let prior = self.wallet_transaction(field(&old, "txid")?)?;
                 ensure!(
-                    !rows
-                        .iter()
-                        .any(|r| r["txid"] == old["txid"] && r["status"] != "expired"),
+                    !prior.is_some_and(|row| row["status"] != "expired"),
                     "previous admission remains reserved until accepted competitor proof"
                 );
             }
@@ -290,7 +319,26 @@ impl Store {
         })
     }
     pub fn fifty_transactions(&self) -> Result<Vec<Value>> {
-        let mut rows=self.rows("SELECT w.*,coalesce((SELECT f.job_id FROM fifty_receipts f WHERE f.txid=w.txid),(SELECT f.job_id FROM fifty_admissions f WHERE f.txid=w.txid)) AS job_id FROM wallet_transactions w WHERE EXISTS(SELECT 1 FROM fifty_receipts a WHERE a.txid=w.txid) OR EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid) ORDER BY w.txid",[])?;
+        self.fifty_transaction_rows(false)
+    }
+    pub fn fifty_pending_transactions(&self) -> Result<Vec<Value>> {
+        self.fifty_transaction_rows(true)
+    }
+    fn fifty_transaction_rows(&self, pending: bool) -> Result<Vec<Value>> {
+        let status = if pending {
+            "w.status IN ('prepared','submitted') AND "
+        } else {
+            ""
+        };
+        let mut rows = self.rows(
+            &format!(
+                "SELECT w.*, coalesce(r.job_id,a.job_id) AS job_id FROM wallet_transactions w \
+             LEFT JOIN fifty_receipts r ON r.txid=w.txid \
+             LEFT JOIN fifty_admissions a ON a.txid=w.txid \
+             WHERE {status}(r.txid IS NOT NULL OR a.txid IS NOT NULL) ORDER BY w.txid"
+            ),
+            [],
+        )?;
         for row in &mut rows {
             row["payload"] = serde_json::from_str(field(row, "payload")?)?;
         }
@@ -306,21 +354,19 @@ impl Store {
             .collect()
     }
     pub(super) fn apply_fifty_cells(&self, events: &[Value]) -> Result<()> {
-        let transactions = self.fifty_transactions()?;
-        let has_cells: bool =
-            self.db
-                .query_row("SELECT EXISTS(SELECT 1 FROM fifty_cells)", [], |r| r.get(0))?;
-        if transactions.is_empty() && !has_cells {
+        if events.is_empty() {
             return Ok(());
         }
-        let pending: Vec<_> = transactions
-            .iter()
-            .filter(|r| r["status"] == "prepared" || r["status"] == "submitted")
-            .collect();
-        let payloads: BTreeMap<_, _> = transactions
-            .iter()
-            .map(|r| Ok((field(r, "txid")?.to_owned(), r["payload"].clone())))
-            .collect::<Result<_>>()?;
+        let relevant: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fifty_cells) OR \
+             EXISTS(SELECT 1 FROM fifty_receipts) OR EXISTS(SELECT 1 FROM fifty_admissions)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !relevant {
+            return Ok(());
+        }
+        let pending = self.fifty_pending_transactions()?;
         for event in events {
             let txid = crate::config::hex32(&event["txid"])?;
             let anchor = crate::config::hex32(&event["accepting_block"])?;
@@ -356,9 +402,22 @@ impl Store {
                     params![anchor, t, i],
                 )?;
             }
-            let Some(payload) = payloads.get(txid) else {
+            // Match accepted IDs directly, including confirmed/expired intents
+            // replayed after a reorg, without decoding unrelated history.
+            let raw: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT payload FROM wallet_transactions w WHERE w.txid=?1 AND \
+                 (EXISTS(SELECT 1 FROM fifty_receipts WHERE txid=?1) OR \
+                  EXISTS(SELECT 1 FROM fifty_admissions WHERE txid=?1))",
+                    [txid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
                 continue;
             };
+            let payload: Value = serde_json::from_str(&raw)?;
             if payload["next_states"].is_null() {
                 continue;
             }
@@ -373,11 +432,18 @@ impl Store {
                     continue;
                 }
                 let raw = canonical(&serde_json::to_value(cell)?)?;
-                let count: i64 =
+                let count: i64 = if self.limits["max_wallet_cells"] == i64::MAX {
+                    0
+                } else {
                     self.db
-                        .query_row("SELECT count(*) FROM fifty_cells", [], |r| r.get(0))?;
+                        .query_row("SELECT count(*) FROM fifty_cells", [], |r| r.get(0))?
+                };
                 ensure!(
-                    count < self.limits["max_wallet_cells"],
+                    count < self.limits["max_wallet_cells"]
+                        || self.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM fifty_cells WHERE txid=? AND output_index=?)",
+                            params![txid, index], |row| row.get::<_, bool>(0),
+                        )?,
                     "Fifty cell archive capacity reached"
                 );
                 self.db.execute(
@@ -387,7 +453,6 @@ impl Store {
             }
         }
         // Spend history outside the retained reorganization suffix is final.
-
         Ok(())
     }
     pub fn fifty_admissions(&self) -> Result<Vec<Value>> {
@@ -395,90 +460,5 @@ impl Store {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn ready(store: &Store, head: &str, anchor: &str) -> Result<()> {
-        store.apply_fifty_updates(&[json!({"job_id":"11".repeat(32),"anchor":anchor,"status":"ready","record":{"job":{"outpoint":{"transactionId":head,"index":0}}}})])
-    }
-    #[test]
-    fn frozen_choice_and_reorg() -> Result<()> {
-        let s = Store::open(Path::new(":memory:"), None)?;
-        let id = "11".repeat(32);
-        let key = "22".repeat(32);
-        let first = "33".repeat(32);
-        let second = "44".repeat(32);
-        ready(&s, &first, &first)?;
-        let original = json!({"selected_source_index":0,"selected_value":"42"});
-        assert_eq!(s.save_fifty_observation(&id, &key, &original)?, original);
-        assert_eq!(
-            s.save_fifty_observation(&id, &key, &json!({"selected_source_index":1}))?,
-            original
-        );
-        ready(&s, &second, &second)?;
-        s.rewind_fifty(&[second])?;
-        assert_eq!(
-            s.fifty_job(&id)?.unwrap()["record"]["job"]["outpoint"]["transactionId"],
-            first
-        );
-        s.rewind_fifty(&[first])?;
-        assert_eq!(s.fifty_job(&id)?.unwrap()["status"], "unknown");
-        assert_eq!(s.fifty_observation(&id, &key)?, Some(original));
-        Ok(())
-    }
-    #[test]
-    fn accepted_competitor_releases_only_until_its_reorg() -> Result<()> {
-        let s = Store::open(Path::new(":memory:"), None)?;
-        let id = "11".repeat(32);
-        let node = "22".repeat(32);
-        let head = "33".repeat(32);
-        ready(&s, &head, &head)?;
-        s.save_fifty_observation(&id, &node, &json!({"selected_value":"42"}))?;
-        let point = json!({"transactionId":head,"index":0});
-        let signed = json!({"txid":"44".repeat(32),"inputs":[point]});
-        s.prepare_fifty_admission(&id, &node, &point, &signed)?;
-        assert_eq!(s.reserved_inputs()?.len(), 1);
-        // Missing RPC or mempool evidence never calls this accepted-only path.
-        let competitor = json!({"txid":"55".repeat(32),"accepting_block":"66".repeat(32),"transaction":{"inputs":[{"previousOutpoint":point}]}});
-        s.apply_fifty_cells(&[competitor])?;
-        assert_eq!(s.fifty_transactions()?[0]["status"], "expired");
-        assert!(s.reserved_inputs()?.is_empty());
-        s.rewind_fifty(&["66".repeat(32)])?;
-        assert_eq!(s.fifty_transactions()?[0]["status"], "submitted");
-        assert_eq!(s.reserved_inputs()?.len(), 1);
-        assert_eq!(
-            s.fifty_observation(&id, &node)?.unwrap()["selected_value"],
-            "42"
-        );
-        Ok(())
-    }
-    #[test]
-    fn head_compare_and_shared_reservation() -> Result<()> {
-        let s = Store::open(Path::new(":memory:"), None)?;
-        let id = "11".repeat(32);
-        let node = "22".repeat(32);
-        let head = "33".repeat(32);
-        ready(&s, &head, &head)?;
-        s.save_fifty_observation(&id, &node, &json!({"selected_value":"42"}))?;
-        let point = json!({"transactionId":head,"index":0});
-        let payload = json!({"txid":"44".repeat(32),"inputs":[point]});
-        assert!(s.prepare_fifty_admission(&id, &node, &point, &payload)?);
-        assert!(!s.prepare_fifty_admission(&id, &node, &point, &payload)?);
-        assert!(
-            s.save_wallet_transaction(
-                &json!({"txid":"55".repeat(32),"inputs":[point]}),
-                "prepared"
-            )
-            .is_err()
-        );
-        assert!(
-            s.prepare_fifty_admission(
-                &id,
-                &node,
-                &json!({"transactionId":"66".repeat(32),"index":0}),
-                &payload
-            )
-            .is_err()
-        );
-        Ok(())
-    }
-}
+#[path = "fifty_tests.rs"]
+mod tests;

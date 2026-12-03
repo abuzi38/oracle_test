@@ -109,7 +109,13 @@ fn wallet(path: &str) -> Result<Keypair> {
 
 fn identity(k: &Keypair) -> Value {
     let pk = k.x_only_public_key().0.serialize();
-    json!({"node_key":hex::encode(pk),"address":kaspa_addresses::Address::new(kaspa_addresses::Prefix::Mainnet,kaspa_addresses::Version::PubKey,&pk).to_string(),"network":"kaspa-mainnet"})
+    json!({
+    "node_key":hex::encode(pk),
+    "address":kaspa_addresses::Address::new(kaspa_addresses::Prefix::Mainnet,
+    kaspa_addresses::Version::PubKey,
+    &pk).to_string(),
+    "network":"kaspa-mainnet"
+    })
 }
 pub(crate) fn entry(v: &Value) -> Result<(TransactionOutpoint, UtxoEntry)> {
     let o = &v["outpoint"];
@@ -203,7 +209,40 @@ fn relay_fee(mass: u64, rate_milli: u64) -> Result<u64> {
 }
 
 pub(crate) fn rpc(tx: &Transaction) -> Value {
-    json!({"version":tx.version,"inputs":tx.inputs.iter().map(|i|json!({"previousOutpoint":{"transactionId":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index},"signatureScript":hex::encode(&i.signature_script),"sequence":i.sequence.to_string(),"sigOpCount":0,"computeBudget":i.compute_commit.compute_budget().unwrap_or_default()})).collect::<Vec<_>>(),"outputs":tx.outputs.iter().map(|o|{let mut v=json!({"amount":o.value.to_string(),"scriptPublicKey":{"version":o.script_public_key.version(),"scriptPublicKey":hex::encode(o.script_public_key.script())}});if let Some(b)=o.covenant{v["covenant"]=json!({"authorizingInput":b.authorizing_input,"covenantId":b.covenant_id.to_string()})}v}).collect::<Vec<_>>(),"lockTime":tx.lock_time.to_string(),"subnetworkId":tx.subnetwork_id.to_string(),"gas":tx.gas.to_string(),"payload":hex::encode(&tx.payload),"mass":tx.storage_mass().to_string()})
+    json!({
+    "version":tx.version,
+    "inputs":tx.inputs.iter().map(|i|json!({
+    "previousOutpoint":{
+    "transactionId":i.previous_outpoint.transaction_id.to_string(),
+    "index":i.previous_outpoint.index
+    },
+    "signatureScript":hex::encode(&i.signature_script),
+    "sequence":i.sequence.to_string(),
+    "sigOpCount":0,
+    "computeBudget":i.compute_commit.compute_budget().unwrap_or_default()
+    })).collect::<Vec<_>>(),
+    "outputs":tx.outputs.iter().map(|o|{
+    let mut v=json!({
+    "amount":o.value.to_string(),
+    "scriptPublicKey":{
+    "version":o.script_public_key.version(),
+    "scriptPublicKey":hex::encode(o.script_public_key.script())
+    }
+    });if let Some(b)=o.covenant{
+    v[
+    "covenant"
+    ]=json!({
+    "authorizingInput":b.authorizing_input,
+    "covenantId":b.covenant_id.to_string()
+    })
+    }v
+    }).collect::<Vec<_>>(),
+    "lockTime":tx.lock_time.to_string(),
+    "subnetworkId":tx.subnetwork_id.to_string(),
+    "gas":tx.gas.to_string(),
+    "payload":hex::encode(&tx.payload),
+    "mass":tx.storage_mass().to_string()
+    })
 }
 /// Revalidate frozen transactions using only their public UTXO proofs.
 /// This does not establish that the UTXOs are still live; RPC proves that separately.
@@ -337,6 +376,8 @@ pub(crate) fn run_with_key(r: &Value, k: &Keypair) -> Result<Value> {
                     .is_some()
                 {
                     Box::new(crate::wallet::InsufficientFunding) as Box<dyn std::error::Error>
+                } else if let Some(quote) = e.downcast_ref::<crate::wallet::FeeCeilingExceeded>() {
+                    Box::new(*quote) as Box<dyn std::error::Error>
                 } else {
                     e.to_string().into()
                 }

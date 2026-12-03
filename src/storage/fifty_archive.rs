@@ -68,9 +68,7 @@ pub(super) fn usage(db: &Connection) -> Result<Value> {
     let limits: Value = limits
         .map(|v| serde_json::from_str(&v))
         .transpose()?
-        .unwrap_or(
-            json!({"max_jobs":256,"max_fifty_archive_bytes":16777216,"max_db_bytes":67108864}),
-        );
+        .unwrap_or(json!({"max_jobs":0,"max_fifty_archive_bytes":0,"max_db_bytes":0}));
     let mut warnings = Vec::new();
     for (resource, used, limit) in [
         ("active_jobs", active, integer(&limits["max_jobs"])?),
@@ -85,23 +83,31 @@ pub(super) fn usage(db: &Connection) -> Result<Value> {
             integer(&limits["max_fifty_archive_bytes"])?,
         ),
     ] {
-        if used > 0 && used >= limit - limit / 10 {
-            warnings.push(json!({"resource":resource,"used":used,"limit":limit,"action":"increase the configured storage budget; never delete financial evidence to bypass capacity"}));
+        if limit > 0 && used > 0 && used >= limit - limit / 10 {
+            warnings.push(json!({
+"resource":resource,
+"used":used,
+"limit":limit,
+"action":"increase the configured storage budget; never delete financial evidence to bypass capacity"
+}));
         }
     }
-    Ok(
-        json!({"active_jobs":active,"hot_closed_jobs":hot_closed,"archived_results":archived,"archive_compressed_bytes":bytes,"database_bytes":database_bytes,"limits":limits,"warnings":warnings}),
-    )
+    Ok(json!({
+    "active_jobs":active,
+    "hot_closed_jobs":hot_closed,
+    "archived_results":archived,
+    "archive_compressed_bytes":bytes,
+    "database_bytes":database_bytes,
+    "limits":limits,
+    "warnings":warnings
+    }))
 }
 
 impl Store {
     /// Archive lookup is indexed by the exact spent head, never by loading every old result.
     pub(crate) fn fifty_heads_for_events(&self, events: &[Value]) -> Result<Vec<Value>> {
-        let mut heads: BTreeMap<String, Value> = self
-            .fifty_jobs()?
-            .into_iter()
-            .map(|r| Ok((field(&r, "job_id")?.to_owned(), r)))
-            .collect::<Result<_>>()?;
+        let mut heads = BTreeMap::new();
+        let mut inputs = BTreeSet::new();
         for event in events {
             for input in event["transaction"]["inputs"]
                 .as_array()
@@ -109,9 +115,23 @@ impl Store {
                 .flatten()
             {
                 let (txid, index) = point(&input["previousOutpoint"])?;
+                if !inputs.insert((txid.clone(), index)) {
+                    continue;
+                }
+                for row in self.rows(
+                    "SELECT job_id,record,status,anchor FROM fifty_heads \
+                     WHERE json_extract(record,'$.job.outpoint.transactionId')=? \
+                     AND json_extract(record,'$.job.outpoint.index')=?",
+                    params![txid, index],
+                )? {
+                    let id = field(&row, "job_id")?.to_owned();
+                    let mut row = row;
+                    row["record"] = serde_json::from_str(field(&row, "record")?)?;
+                    heads.insert(id, row);
+                }
                 let id: Option<String> = self.db.query_row(
                     "SELECT job_id FROM fifty_closed_archive WHERE head_txid=? AND head_index=?",
-                    params![txid,index], |r| r.get(0),
+                    params![txid,index], |r|r.get(0),
                 ).optional()?;
                 if let Some(id) = id
                     && !heads.contains_key(&id)
@@ -130,20 +150,36 @@ impl Store {
         // Both directions of the retained events matter. A recently inspected old
         // result must still rewind to its previous finalized head.
         let candidates = self.rows(
-            "SELECT h.* FROM fifty_heads h WHERE h.status='closed' AND h.anchor IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM scan_history s WHERE s.anchor=h.anchor)
-             AND NOT EXISTS(SELECT 1 FROM fifty_events e JOIN scan_history s ON s.anchor=e.anchor WHERE e.job_id=h.job_id)
-             AND NOT EXISTS(SELECT 1 FROM wallet_transactions w WHERE w.status IN ('prepared','submitted') AND
-               (EXISTS(SELECT 1 FROM fifty_receipts r WHERE r.txid=w.txid AND r.job_id=h.job_id) OR
-                EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid AND a.job_id=h.job_id)))
-             ORDER BY h.job_id", [],
-        )?;
-        let reserved = self.reserved_inputs()?;
-        let mut used: i64 = self.db.query_row(
-            "SELECT coalesce(sum(length(record)),0) FROM fifty_closed_archive",
+            concat!(
+"SELECT h.* FROM fifty_heads h WHERE h.status='closed' AND h.anchor IS NOT NULL
+             AND NOT ",
+"EXISTS(SELECT 1 FROM scan_history s WHERE s.anchor=h.anchor)
+             AND NOT EXISTS(SELECT 1 FROM ",
+"fifty_events e JOIN scan_history s ON s.anchor=e.anchor WHERE e.job_id=h.job_id)
+             AND NOT ",
+"EXISTS(SELECT 1 FROM wallet_transactions w WHERE w.status IN ('prepared','submitted') AND
+               ",
+"(EXISTS(SELECT 1 FROM fifty_receipts r WHERE r.txid=w.txid AND r.job_id=h.job_id) OR
+                ",
+"EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid AND a.job_id=h.job_id)))
+             ORDER BY ",
+"h.job_id"
+),
             [],
-            |r| r.get(0),
         )?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let reserved = self.reserved_inputs()?;
+        let mut used: i64 = if self.limits["max_fifty_archive_bytes"] == i64::MAX {
+            0
+        } else {
+            self.db.query_row(
+                "SELECT coalesce(sum(length(record)),0) FROM fifty_closed_archive",
+                [],
+                |r| r.get(0),
+            )?
+        };
         for head in candidates {
             let id = field(&head, "job_id")?;
             let mut record: Value = serde_json::from_str(field(&head, "record")?)?;
@@ -179,7 +215,11 @@ impl Store {
                 used <= self.limits["max_fifty_archive_bytes"],
                 "Fifty result archive byte capacity reached; cursor retained; increase storage.max_fifty_archive_bytes and max_db_bytes or export verified results before an explicit retention change"
             );
-            self.db.execute("INSERT INTO fifty_closed_archive(job_id,genesis_txid,head_txid,head_index,anchor,record,decoded_bytes) VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET genesis_txid=excluded.genesis_txid,head_txid=excluded.head_txid,head_index=excluded.head_index,anchor=excluded.anchor,record=excluded.record,decoded_bytes=excluded.decoded_bytes",
+            self.db.execute(concat!(
+"INSERT INTO fifty_closed_archive(job_id,genesis_txid,head_txid,head_index,anchor,record,decoded_bytes) ",
+"VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET ",
+"genesis_txid=excluded.genesis_txid,head_txid=excluded.head_txid,head_index=excluded.head_index,anchor=excluded.anchor,record=excluded.record,decoded_bytes=excluded.decoded_bytes"
+),
                 params![id,record["genesis_txid"].as_str(),txid,index,field(&head,"anchor")?,bytes,raw.len() as i64])?;
             self.db
                 .execute("DELETE FROM fifty_events WHERE job_id=?", [id])?;
@@ -190,7 +230,8 @@ impl Store {
             // Signed variants, receipts, outbox rows and input reservations remain
             // separate immutable financial evidence. Frozen observations are above.
         }
-        if used > 0
+        if self.limits["max_fifty_archive_bytes"] != i64::MAX
+            && used > 0
             && used
                 >= self.limits["max_fifty_archive_bytes"]
                     - self.limits["max_fifty_archive_bytes"] / 10
@@ -213,7 +254,18 @@ mod tests {
         json!({"genesis_txid":h(1000),"job":{"outpoint":{"transactionId":h(tx),"index":2}},"median":"42"})
     }
     fn scan(s: &Store, anchor: u64, next: Option<Value>) -> Result<()> {
-        let updates=next.map(|record|json!({"job_id":h(1),"txid":h(anchor+10000),"anchor":h(anchor),"status":"closed","record":record})).into_iter().collect::<Vec<_>>();
+        let updates = next
+            .map(|record| {
+                json!({
+                "job_id":h(1),
+                "txid":h(anchor+10000),
+                "anchor":h(anchor),
+                "status":"closed",
+                "record":record
+                })
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
         s.apply_scan(&json!({"cursor":h(anchor),"scan_anchors":[h(anchor)],"accepted_txids":[h(anchor+10000)],"fifty_updates":updates}))
     }
     #[test]

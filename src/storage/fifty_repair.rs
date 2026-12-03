@@ -66,8 +66,16 @@ impl Store {
         );
         self.write(|| {
             self.current_fifty_attempt(expected)?;
-            let usage:i64=self.db.query_row("SELECT (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM fifty_variants)+(SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM wallet_transactions)+(SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM reports)",[],|r|r.get(0))?;
-            ensure!(usage-canonical(prior)?.len() as i64+raw.len() as i64<=self.limits["max_outbox_bytes"],"fifty_repair_observation_limit");
+            let usage:i64=self.db.query_row(concat!(
+"SELECT (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM fifty_variants)+(SELECT ",
+"coalesce(sum(length(CAST(payload AS BLOB))),0) FROM wallet_transactions)+(SELECT ",
+"coalesce(sum(length(CAST(payload AS BLOB))),0) FROM reports)"
+),[],|r|r.get(0))?;
+            ensure!(
+                usage - canonical(prior)?.len() as i64 + raw.len() as i64
+                    <= self.limits["max_outbox_bytes"],
+                "fifty_repair_observation_limit"
+            );
             self.db.execute(
                 "UPDATE wallet_transactions SET payload=? WHERE txid=?",
                 params![raw, field(prior, "txid")?],
@@ -167,7 +175,11 @@ impl Store {
             let count:i64=self.db.query_row("SELECT count(*) FROM fifty_variants WHERE family_id=?",[&family],|r|r.get(0))?;
             let known:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM fifty_variants WHERE txid=?)",[new_id],|r|r.get(0))?;
             ensure!(known || count<50,"fifty_repair_variant_limit");
-            let usage:i64=self.db.query_row("SELECT (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM fifty_variants)+(SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM wallet_transactions)+(SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM reports)",[],|r|r.get(0))?;
+            let usage:i64=self.db.query_row(concat!(
+"SELECT (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0) FROM fifty_variants)+(SELECT ",
+"coalesce(sum(length(CAST(payload AS BLOB))),0) FROM wallet_transactions)+(SELECT ",
+"coalesce(sum(length(CAST(payload AS BLOB))),0) FROM reports)"
+),[],|r|r.get(0))?;
             ensure!(usage+old_raw.len() as i64+new_raw.len() as i64<=self.limits["max_outbox_bytes"],"fifty_repair_archive_limit");
             let existing:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wallet_transactions WHERE txid=?)",[new_id],|r|r.get(0))?;
             if !existing {self.capacity("wallet_transactions","max_reports",Some(&new_raw),"max_outbox_bytes")?;}

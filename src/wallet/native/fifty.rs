@@ -23,7 +23,21 @@ fn funding_owner(key: &str, funding: &FundingInput) -> anyhow::Result<()> {
 }
 
 pub(crate) fn proof(point: &TransactionOutpoint, entry: &UtxoEntry) -> Value {
-    let mut row = json!({"outpoint":{"transactionId":point.transaction_id.to_string(),"index":point.index},"utxoEntry":{"amount":entry.amount.to_string(),"scriptPublicKey":{"version":entry.script_public_key.version(),"scriptPublicKey":hex::encode(entry.script_public_key.script())},"blockDaaScore":entry.block_daa_score.to_string(),"isCoinbase":entry.is_coinbase}});
+    let mut row = json!({
+    "outpoint":{
+    "transactionId":point.transaction_id.to_string(),
+    "index":point.index
+    },
+    "utxoEntry":{
+    "amount":entry.amount.to_string(),
+    "scriptPublicKey":{
+    "version":entry.script_public_key.version(),
+    "scriptPublicKey":hex::encode(entry.script_public_key.script())
+    },
+    "blockDaaScore":entry.block_daa_score.to_string(),
+    "isCoinbase":entry.is_coinbase
+    }
+    });
     if let Some(id) = entry.covenant_id {
         row["utxoEntry"]["covenantId"] = json!(id.to_string());
     }
@@ -177,25 +191,49 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
             .try_fold(0u64, |sum, o| sum.checked_add(o.value))
             .ok_or("output overflow")?;
         let fee = inputs.checked_sub(outputs).ok_or("output value creation")?;
-        if fee == 0 || fee > uint(&request["max_fee_sompi"])? {
-            return Err("fifty fee ceiling exceeded".into());
+        let ceiling = uint(&request["max_fee_sompi"])?;
+        if fee == 0 {
+            return Err("positive fifty fee required".into());
+        }
+        if fee > ceiling {
+            return Err(crate::wallet::FeeCeilingExceeded {
+                required: fee,
+                ceiling,
+            }
+            .into());
         }
         let mut rates = request.clone();
         if rates["fee_rate_milli"].is_null() {
             rates["fee_rate_milli"] = json!("1000");
         }
         let needed = FeePolicy::from_request(&rates)?.required(measured, &tx)?;
-        if needed > uint(&request["max_fee_sompi"])? {
-            return Err(
-                format!("fifty measured fee {needed} exceeds the configured ceiling").into(),
-            );
+        if needed > ceiling {
+            return Err(crate::wallet::FeeCeilingExceeded {
+                required: needed,
+                ceiling,
+            }
+            .into());
         }
         if fee < needed {
             fee_override = Some(needed);
             continue;
         }
         // Execute again against finalized compute/storage metadata before releasing.
-        let mut result = json!({"txid":tx.id().to_string(),"transaction":rpc(&tx),"inputs":tx.inputs.iter().map(|i|json!({"txid":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index})).collect::<Vec<_>>(),"input_utxos":tx.inputs.iter().zip(&prepared.entries).map(|(i,e)|proof(&i.previous_outpoint,e)).collect::<Vec<_>>(),"fee_sompi":fee.to_string(),"mass":measured,"next_states":prepared.next_states,"vm_checked":true});
+        let mut result = json!({
+        "txid":tx.id().to_string(),
+        "transaction":rpc(&tx),
+        "inputs":tx.inputs.iter().map(|i|json!({
+        "txid":i.previous_outpoint.transaction_id.to_string(),
+        "index":i.previous_outpoint.index
+        })).collect::<Vec<_>>(),
+        "input_utxos":tx.inputs.iter().zip(&prepared.entries).map(|(i,
+        e)|proof(&i.previous_outpoint,
+        e)).collect::<Vec<_>>(),
+        "fee_sompi":fee.to_string(),
+        "mass":measured,
+        "next_states":prepared.next_states,
+        "vm_checked":true
+        });
         result["fifty_extra_funding"] = serde_json::to_value(&extra)?;
         if request["operation"] == "fifty-activate" {
             let r: ActivationRequest = serde_json::from_value(request["activation"].clone())?;
@@ -267,7 +305,17 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
                 crate::stake_v5::builder::descriptor(&mut result, &state)
                     .map_err(|e| e.to_string())?;
             }
-            result["fifty_origin"] = json!({"job_origin":r.job_origin,"stake_origin":r.stake_origin,"stake_id":r.stake.id().map_err(|e|e.to_string())?.to_string(),"gate_birth_daa":stored,"origin_daa":if stored==0{r.stake.utxo.block_daa_score}else{stored}});
+            result["fifty_origin"] = json!({
+            "job_origin":r.job_origin,
+            "stake_origin":r.stake_origin,
+            "stake_id":r.stake.id().map_err(|e|e.to_string())?.to_string(),
+            "gate_birth_daa":stored,
+            "origin_daa":if stored==0{
+            r.stake.utxo.block_daa_score
+            }else{
+            stored
+            }
+            });
         }
         crate::wallet::operator::attach_input_proofs(&mut result, &json!({}))
             .map_err(|e| e.to_string())?;

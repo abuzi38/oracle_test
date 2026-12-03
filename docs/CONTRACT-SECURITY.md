@@ -25,5 +25,4 @@ Historical journal names are retained to preserve V5 signature history.
 An accepted node value proves contract eligibility and the frozen response, not
 API truth or one-human uniqueness. The final result is the weighted lower median.
 Local native VM and synthetic RPC tests do not establish funded public-network
-confirmation or exhaustive correctness. See [validation](../PRUEFERGEBNIS.md)
-and [upgrade/recovery](UPGRADE.md).
+confirmation or exhaustive correctness. See [upgrade and recovery](UPGRADE.md).

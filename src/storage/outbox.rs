@@ -101,7 +101,10 @@ impl Store {
         })
     }
     pub fn reserved_inputs(&self) -> Result<BTreeSet<(String, i64)>> {
-        let rows=self.rows("SELECT payload FROM reports WHERE status IN ('prepared','retry','submitted') UNION ALL SELECT payload FROM wallet_transactions WHERE status IN ('prepared','submitted')",[])?;
+        let rows=self.rows(concat!(
+"SELECT payload FROM reports WHERE status IN ('prepared','retry','submitted') UNION ALL SELECT payload FROM ",
+"wallet_transactions WHERE status IN ('prepared','submitted')"
+),[])?;
         let mut points = BTreeSet::new();
         for row in rows {
             let p: Value = serde_json::from_str(field(&row, "payload")?)?;
@@ -165,12 +168,26 @@ impl Store {
             statuses.iter().all(|s| allowed.contains(s)),
             "invalid wallet status"
         );
-        let mut rows = self.rows("SELECT * FROM wallet_transactions ORDER BY txid", [])?;
-        rows.retain(|r| statuses.contains(&r["status"].as_str().unwrap_or("")));
+        if statuses.is_empty() {
+            return Ok(vec![]);
+        }
+        let slots = vec!["?"; statuses.len()].join(",");
+        let mut rows = self.rows(
+            &format!("SELECT * FROM wallet_transactions WHERE status IN ({slots}) ORDER BY txid"),
+            rusqlite::params_from_iter(statuses.iter()),
+        )?;
         for r in &mut rows {
             r["payload"] = serde_json::from_str(field(r, "payload")?)?;
         }
         Ok(rows)
+    }
+    pub fn wallet_transaction(&self, txid: &str) -> Result<Option<Value>> {
+        let mut rows = self.rows("SELECT * FROM wallet_transactions WHERE txid=?", [txid])?;
+        let Some(mut row) = rows.pop() else {
+            return Ok(None);
+        };
+        row["payload"] = serde_json::from_str(field(&row, "payload")?)?;
+        Ok(Some(row))
     }
     pub fn mark_wallet_transaction(&self, txid: &str, status: &str) -> Result<()> {
         let allowed = match status {
@@ -260,7 +277,10 @@ impl Store {
                 if !changed {break;}
             }
             let wanted=payload["inputs"].as_array().context("replacement inputs missing")?.iter().map(point).collect::<Result<BTreeSet<_>>>()?;
-            for row in self.rows("SELECT txid,payload FROM wallet_transactions WHERE status IN ('prepared','submitted') UNION ALL SELECT txid,payload FROM reports WHERE status IN ('prepared','retry','submitted')",[])? {
+            for row in self.rows(concat!(
+"SELECT txid,payload FROM wallet_transactions WHERE status IN ('prepared','submitted') UNION ALL SELECT ",
+"txid,payload FROM reports WHERE status IN ('prepared','retry','submitted')"
+),[])? {
                 if row["txid"].as_str().is_some_and(|id|family.contains(id)) {continue;}
                 let other:Value=serde_json::from_str(field(&row,"payload")?)?;
                 for input in other["inputs"].as_array().into_iter().flatten() {
@@ -269,7 +289,10 @@ impl Store {
             }
             self.db.execute("INSERT INTO wallet_transactions VALUES(?,?,'prepared')",params![txid,raw])?;
             self.db.execute("INSERT INTO wallet_deliveries(txid,status) VALUES(?,'prepared')",[txid])?;
-            self.db.execute("INSERT INTO wallet_deliveries(txid,status,replacement_txid) VALUES(?,'replaced',?) ON CONFLICT(txid) DO UPDATE SET status='replaced',replacement_txid=excluded.replacement_txid",params![old_txid,txid])?;
+            self.db.execute(concat!(
+"INSERT INTO wallet_deliveries(txid,status,replacement_txid) VALUES(?,'replaced',?) ON CONFLICT(txid) DO UPDATE",
+" SET status='replaced',replacement_txid=excluded.replacement_txid"
+),params![old_txid,txid])?;
             Ok(())
         })
     }

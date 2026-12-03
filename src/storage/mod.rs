@@ -4,17 +4,27 @@ mod evidence;
 mod fifty;
 mod fifty_archive;
 mod fifty_repair;
+mod jobs;
+mod limits;
 mod lineage;
 mod observations;
 mod outbox;
+mod pending_page;
+mod prune;
+mod rejections;
 mod reorg;
 mod scan;
+mod scan_confirmations;
+mod scheduling;
 mod schema;
+mod transaction;
+mod wallet;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     time::Duration,
@@ -24,6 +34,7 @@ const MAX_SCAN_HISTORY_BYTES: i64 = 65536;
 pub struct Store {
     pub(super) db: Connection,
     pub(super) limits: BTreeMap<String, i64>,
+    poisoned: Cell<bool>,
 }
 pub fn canonical(v: &Value) -> Result<String> {
     Ok(String::from_utf8(crate::protocol::canonical(v)?)?)
@@ -153,32 +164,7 @@ impl Store {
         )
     }
     pub fn open(path: &Path, limits: Option<Value>) -> Result<Self> {
-        let mut all: BTreeMap<String, i64> = [
-            ("max_jobs", 256),
-            ("max_fifty_archive_bytes", 16 * 1024 * 1024),
-            ("max_reports", 4096),
-            ("max_wallet_cells", 2048),
-            ("max_report_bytes", 2097152),
-            ("max_outbox_bytes", 33554432),
-            ("max_discovery_evidence_bytes", 33554432),
-            ("max_wallet_bytes", 8388608),
-            ("max_db_bytes", 67108864),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), v))
-        .collect();
-        if let Some(l) = limits {
-            for (k, v) in l.as_object().context("limits must be an object")? {
-                ensure!(all.contains_key(k), "unknown state limit {k}");
-                let n = integer(v)?;
-                ensure!(n > 0, "invalid state limit");
-                all.insert(k.clone(), n);
-            }
-        }
-        ensure!(
-            all["max_db_bytes"] >= 65536,
-            "database limit must be at least 65536 bytes"
-        );
+        let all = limits::parse(limits)?;
         if path != Path::new(":memory:")
             && let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty())
         {
@@ -216,32 +202,29 @@ impl Store {
         );
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=64; PRAGMA journal_size_limit=1048576; PRAGMA synchronous=FULL;")?;
         schema::initialize(&db)?;
-        let store = Self { db, limits: all };
-        store.set_meta("fifty_storage_limits", &canonical(&json!({"max_jobs":store.limits["max_jobs"],"max_fifty_archive_bytes":store.limits["max_fifty_archive_bytes"],"max_db_bytes":store.limits["max_db_bytes"]}))?)?;
+        let store = Self {
+            db,
+            limits: all,
+            poisoned: Cell::new(false),
+        };
+        store.set_meta(
+            "fifty_storage_limits",
+            &canonical(&json!({
+                "max_jobs": limits::public(store.limits["max_jobs"]),
+                "max_fifty_archive_bytes": limits::public(store.limits["max_fifty_archive_bytes"]),
+                "max_db_bytes": limits::public(store.limits["max_db_bytes"]),
+            }))?,
+        )?;
         Ok(store)
     }
-    pub(super) fn write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        if !self.db.is_autocommit() {
-            return f();
-        }
-        self.db.execute_batch("BEGIN IMMEDIATE")?;
-        match f() {
-            Ok(v) => {
-                if let Err(e) = self.db.execute_batch("COMMIT") {
-                    let _ = self.db.execute_batch("ROLLBACK");
-                    return Err(e.into());
-                }
-                Ok(v)
-            }
-            Err(e) => {
-                self.db.execute_batch("ROLLBACK")?;
-                Err(e)
-            }
-        }
-    }
     pub fn compact(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned.get(),
+            "database rollback failed; reopen required"
+        );
         if self.db.is_autocommit() {
-            self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(128); PRAGMA wal_checkpoint(TRUNCATE);")?;
+            // Background housekeeping must not wait for an unrelated WAL reader.
+            self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA incremental_vacuum(128); PRAGMA wal_checkpoint(PASSIVE);")?;
         }
         Ok(())
     }
@@ -321,15 +304,17 @@ impl Store {
         } else {
             "reports"
         };
-        let mut count = n(&format!("SELECT count(*) FROM {table}"))?;
-        if outbox {
-            count += n(&format!("SELECT count(*) FROM {other}"))?;
+        if self.limits[key] != i64::MAX {
+            let mut count = n(&format!("SELECT count(*) FROM {table}"))?;
+            if outbox {
+                count += n(&format!("SELECT count(*) FROM {other}"))?;
+            }
+            ensure!(
+                count < self.limits[key],
+                "{table} count limit reached; signed state retained"
+            );
         }
-        ensure!(
-            count < self.limits[key],
-            "{table} count limit reached; signed state retained"
-        );
-        if let Some(raw) = raw {
+        if let Some(raw) = raw.filter(|_| self.limits[byte_key] != i64::MAX) {
             let col = if outbox { "payload" } else { "cell" };
             let mut used = n(&format!(
                 "SELECT coalesce(sum(length(CAST({col} AS BLOB))),0) FROM {table}"
@@ -359,196 +344,10 @@ impl Store {
         }
         Ok(())
     }
-    pub fn check_report_capacity(&self) -> Result<()> {
-        self.capacity("reports", "max_reports", None, "")
-    }
-    pub fn save_job(
-        &self,
-        id: &str,
-        manifest: &Value,
-        txid: &str,
-        anchor: Option<&str>,
-    ) -> Result<bool> {
-        text(id, "job id")?;
-        text(txid, "discovered transaction")?;
-        if let Some(a) = anchor {
-            text(a, "job anchor")?;
-        }
-        crate::protocol::validate(manifest)?;
-        let raw = canonical(manifest)?;
-        self.write(|| {
-            let old = self.rows("SELECT * FROM jobs WHERE job_id=?", [id])?;
-            if old.is_empty() {
-                self.capacity("jobs", "max_jobs", None, "")?;
-            }
-            let changed = self.db.execute(
-                "INSERT OR IGNORE INTO jobs(job_id,manifest,discovered_txid,discovered_anchor,snapshot_cursor) VALUES(?,?,?,?,?)",
-                params![id, raw, txid, anchor, anchor],
-            )?;
-            let row = &self.rows("SELECT * FROM jobs WHERE job_id=?", [id])?[0];
-            ensure!(row["manifest"] == raw && row["discovered_txid"] == txid, "conflicting job identity");
-            if let Some(anchor) = anchor {
-                if row["discovered_anchor"].is_null() {
-                    self.db.execute("UPDATE jobs SET discovered_anchor=?,snapshot_cursor=? WHERE job_id=?", params![anchor, anchor, id])?;
-                } else {
-                    ensure!(row["discovered_anchor"] == anchor, "conflicting job acceptance anchor");
-                }
-            }
-            Ok(changed == 1)
-        })
-    }
-    pub fn jobs(&self) -> Result<Vec<Value>> {
-        let mut rows = self.rows("SELECT * FROM jobs ORDER BY job_id", [])?;
-        for r in &mut rows {
-            for k in ["manifest", "round_snapshots"] {
-                r[k] = serde_json::from_str(field(r, k)?)?;
-            }
-        }
-        Ok(rows)
-    }
-    pub fn get_cursor(&self) -> Result<Option<String>> {
-        self.meta("cursor")
-    }
-    pub fn set_cursor(&self, value: &str) -> Result<()> {
-        text(value, "cursor")?;
-        self.write(|| self.set_meta("cursor", value))
-    }
-    pub fn wallet_cells(&self) -> Result<Vec<Value>> {
-        self.rows(
-            "SELECT cell FROM wallet_cells ORDER BY txid,output_index",
-            [],
-        )?
-        .iter()
-        .map(|r| Ok(serde_json::from_str(field(r, "cell")?)?))
-        .collect()
-    }
-    pub(super) fn wallet_usage(&self) -> Result<(i64, i64, i64)> {
-        Ok(self.db.query_row(
-            "SELECT (SELECT count(*) FROM wallet_cells),(SELECT count(*) FROM wallet_recovery_cells),(SELECT coalesce(sum(length(CAST(cell AS BLOB))),0) FROM wallet_cells)+(SELECT coalesce(sum(length(CAST(cell AS BLOB))),0) FROM wallet_recovery_cells)",
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?)
-    }
-    pub(super) fn apply_wallet_cells(&self, upserts: &[Value], spent: &[Value]) -> Result<usize> {
-        for p in spent {
-            let (t, i) = point(p)?;
-            self.db.execute(
-                "DELETE FROM wallet_cells WHERE txid=? AND output_index=?",
-                params![t, i],
-            )?;
-        }
-        let mut inserted = 0;
-        let (mut live_count, _, mut used_bytes) = self.wallet_usage()?;
-        for cell in upserts {
-            let (t, i) = point(cell)?;
-            let raw = canonical(cell)?;
-            ensure!(raw.len() <= 32768, "wallet cell too large");
-            let old: Option<String> = self
-                .db
-                .query_row(
-                    "SELECT cell FROM wallet_cells WHERE txid=? AND output_index=?",
-                    params![t, i],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(old) = old {
-                if old == raw {
-                    continue;
-                }
-                let mut retained: Value = serde_json::from_str(&old)?;
-                let recorded_identity = Self::wallet_identity(&retained);
-                let incoming_identity = Self::wallet_identity(cell);
-                for (index, field) in [
-                    "asset",
-                    "amount_raw",
-                    "utxoEntry.amount",
-                    "utxoEntry.scriptPublicKey",
-                    "utxoEntry.covenantId",
-                    "utxoEntry.isCoinbase",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    ensure!(
-                        recorded_identity[index] == incoming_identity[index],
-                        "wallet outpoint identity changed: {}",
-                        field
-                    );
-                }
-                // Acceptance DAA is an observation of the current chain view,
-                // not part of an immutable transaction output. Preserve every
-                // other recorded field, including future proof extensions;
-                // contradictory extensions must never be silently overwritten.
-                let incoming = cell.as_object().context("wallet cell object required")?;
-                let target = retained
-                    .as_object_mut()
-                    .context("stored wallet cell object required")?;
-                for (key, value) in incoming {
-                    if key == "utxoEntry" {
-                        let entry = value.as_object().context("wallet entry object required")?;
-                        let previous = target
-                            .get_mut(key)
-                            .and_then(Value::as_object_mut)
-                            .context("stored wallet entry object required")?;
-                        for (field, observation) in entry {
-                            if field == "blockDaaScore" {
-                                crate::config::uint(observation)?;
-                            } else if let Some(recorded) = previous.get(field) {
-                                ensure!(
-                                    recorded == observation,
-                                    "wallet observation metadata changed"
-                                );
-                            } else {
-                                ensure!(!observation.is_null(), "wallet metadata presence changed");
-                            }
-                            previous.insert(field.clone(), observation.clone());
-                        }
-                    } else {
-                        if let Some(recorded) = target.get(key) {
-                            ensure!(recorded == value, "wallet observation metadata changed");
-                        } else {
-                            ensure!(!value.is_null(), "wallet metadata presence changed");
-                        }
-                        target.insert(key.clone(), value.clone());
-                    }
-                }
-                let refreshed = canonical(&retained)?;
-                if refreshed == old {
-                    continue;
-                }
-                ensure!(refreshed.len() <= 32768, "wallet cell too large");
-                used_bytes = used_bytes
-                    .checked_sub(old.len() as i64)
-                    .and_then(|bytes| bytes.checked_add(refreshed.len() as i64))
-                    .context("wallet byte accounting overflow")?;
-                ensure!(
-                    used_bytes <= self.limits["max_wallet_bytes"],
-                    "wallet byte limit reached"
-                );
-                self.db.execute(
-                    "UPDATE wallet_cells SET cell=? WHERE txid=? AND output_index=?",
-                    params![refreshed, t, i],
-                )?;
-                continue;
-            }
-            ensure!(
-                live_count < self.limits["max_wallet_cells"],
-                "wallet cell count limit reached"
-            );
-            used_bytes = used_bytes
-                .checked_add(raw.len() as i64)
-                .context("wallet byte accounting overflow")?;
-            ensure!(
-                used_bytes <= self.limits["max_wallet_bytes"],
-                "wallet byte limit reached"
-            );
-            live_count += 1;
-            self.db
-                .execute("INSERT INTO wallet_cells VALUES(?,?,?)", params![t, i, raw])?;
-            inserted += 1;
-        }
-        Ok(inserted)
-    }
-    pub fn import_wallet_cells(&self, cells: &[Value]) -> Result<usize> {
-        self.write(|| self.apply_wallet_cells(cells, &[]))
-    }
 }
+
+#[cfg(test)]
+mod scaling_tests;
+
+#[cfg(test)]
+mod reliability_tests;

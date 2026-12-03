@@ -47,9 +47,25 @@ pub(crate) fn from_fifty(payload: &Value, state: &crate::covenant_common::State)
     if let Some(ArtifactValue::Int(genesis)) = state.get("genesisAtoms") {
         let origin: crate::fifty::Origin =
             serde_json::from_value(payload["fifty_origin"]["stake_origin"].clone())?;
-        return Ok(
-            json!({"state":state,"stake_identity":{"protocol":5,"network_id":hex::encode(bytes::<32>(state,"network")?),"node_key":hex::encode(bytes::<32>(state,"nodeKey")?),"amount_raw":u64::from_le_bytes(bytes(state,"totalAtoms")?).to_string(),"birth_daa":u64::from_le_bytes(bytes(state,"birthDaa")?).to_string(),"genesis_atoms":u64::try_from(*genesis)?.to_string(),"genesis_author":{"transactionId":origin.transaction_id.to_string(),"index":origin.index}}}),
-        );
+        return Ok(json!({
+        "state":state,
+        "stake_identity":{
+        "protocol":5,
+        "network_id":hex::encode(bytes::<32>(state,
+        "network")?),
+        "node_key":hex::encode(bytes::<32>(state,
+        "nodeKey")?),
+        "amount_raw":u64::from_le_bytes(bytes(state,
+        "totalAtoms")?).to_string(),
+        "birth_daa":u64::from_le_bytes(bytes(state,
+        "birthDaa")?).to_string(),
+        "genesis_atoms":u64::try_from(*genesis)?.to_string(),
+        "genesis_author":{
+        "transactionId":origin.transaction_id.to_string(),
+        "index":origin.index
+        }
+        }
+        }));
     }
     anyhow::bail!("unsupported receipt profile; only V5 receipts are supported")
 }
@@ -117,13 +133,8 @@ fn request_for(node: &str, receipt: &Value) -> Value {
 fn live(chain: &Chain, store: &Store, node: &str) -> Result<Vec<Value>> {
     chain.state()?;
     let mut hints = BTreeMap::new();
-    let mut evidence = store.fifty_evidence()?;
-    evidence.extend(
-        store
-            .wallet_transactions(None)?
-            .into_iter()
-            .map(|row| row["payload"].clone()),
-    );
+    // This evidence view already includes current wallet rows and retained variants.
+    let evidence = store.fifty_evidence()?;
     for payload in &evidence {
         if payload["stake_state"]["protocol"] != 5 {
             continue;
@@ -220,9 +231,21 @@ pub fn balance(chain: &Chain, store: &Store, wallet: &Wallet, config: &Config) -
     let sum = (receipts.len() as u64)
         .checked_mul(crate::stake_v5::RECEIPT_CARRIER)
         .context("receipt balance overflow")?;
-    Ok(
-        json!({"node_key":state.node_key,"profile":"pinned-v5-fifty2-receipts","discovery":"local journal hints independently verified against current RPC; not a complete external history scan","receipt_count":receipts.len(),"receipt_carrier_sompi":sum.to_string(),"receipts":receipts,"reserved_inputs":store.reserved_inputs()?,"separate_kas_fee_funding_required":true,"max_fee_sompi":config.max_fee_sompi.to_string(),"fee_quote":"actual fee is calculated and ceiling-checked before explicit reclaim signing","reclaim_spends_answer_proof":true,"may_prevent_unpaid_reward":true,"broadcast":false}),
-    )
+    Ok(json!({
+    "node_key":state.node_key,
+    "profile":"pinned-v5-fifty2-receipts",
+    "discovery":"local journal hints independently verified against current RPC; not a complete external history scan",
+    "receipt_count":receipts.len(),
+    "receipt_carrier_sompi":sum.to_string(),
+    "receipts":receipts,
+    "reserved_inputs":store.reserved_inputs()?,
+    "separate_kas_fee_funding_required":true,
+    "max_fee_sompi":config.max_fee_sompi.to_string(),
+    "fee_quote":"actual fee is calculated and ceiling-checked before explicit reclaim signing",
+    "reclaim_spends_answer_proof":true,
+    "may_prevent_unpaid_reward":true,
+    "broadcast":false
+    }))
 }
 
 /// Reclaim exactly the explicitly selected live proof. Each invocation submits

@@ -73,8 +73,17 @@ pub fn parse_decimal(lexeme: &str) -> Result<[u8; 41]> {
         lexeme.is_ascii() && !lexeme.is_empty() && lexeme.len() <= 16384,
         "number bounds"
     );
-    let re = regex::Regex::new(r"^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$")?;
-    let caps = re.captures(lexeme).context("JSON numeric lexeme")?;
+    // The grammar is immutable; only captures belong to the current source value.
+    static GRAMMAR: std::sync::OnceLock<std::result::Result<regex::Regex, String>> =
+        std::sync::OnceLock::new();
+    let grammar = GRAMMAR
+        .get_or_init(|| {
+            regex::Regex::new(r"\A(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?\z")
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let caps = grammar.captures(lexeme).context("JSON numeric lexeme")?;
     let fraction = caps.get(3).map(|m| m.as_str()).unwrap_or("");
     let all = format!("{}{}", &caps[2], fraction);
     let digits = all.trim_start_matches('0');

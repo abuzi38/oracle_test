@@ -59,11 +59,17 @@ impl Store {
     /// Signed reports own their immutable payload; expired unsigned work holds no inputs.
     pub fn pending_collected_rounds(&self, time: u64) -> Result<Vec<Value>> {
         self.write(|| {
-            self.db.execute("DELETE FROM collected_rounds WHERE deadline<=? OR EXISTS(SELECT 1 FROM reports r WHERE r.job_id=collected_rounds.job_id AND r.round_index=collected_rounds.round_index)",[i64::try_from(time)?])?;
-            let mut rows = self.rows("SELECT * FROM collected_rounds ORDER BY job_id,round_index",[])?;
+            self.db.execute(concat!(
+"DELETE FROM collected_rounds WHERE deadline<=? OR EXISTS(SELECT 1 FROM reports r WHERE ",
+"r.job_id=collected_rounds.job_id AND r.round_index=collected_rounds.round_index)"
+),[i64::try_from(time)?])?;
+            let mut rows = self.rows(
+                "SELECT * FROM collected_rounds ORDER BY job_id,round_index",
+                [],
+            )?;
             for row in &mut rows {
-                row["record"] = serde_json::from_str(field(row,"record")?)?;
-                row["observation"] = serde_json::from_str(field(row,"observation")?)?;
+                row["record"] = serde_json::from_str(field(row, "record")?)?;
+                row["observation"] = serde_json::from_str(field(row, "observation")?)?;
             }
             Ok(rows)
         })

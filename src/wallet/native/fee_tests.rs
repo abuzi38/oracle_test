@@ -36,9 +36,52 @@ fn storage_heavy_stake_pays_actual_relay_floor_without_storage_multiplier() {
             Some(TOKEN.parse().unwrap()),
         )
         .unwrap();
-    let tokens = json!({"amount_raw":token_amount.to_string(),"outpoint":{"transactionId":"11".repeat(32),"index":0},"utxoEntry":{"amount":token.amount.to_string(),"scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(token.script_public_key.script())},"blockDaaScore":"500000000","isCoinbase":false,"covenantId":TOKEN}});
-    let funding = json!({"outpoint":{"transactionId":"22".repeat(32),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":hex::encode(p2pk(&owner).script())},"blockDaaScore":"500000000","isCoinbase":false}});
-    let mut request = json!({"operation":"stake-v5-register","network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"node_key":hex::encode(owner),"amount_raw":stake::TIER_ATOMS.to_string(),"token_utxos":[tokens],"funding_utxos":[funding],"fee_rate_milli":"1000","max_fee_sompi":"10000000"});
+    let tokens = json!({
+    "amount_raw":token_amount.to_string(),
+    "outpoint":{
+    "transactionId":"11".repeat(32),
+    "index":0
+    },
+    "utxoEntry":{
+    "amount":token.amount.to_string(),
+    "scriptPublicKey":{
+    "version":0,
+    "scriptPublicKey":hex::encode(token.script_public_key.script())
+    },
+    "blockDaaScore":"500000000",
+    "isCoinbase":false,
+    "covenantId":TOKEN
+    }
+    });
+    let funding = json!({
+    "outpoint":{
+    "transactionId":"22".repeat(32),
+    "index":0
+    },
+    "utxoEntry":{
+    "amount":"1000000000",
+    "scriptPublicKey":{
+    "version":0,
+    "scriptPublicKey":hex::encode(p2pk(&owner).script())
+    },
+    "blockDaaScore":"500000000",
+    "isCoinbase":false
+    }
+    });
+    let mut request = json!({
+    "operation":"stake-v5-register",
+    "network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),
+    "node_key":hex::encode(owner),
+    "amount_raw":stake::TIER_ATOMS.to_string(),
+    "token_utxos":[
+    tokens
+    ],
+    "funding_utxos":[
+    funding
+    ],
+    "fee_rate_milli":"1000",
+    "max_fee_sompi":"10000000"
+    });
     let prepared = crate::stake_v5::builder::build("stake-v5-register", &request, &key).unwrap();
     verify_prepared(&prepared).unwrap();
     let details = prepared_fee_requirements(&prepared, 100_000).unwrap();

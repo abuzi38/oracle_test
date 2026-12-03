@@ -286,6 +286,17 @@ fn lifecycle(answer_count: u16, contract: bool) -> Result<()> {
     let mut bad = r.clone();
     bad.value = parse_decimal("5")?;
     assert!(adapter.prepare_admission(&bad).is_err());
+    // Re-sign all real inputs after removing the answer payload. The reward
+    // output remains present, so rejection must come from actual covenant/VM
+    // validation rather than simply from stale signatures. This proves answer
+    // binding, not that any external API was honestly queried.
+    let mut no_answer = adapter.prepare_admission(&r)?;
+    assert_eq!(no_answer.transaction.outputs[4].value, REWARD);
+    no_answer.transaction.payload.clear();
+    assert!(
+        signed(no_answer, Some(&lab::node_key(1))).is_err(),
+        "an absent answer must not authorize the 2-KAS reward"
+    );
     let (mut tx, e, s) = if std::env::var_os("ORACLE_STAKE_FEE_PROFILE").is_some() {
         native_profile_admission(&r, 1)?
     } else {

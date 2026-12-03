@@ -16,9 +16,7 @@ pub fn submit_once(chain: &Chain, store: &Store, prepared: &Value, ceiling: u64)
     );
     let txid = text(&prepared["txid"])?;
     let known = store
-        .wallet_transactions(None)?
-        .into_iter()
-        .find(|row| row["txid"] == txid)
+        .wallet_transaction(txid)?
         .context("transaction must be durably prepared locally")?;
     ensure!(
         known["payload"] == *prepared,
@@ -96,7 +94,21 @@ fn outcome(
     reserved: bool,
     sent: bool,
 ) -> Value {
-    let mut result = json!({"txid":prepared["txid"],"fee_sompi":prepared["fee_sompi"],"status":status,"delivery_status":status,"reason":reason,"inputs_reserved":reserved,"automatic_retry":false,"sent":sent,"confirmed":status=="confirmed"});
+    let mut result = json!({
+    "txid":prepared[
+    "txid"
+    ],
+    "fee_sompi":prepared[
+    "fee_sompi"
+    ],
+    "status":status,
+    "delivery_status":status,
+    "reason":reason,
+    "inputs_reserved":reserved,
+    "automatic_retry":false,
+    "sent":sent,
+    "confirmed":status=="confirmed"
+    });
     if !prepared["stake_state"].is_null() {
         result["stake"] = prepared["stake_state"].clone();
     }

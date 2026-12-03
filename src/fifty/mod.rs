@@ -184,8 +184,9 @@ impl PreparedTransaction {
         Ok(())
     }
 }
+#[derive(Clone)]
 pub struct FiftyAdapter {
-    artifacts: Vec<Artifact>,
+    artifacts: std::sync::Arc<[Artifact]>,
 }
 fn bytes<'a>(s: &'a State, k: &str) -> Result<&'a [u8]> {
     match s.get(k) {

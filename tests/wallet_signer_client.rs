@@ -156,3 +156,19 @@ fn managed_guard_rejects_restored_plaintext_without_using_its_key() {
     let wallet = Wallet::new(&path);
     assert!(wallet.require_managed().is_err());
 }
+
+#[test]
+fn public_fee_quote_survives_signer_transport_without_leaking_error_text() {
+    let root = tempfile::tempdir().unwrap();
+    let (wallet, handle) = exchange(root.path(), br#"{"ok":false,"code":"fee_ceiling_exceeded","required_fee_sompi":"60000000","max_fee_sompi":"50000000","error":"secret-must-not-leak"}
+"#.to_vec());
+    let error = wallet.call("fifty-admit", json!({})).unwrap_err();
+    let quote = error
+        .downcast_ref::<oracle_node::wallet::FeeCeilingExceeded>()
+        .unwrap();
+    assert_eq!(quote.required, 60_000_000);
+    assert_eq!(quote.ceiling, 50_000_000);
+    assert!(error.to_string().contains("max_fee_sompi"));
+    assert!(!error.to_string().contains("secret-must-not-leak"));
+    handle.join().unwrap();
+}

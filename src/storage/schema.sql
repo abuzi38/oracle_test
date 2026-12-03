@@ -107,3 +107,17 @@ CREATE TABLE IF NOT EXISTS fifty_closed_archive(
 CREATE INDEX IF NOT EXISTS fifty_archive_genesis ON fifty_closed_archive(genesis_txid);
 CREATE UNIQUE INDEX IF NOT EXISTS fifty_archive_head ON fifty_closed_archive(head_txid,head_index);
 CREATE INDEX IF NOT EXISTS fifty_events_anchor ON fifty_events(anchor);
+
+-- Indexed public head lookups and bounded keyset scheduling.
+CREATE INDEX IF NOT EXISTS fifty_heads_outpoint ON fifty_heads(
+ json_extract(record,'$.job.outpoint.transactionId'), json_extract(record,'$.job.outpoint.index'));
+CREATE INDEX IF NOT EXISTS fifty_heads_genesis ON fifty_heads(json_extract(record,'$.genesis_txid'));
+CREATE INDEX IF NOT EXISTS fifty_ready_jobs ON fifty_heads(
+ status,json_extract(record,'$.manifest.profile'),job_id,json_extract(record,'$.manifest.query_at'));
+CREATE INDEX IF NOT EXISTS fifty_next_query ON fifty_heads(
+ status,json_extract(record,'$.manifest.profile'),json_extract(record,'$.manifest.query_at'));
+
+-- A compact terminal source decision is local, independent of chain rewinds.
+CREATE TABLE IF NOT EXISTS fifty_job_rejections(
+ job_id TEXT PRIMARY KEY,node_key TEXT NOT NULL,reason TEXT NOT NULL
+) WITHOUT ROWID;

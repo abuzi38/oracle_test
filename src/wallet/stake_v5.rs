@@ -1,4 +1,5 @@
-//! Explicit v5 owner operations. Choosing v5 never migrates or merges v4 funds.
+//! Explicit V5 owner operations with independently verified financial inputs.
+mod selection;
 use super::{Wallet, stake, state::WalletState, submission};
 use crate::{
     chain::{
@@ -109,7 +110,15 @@ pub fn live_stakes(
             crate::stake_v5::builder::locked_token_state(&builder, &state)?,
             1,
         )?;
-        let rows=chain.rpc.call("getUtxosByAddresses",&json!({"addresses":[address(gate.script_public_key.script())?,address(token.script_public_key.script())?]}))?;
+        let rows = chain.rpc.call(
+            "getUtxosByAddresses",
+            &json!({
+            "addresses":[
+            address(gate.script_public_key.script())?,
+            address(token.script_public_key.script())?
+            ]
+            }),
+        )?;
         let entries = rows["entries"]
             .as_array()
             .context("v5 stake UTXOs missing")?;
@@ -125,7 +134,20 @@ pub fn live_stakes(
             {
                 continue;
             }
-            let pair=entries.iter().filter(|t|t["outpoint"]["index"]==1 && t["outpoint"]["transactionId"]==g["outpoint"]["transactionId"] && t["utxoEntry"]["covenantId"]==TOKEN_ID && t["utxoEntry"]["isCoinbase"]==false && t["utxoEntry"]["scriptPublicKey"]==json!({"version":0,"scriptPublicKey":hex::encode(token.script_public_key.script())})).collect::<Vec<_>>();
+            let pair = entries
+                .iter()
+                .filter(|t| {
+                    t["outpoint"]["index"] == 1
+                        && t["outpoint"]["transactionId"] == g["outpoint"]["transactionId"]
+                        && t["utxoEntry"]["covenantId"] == TOKEN_ID
+                        && t["utxoEntry"]["isCoinbase"] == false
+                        && t["utxoEntry"]["scriptPublicKey"]
+                            == json!({
+                            "version":0,
+                            "scriptPublicKey":hex::encode(token.script_public_key.script())
+                            })
+                })
+                .collect::<Vec<_>>();
             ensure!(
                 pair.len() == 1,
                 "canonical v5 stake pair missing or ambiguous"
@@ -277,7 +299,12 @@ pub fn execute_with_reader(
     } else {
         ensure!(live.len() == 1, "exactly one live v5 stake required");
     }
-    let mut request = json!({"node_key":identity.node_key,"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"fee_rate_milli":super::receipts::fee_rate(chain)?.to_string(),"max_fee_sompi":config.max_fee_sompi.to_string()});
+    let mut request = json!({
+    "node_key":identity.node_key,
+    "network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),
+    "fee_rate_milli":super::receipts::fee_rate(chain)?.to_string(),
+    "max_fee_sompi":config.max_fee_sompi.to_string()
+    });
     if let Some(amount) = amount {
         ensure!(
             (1..=i64::MAX as u64).contains(&amount),
@@ -289,45 +316,40 @@ pub fn execute_with_reader(
         request["stake"] = current.clone();
     }
     let excluded = store.reserved_inputs()?;
-    let cells = if ["stake-v5-register", "stake-v5-topup"].contains(&operation) {
-        let balance = identity.balance_with_reader(chain, store, &excluded, reader)?;
-        ensure!(
-            balance["token_balance_available"] == true,
-            "verified token balance unavailable; no transaction sent"
-        );
-        let cells = balance["outputs"]
-            .as_array()
-            .context("wallet outputs missing")?
-            .clone();
-        let mut tokens = cells
-            .iter()
-            .filter(|r| r["asset"] == "soluni504e")
-            .map(|r| Ok((uint(&r["amount_raw"])?, r.clone())))
-            .collect::<Result<Vec<_>>>()?;
-        tokens.sort_by(|a, b| b.0.cmp(&a.0));
-        let limit = if operation == "stake-v5-register" {
-            3
+    let mut cells = identity.current(chain, store, &excluded)?;
+    if ["stake-v5-register", "stake-v5-topup"].contains(&operation) {
+        let amount = amount.context("v5 amount missing")?;
+        let (slots, maximum) = if operation == "stake-v5-register" {
+            (3, i64::MAX as u64)
         } else {
-            2
+            let current = uint(&request["stake"]["amount_raw"])?;
+            (
+                2,
+                (i64::MAX as u64)
+                    .checked_sub(current)
+                    .context("stake amount overflow")?,
+            )
         };
-        let mut total = 0u64;
-        let mut selected = vec![];
-        for (atoms, row) in tokens.into_iter().take(limit) {
-            total = total.checked_add(atoms).context("token amount overflow")?;
-            selected.push(row);
-            if total >= amount.context("v5 amount missing")? {
-                break;
-            }
-        }
-        ensure!(
-            total >= amount.context("v5 amount missing")?,
-            "token balance needs more than supported KCC input slots; consolidate explicitly"
-        );
+        // Sufficient locally observed tokens need no external balance service.
+        // current() independently rechecks scripts, covenant ID and reservations.
+        let local = selection::tokens(&cells, amount, maximum, slots)?;
+        let selected = if let Some(selected) = local {
+            selected
+        } else {
+            let balance = identity.balance_with_reader(chain, store, &excluded, reader)?;
+            ensure!(
+                balance["token_balance_available"] == true,
+                "not enough locally verified tokens and verified indexer balance unavailable; no transaction sent"
+            );
+            cells = balance["outputs"]
+                .as_array()
+                .context("wallet outputs missing")?
+                .clone();
+            selection::tokens(&cells, amount, maximum, slots)?.context(
+                "token balance needs more than supported KCC input slots or exceeds token capacity; consolidate explicitly")?
+        };
         request["token_utxos"] = json!(selected);
-        cells
-    } else {
-        identity.current(chain, store, &excluded)?
-    };
+    }
     let cash = stake::funding(cells, &identity.node_key)?;
     let prepared = stake::build_funded(
         wallet,

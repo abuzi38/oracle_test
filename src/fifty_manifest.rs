@@ -63,7 +63,22 @@ pub fn make_manifest(settings: &Value, key: &str, nonce: &str) -> Result<Value> 
         .map(|value| value.as_str().context("profile must be text"))
         .transpose()?
         .unwrap_or(PROFILE);
-    let manifest = json!({"profile":profile,"network":"kaspa-mainnet","name":settings["name"],"owner":key,"nonce":nonce,"query_at":settings["query_at"],"sources":settings["sources"],"source_policy":SOURCE_POLICY});
+    let manifest = json!({
+    "profile":profile,
+    "network":"kaspa-mainnet",
+    "name":settings[
+    "name"
+    ],
+    "owner":key,
+    "nonce":nonce,
+    "query_at":settings[
+    "query_at"
+    ],
+    "sources":settings[
+    "sources"
+    ],
+    "source_policy":SOURCE_POLICY
+    });
     validate(&manifest)?;
     Ok(manifest)
 }

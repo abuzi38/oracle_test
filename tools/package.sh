@@ -7,6 +7,7 @@ case "$OUTPUT" in /*) ;; *) OUTPUT="$PWD/$OUTPUT" ;; esac
 mkdir -p "$OUTPUT"
 cd "$PROJECT"
 sh tools/verify-compiler.sh
+python3 tools/verify-contracts.py
 BUILD_TARGET=${CARGO_TARGET_DIR:-"$PROJECT/target"}
 case "$BUILD_TARGET" in /*) ;; *) BUILD_TARGET="$PROJECT/$BUILD_TARGET" ;; esac
 BUILD_RELEASE="$BUILD_TARGET/release"
@@ -22,14 +23,12 @@ trap 'rm -rf "$STAGING"' EXIT HUP INT TERM
 SOURCE_NAME="oracle-node-$VERSION-source"
 BINARY_NAME="oracle-node-$VERSION-linux-x86_64"
 mkdir -p "$STAGING/$SOURCE_NAME/bin" "$STAGING/$BINARY_NAME/bin" "$STAGING/$BINARY_NAME/tools"
-REVIEW_DOCS='GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md'
-for ITEM in Cargo.toml Cargo.lock rust-toolchain.toml .cargo .gitattributes .gitignore .github README.md LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh src tests contracts docs docker tools vendor third_party packages; do
+for ITEM in Cargo.toml Cargo.lock rust-toolchain.toml .cargo .gitattributes .gitignore .github AGENTS.md README.md LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh src tests contracts docs docker tools vendor third_party packages; do
   cp -R "$ITEM" "$STAGING/$SOURCE_NAME/"
 done
-for ITEM in $REVIEW_DOCS; do
-  cp "$ITEM" "$STAGING/$SOURCE_NAME/"
-  cp "$ITEM" "$STAGING/$BINARY_NAME/"
-done
+# Python bytecode is a local cache, never a release input.
+find "$STAGING/$SOURCE_NAME" -type f -name '*.pyc' -delete
+find "$STAGING/$SOURCE_NAME" -type d -name __pycache__ -empty -delete
 cp bin/silverc "$STAGING/$SOURCE_NAME/bin/"
 for ITEM in README.md LICENSE CHANGELOG.md config.example.json config.observer.example.json install.sh contracts docs docker third_party packages; do
   cp -R "$ITEM" "$STAGING/$BINARY_NAME/"

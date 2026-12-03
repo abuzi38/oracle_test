@@ -19,10 +19,6 @@ done
 SOURCE="$STAGING/oracle-node-$VERSION-source"
 BINARY="$STAGING/oracle-node-$VERSION-linux-x86_64"
 for ITEM in Cargo.lock vendor/argent-runtime/Cargo.toml vendor/argent-artifact/Cargo.toml docs/CONTRACT-SECURITY.md tools/check-package.sh tests/install-layout.sh; do test -f "$SOURCE/$ITEM"; done
-for ITEM in GRENZEN-UND-ABLAEUFE.md PRUEFERGEBNIS.md; do
-  test -f "$SOURCE/$ITEM" && test -f "$BINARY/$ITEM"
-  cmp "$SOURCE/$ITEM" "$BINARY/$ITEM"
-done
 for ROOT in "$SOURCE" "$BINARY"; do
   test ! -e "$ROOT/contracts/attested" && test ! -e "$ROOT/contracts/fifty" && test ! -e "$ROOT/contracts/templates"
   for PROFILE in stake-v5 fifty-v2; do

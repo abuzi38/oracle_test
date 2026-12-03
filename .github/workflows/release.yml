@@ -1,4 +1,4 @@
-name: Node4 checks and explicit release
+name: Oracle Node checks and explicit release
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish this checked main commit as a Node4 prerelease
+        description: Publish this checked main commit as a release
         required: true
         default: false
         type: boolean
@@ -38,45 +38,16 @@ jobs:
         run: |
           cargo +1.94.0 fmt --package oracle-node --check
           sh tools/verify-compiler.sh
-      - name: Node4 version and pinned contract sources
+      - name: Version and toolchain
         shell: python
         run: |
           import hashlib, json, pathlib, tomllib
           root = pathlib.Path('.')
           package = tomllib.loads((root / 'Cargo.toml').read_text())['package']
-          assert package['version'].startswith('4.'), 'Only Node4 may use this release pipeline'
+          assert package['version'].startswith('1.'), 'Expected an Oracle Node 1.x version'
           assert package['rust-version'] == '1.94.0'
-      - name: Additive stake and Fifty2 pinned artifacts
-        shell: python
-        run: |
-          import hashlib, json, pathlib
-          root = pathlib.Path('.')
-          expected_compiler = {
-              'argent': '9a9f4b107116d0b259fae629f200fa3b663e7e9d',
-              'silverscript': '3ed973335b59269293564805cc2c58a14595ec03',
-              'kaspa': 'a41a333b08848f41bf737b72592e463a6011b8ac',
-              'argent_lock_sha256': '613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6',
-          }
-          for directory, profile in [('stake-v5', 'oracle-stake-v5/1'), ('fifty-v2', 'oracle-fifty-atomic/2')]:
-              base = root / 'contracts' / directory
-              proof = json.loads((base / 'provenance.json').read_text())
-              assert proof['profile'] == profile
-              assert proof['compiler'] == expected_compiler
-              assert proof['transaction_version'] == 1
-              assert proof['maturity_policy'] == 'entire stake age resets after every increase or partial withdrawal'
-              inventory = dict((line.split('  ', 1)[1], line.split('  ', 1)[0]) for line in (base / 'SHA256SUMS').read_text().splitlines())
-              assert inventory == proof['files'], f'{directory}: provenance/checksum inventory differs'
-              actual = {str(p.relative_to(base)) for p in base.rglob('*') if p.is_file()} - {'provenance.json', 'SHA256SUMS'}
-              assert actual == set(inventory), f'{directory}: unpinned or missing artifact'
-              for name, digest in inventory.items():
-                  path = pathlib.PurePosixPath(name)
-                  assert not path.is_absolute() and '..' not in path.parts
-                  assert hashlib.sha256((base / name).read_bytes()).hexdigest() == digest, f'{directory}/{name}'
-          stake = root / 'contracts/stake-v5'
-          fifty = root / 'contracts/fifty-v2'
-          assert (stake / 'attested_stake.ag').read_bytes() == (fifty / 'vendor/attested_stake.ag').read_bytes()
-          for role in ('job', 'consumer', 'reader'):
-              assert (stake / 'build/sil/Stake.sil').read_bytes() == (fifty / f'artifacts/{role}/apps/AttestedStake/sil/Stake.sil').read_bytes()
+      - name: Pinned StakeV5 and Fifty2 artifacts
+        run: python3 tools/verify-contracts.py
       - name: Signer update compatibility guards in disposable fixtures
         run: python3 tests/manage-signer-upgrade.py
       - name: Lint
@@ -130,7 +101,7 @@ jobs:
           python3 tests/signer-service.py --image oracle-signer-provision-check --source "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/signer-service-result.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oracle-node4-release
+          name: oracle-node-release
           path: ${{ runner.temp }}/oracle-release/*
           if-no-files-found: error
           retention-days: 14
@@ -148,14 +119,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: oracle-node4-release
+          name: oracle-node-release
           path: release
       - name: Validate release identity and current release notes
         shell: python
         run: |
           import pathlib, re, tomllib
           version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
-          assert re.fullmatch(r'4\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version), 'Expected a Node4 version'
+          assert re.fullmatch(r'1\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version), 'Expected an Oracle Node 1.x version'
           expected = {
               f'oracle-node-{version}-source.tar.gz',
               f'oracle-node-{version}-linux-x86_64.tar.gz',
@@ -164,9 +135,9 @@ jobs:
           assert {p.name for p in pathlib.Path('release').iterdir()} == expected
           changelog = pathlib.Path('CHANGELOG.md').read_text()
           section = re.search(r'^## ' + re.escape(version) + r'[^\n]*\n(.*?)(?=^## |\Z)', changelog, re.M | re.S)
-          assert section and section.group(1).strip(), 'Current Node4 release notes are required'
+          assert section and section.group(1).strip(), 'Current release notes are required'
           pathlib.Path('release-notes.md').write_text(section.group(1).strip() + '\n')
-      - name: Publish the explicitly requested verified prerelease
+      - name: Publish the explicitly requested verified release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -190,4 +161,4 @@ jobs:
           fi
           gh release create "$tag" release/* --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "Oracle Node $version" \
-            --notes-file release-notes.md --prerelease
+            --notes-file release-notes.md

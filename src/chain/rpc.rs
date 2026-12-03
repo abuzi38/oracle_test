@@ -361,7 +361,29 @@ mod tests {
     use super::*;
     #[test]
     fn sdk_outputs_are_normalized_without_changing_utxo_amounts() {
-        let mut value = json!({"block":{"transactions":[{"outputs":[{"value":1234,"scriptPublicKey":"010251"}]}]},"entries":[{"utxoEntry":{"amount":5678,"blockDaaScore":9,"scriptPublicKey":"000051"}}]});
+        let mut value = json!({
+        "block":{
+        "transactions":[
+        {
+        "outputs":[
+        {
+        "value":1234,
+        "scriptPublicKey":"010251"
+        }
+        ]
+        }
+        ]
+        },
+        "entries":[
+        {
+        "utxoEntry":{
+        "amount":5678,
+        "blockDaaScore":9,
+        "scriptPublicKey":"000051"
+        }
+        }
+        ]
+        });
         normalize(&mut value).unwrap();
         assert_eq!(
             value["block"]["transactions"][0]["outputs"][0],

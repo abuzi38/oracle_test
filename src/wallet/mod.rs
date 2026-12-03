@@ -34,6 +34,22 @@ impl std::fmt::Display for InsufficientFunding {
     }
 }
 impl std::error::Error for InsufficientFunding {}
+/// Public fee quote for an explicit spending-policy rejection; contains no secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeeCeilingExceeded {
+    pub required: u64,
+    pub ceiling: u64,
+}
+impl std::fmt::Display for FeeCeilingExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "measured fee requires {} sompi, exceeding the configured ceiling of {} sompi; review max_fee_sompi in both worker and signer configuration",
+            self.required, self.ceiling
+        )
+    }
+}
+impl std::error::Error for FeeCeilingExceeded {}
 /// Recompute relay requirements from a transaction and its public input proofs.
 /// This neither reads private keys nor establishes that the inputs remain live.
 pub fn prepared_fee_requirements(prepared: &Value, relay_rate_milli: u64) -> Result<Value> {
@@ -168,6 +184,15 @@ impl Wallet {
             if envelope["code"] == "insufficient_funding" {
                 return Err(anyhow::Error::new(InsufficientFunding));
             }
+            if envelope["code"] == "fee_ceiling_exceeded" {
+                let required = crate::config::uint(&envelope["required_fee_sompi"])?;
+                let ceiling = crate::config::uint(&envelope["max_fee_sompi"])?;
+                ensure!(
+                    required > ceiling && ceiling > 0,
+                    "invalid signer fee rejection"
+                );
+                return Err(FeeCeilingExceeded { required, ceiling }.into());
+            }
             anyhow::bail!("signer request rejected");
         }
         ensure!(
@@ -218,6 +243,8 @@ impl Wallet {
         .map_err(|error| {
             if error.downcast_ref::<InsufficientFunding>().is_some() {
                 anyhow::Error::new(InsufficientFunding)
+            } else if let Some(quote) = error.downcast_ref::<FeeCeilingExceeded>() {
+                anyhow::Error::new(*quote)
             } else {
                 anyhow::anyhow!("wallet request rejected")
             }

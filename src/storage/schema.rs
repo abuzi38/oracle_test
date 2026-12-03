@@ -5,6 +5,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("BEGIN IMMEDIATE; INSERT OR IGNORE INTO metadata VALUES ('reorg_epoch','0'); INSERT OR IGNORE INTO metadata SELECT 'reorg_baseline_ready',CASE WHEN EXISTS(SELECT 1 FROM metadata WHERE key='cursor') THEN '0' ELSE '1' END;")?;
     for table in [
         "fifty_closed_archive",
+        "fifty_job_rejections",
         "fifty_variants",
         "fifty_conflicts",
         "fifty_cells",
@@ -37,7 +38,10 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
             } else {
                 ""
             };
-            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS reorg_{table}_{} AFTER {operation} ON {table}{condition} BEGIN UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='reorg_epoch'; END;",operation.to_lowercase()))?;
+            db.execute_batch(&format!(concat!(
+"CREATE TRIGGER IF NOT EXISTS reorg_{table}_{} AFTER {operation} ON {table}{condition} BEGIN UPDATE metadata ",
+"SET value=CAST(value AS INTEGER)+1 WHERE key='reorg_epoch'; END;"
+), operation.to_lowercase(), table = table, operation = operation, condition = condition))?;
         }
     }
     db.execute_batch("COMMIT")?;

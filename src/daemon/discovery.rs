@@ -54,7 +54,32 @@ impl Daemon {
         };
         let before = uint(&self.store.counts().context("discovery phase: commit")?["fifty_jobs"])?;
         let accepted: Vec<_> = scan.events.iter().map(|e| e["txid"].clone()).collect();
-        self.store.apply_scan(&json!({"cursor":scan.cursor,"jobs":jobs,"fifty_updates":fifty_updates,"fifty_events":scan.events,"reward_updates":reward_updates,"reward_spends":reward_spends,"wallet_upserts":deltas["upserts"],"wallet_spent":deltas["spent"],"accepted_txids":accepted,"scan_anchors":scan.anchors,"scan_anchor_details":scan.details,"local_effect":deltas["local_effect"],"wallet_hints":deltas["hints"],"now":time})).context("discovery phase: commit")?;
+        self.store
+            .apply_scan(&json!({
+            "cursor":scan.cursor,
+            "jobs":jobs,
+            "fifty_updates":fifty_updates,
+            "fifty_events":scan.events,
+            "reward_updates":reward_updates,
+            "reward_spends":reward_spends,
+            "wallet_upserts":deltas[
+            "upserts"
+            ],
+            "wallet_spent":deltas[
+            "spent"
+            ],
+            "accepted_txids":accepted,
+            "scan_anchors":scan.anchors,
+            "scan_anchor_details":scan.details,
+            "local_effect":deltas[
+            "local_effect"
+            ],
+            "wallet_hints":deltas[
+            "hints"
+            ],
+            "now":time
+            }))
+            .context("discovery phase: commit")?;
         let after = uint(&self.store.counts().context("discovery phase: commit")?["fifty_jobs"])?;
         self.discovery_more = scan.more;
         self.discovery_healthy = true;

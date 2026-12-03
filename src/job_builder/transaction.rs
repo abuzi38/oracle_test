@@ -53,12 +53,78 @@ fn sdk_normalize(raw: &str) -> Result<Value> {
     Ok(serde_json::from_str(&tx.serialize_to_json_safe()?)?)
 }
 pub(crate) fn safe(tx: &Transaction, entries: &[UtxoEntry]) -> Result<Value> {
-    let v = json!({"id":tx.id().to_string(),"version":tx.version,"inputs":tx.inputs.iter().zip(entries).map(|(i,u)|json!({"transactionId":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index,"sequence":i.sequence.to_string(),"sigOpCount":0,"computeBudget":i.compute_commit.compute_budget().unwrap_or_default(),"signatureScript":hex::encode(&i.signature_script),"utxo":{"address":null,"amount":u.amount.to_string(),"scriptPublicKey":encoded(&u.script_public_key),"blockDaaScore":u.block_daa_score.to_string(),"isCoinbase":u.is_coinbase,"covenantId":u.covenant_id.map(|c|c.to_string())}})).collect::<Vec<_>>(),"outputs":tx.outputs.iter().map(|o|json!({"value":o.value.to_string(),"scriptPublicKey":encoded(&o.script_public_key),"covenant":o.covenant.map(|c|json!({"authorizingInput":c.authorizing_input,"covenantId":c.covenant_id.to_string()}))})).collect::<Vec<_>>(),"subnetworkId":tx.subnetwork_id.to_string(),"lockTime":tx.lock_time.to_string(),"gas":tx.gas.to_string(),"storageMass":tx.storage_mass().to_string(),"payload":hex::encode(&tx.payload)});
+    let v = json!({
+    "id":tx.id().to_string(),
+    "version":tx.version,
+    "inputs":tx.inputs.iter().zip(entries).map(|(i,
+    u)|json!({
+    "transactionId":i.previous_outpoint.transaction_id.to_string(),
+    "index":i.previous_outpoint.index,
+    "sequence":i.sequence.to_string(),
+    "sigOpCount":0,
+    "computeBudget":i.compute_commit.compute_budget().unwrap_or_default(),
+    "signatureScript":hex::encode(&i.signature_script),
+    "utxo":{
+    "address":null,
+    "amount":u.amount.to_string(),
+    "scriptPublicKey":encoded(&u.script_public_key),
+    "blockDaaScore":u.block_daa_score.to_string(),
+    "isCoinbase":u.is_coinbase,
+    "covenantId":u.covenant_id.map(|c|c.to_string())
+    }
+    })).collect::<Vec<_>>(),
+    "outputs":tx.outputs.iter().map(|o|json!({
+    "value":o.value.to_string(),
+    "scriptPublicKey":encoded(&o.script_public_key),
+    "covenant":o.covenant.map(|c|json!({
+    "authorizingInput":c.authorizing_input,
+    "covenantId":c.covenant_id.to_string()
+    }))
+    })).collect::<Vec<_>>(),
+    "subnetworkId":tx.subnetwork_id.to_string(),
+    "lockTime":tx.lock_time.to_string(),
+    "gas":tx.gas.to_string(),
+    "storageMass":tx.storage_mass().to_string(),
+    "payload":hex::encode(&tx.payload)
+    });
     // The pinned Kaspa SDK determines the wallet wire format.
     sdk_normalize(&serde_json::to_string(&v)?)
 }
 pub(crate) fn rpc(tx: &Transaction) -> Value {
-    json!({"version":tx.version,"inputs":tx.inputs.iter().map(|i|json!({"previousOutpoint":{"transactionId":i.previous_outpoint.transaction_id.to_string(),"index":i.previous_outpoint.index},"signatureScript":hex::encode(&i.signature_script),"sequence":i.sequence.to_string(),"sigOpCount":0,"computeBudget":i.compute_commit.compute_budget().unwrap_or_default()})).collect::<Vec<_>>(),"outputs":tx.outputs.iter().map(|o|{let mut v=json!({"amount":o.value.to_string(),"scriptPublicKey":{"version":o.script_public_key.version(),"scriptPublicKey":hex::encode(o.script_public_key.script())}});if let Some(b)=o.covenant{v["covenant"]=json!({"authorizingInput":b.authorizing_input,"covenantId":b.covenant_id.to_string()})}v}).collect::<Vec<_>>(),"lockTime":tx.lock_time.to_string(),"subnetworkId":tx.subnetwork_id.to_string(),"gas":tx.gas.to_string(),"payload":hex::encode(&tx.payload),"mass":tx.storage_mass().to_string()})
+    json!({
+    "version":tx.version,
+    "inputs":tx.inputs.iter().map(|i|json!({
+    "previousOutpoint":{
+    "transactionId":i.previous_outpoint.transaction_id.to_string(),
+    "index":i.previous_outpoint.index
+    },
+    "signatureScript":hex::encode(&i.signature_script),
+    "sequence":i.sequence.to_string(),
+    "sigOpCount":0,
+    "computeBudget":i.compute_commit.compute_budget().unwrap_or_default()
+    })).collect::<Vec<_>>(),
+    "outputs":tx.outputs.iter().map(|o|{
+    let mut v=json!({
+    "amount":o.value.to_string(),
+    "scriptPublicKey":{
+    "version":o.script_public_key.version(),
+    "scriptPublicKey":hex::encode(o.script_public_key.script())
+    }
+    });if let Some(b)=o.covenant{
+    v[
+    "covenant"
+    ]=json!({
+    "authorizingInput":b.authorizing_input,
+    "covenantId":b.covenant_id.to_string()
+    })
+    }v
+    }).collect::<Vec<_>>(),
+    "lockTime":tx.lock_time.to_string(),
+    "subnetworkId":tx.subnetwork_id.to_string(),
+    "gas":tx.gas.to_string(),
+    "payload":hex::encode(&tx.payload),
+    "mass":tx.storage_mass().to_string()
+    })
 }
 pub(crate) fn cell(v: &Value) -> Result<(TransactionOutpoint, UtxoEntry)> {
     let o = &v["outpoint"];

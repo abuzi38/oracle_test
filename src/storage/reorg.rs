@@ -35,7 +35,20 @@ impl Store {
         }
         // Archive writes increment reorg_epoch through the same SQL triggers.
         // Snapshot counters avoid materializing every historical compressed result.
-        s["fifty_archive"] = json!({"count":self.db.query_row("SELECT count(*) FROM fifty_closed_archive",[],|r|r.get::<_,i64>(0))?,"bytes":self.db.query_row("SELECT coalesce(sum(length(record)),0) FROM fifty_closed_archive",[],|r|r.get::<_,i64>(0))?});
+        s["fifty_archive"] = json!({
+        "count":self.db.query_row("SELECT count(*) FROM fifty_closed_archive",
+        [
+
+        ],
+        |r|r.get::<_,
+        i64>(0))?,
+        "bytes":self.db.query_row("SELECT coalesce(sum(length(record)),0) FROM fifty_closed_archive",
+        [
+
+        ],
+        |r|r.get::<_,
+        i64>(0))?
+        });
         s["wallet_cells"] = json!(self.wallet_cells()?);
         s["history"] = json!(self.rows(
             "SELECT rowid AS position,* FROM scan_history ORDER BY rowid",

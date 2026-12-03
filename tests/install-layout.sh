@@ -329,6 +329,15 @@ OLDSIGNER
     cmp "$UNIT" "$INSTALL_FIXTURE/expected-unit"
     test ! -s "$INSTALL_FIXTURE/commands"
     passed 'normal system setup installs a disabled Oracle unit while later code-only updates preserve it'
+    grep '^Wants=network-online.target oracle-node2-signer.service$' "$UNIT" >/dev/null
+    if grep '^Requires=.*oracle-node2-signer' "$UNIT"; then fail 'Signer failure still stops the scanner'; fi
+    sed '/^After=/a Requires=oracle-node2-signer.service' "$UNIT" | sed 's/^Wants=network-online.target oracle-node2-signer.service$/Wants=network-online.target/' > "$INSTALL_FIXTURE/previous-coupled-unit"
+    cp "$INSTALL_FIXTURE/previous-coupled-unit" "$UNIT"
+    : > "$INSTALL_FIXTURE/commands"
+    system_install || { cat "$INSTALL_FIXTURE/output" >&2; fail 'Previous signer-coupled unit upgrade failed'; }
+    cmp "$UNIT" "$INSTALL_FIXTURE/expected-unit"
+    if grep -E '^systemctl .*\b(start|enable|restart)\b' "$INSTALL_FIXTURE/commands"; then fail 'Unit upgrade started services'; fi
+    passed 'exact previous signer-coupled worker unit upgrades without starting services; scanner no longer requires signer lifetime'
     printf '\n# operator-specific service\n' >> "$UNIT"
     cp "$UNIT" "$INSTALL_FIXTURE/foreign-unit"
     : > "$INSTALL_FIXTURE/commands"
@@ -376,6 +385,34 @@ OLDSIGNER
         chmod 700 "$SUITE" "$FIXTURE_PACKAGE"
         passed 'default installation rejects non-root callers before any system action'
     fi
+
+    # Exercise the managed source-install branch with real release executables
+    # outside the source tree. Cargo is a fixture; account/service isolation stays on.
+    new_system_case
+    SOURCE_FIXTURE="$SUITE/source-package"
+    EXTERNAL_TARGET="$SUITE/external cargo target"
+    cp -a --reflink=auto "$FIXTURE_PACKAGE" "$SOURCE_FIXTURE"
+    mkdir -p "$EXTERNAL_TARGET/release"
+    mv "$SOURCE_FIXTURE/bin/oracle-node" "$EXTERNAL_TARGET/release/oracle-node"
+    mv "$SOURCE_FIXTURE/bin/oracle-signer" "$EXTERNAL_TARGET/release/oracle-signer"
+    cat > "$MOCK/cargo" <<'CARGO'
+#!/bin/sh
+[ "$*" = 'build --locked --release --bins' ] || exit 98
+printf '%s\n' "$*" > "$INSTALL_FIXTURE/cargo-arguments"
+CARGO
+    chmod 755 "$MOCK/cargo"
+    env PATH="$MOCK:/usr/sbin:/usr/bin:/sbin:/bin" CARGO_TARGET_DIR="$EXTERNAL_TARGET" \
+        ORACLE_INSTALL_TEST_MODE=1 ORACLE_INSTALL_TEST_ROOT="$INSTALL_FIXTURE" \
+        sh "$SOURCE_FIXTURE/install.sh" --software-only > "$INSTALL_FIXTURE/output" 2>&1 || {
+            cat "$INSTALL_FIXTURE/output" >&2; fail 'Managed external source-target fixture failed';
+        }
+    grep -Fx 'build --locked --release --bins' "$INSTALL_FIXTURE/cargo-arguments" >/dev/null
+    for EXECUTABLE in oracle-node oracle-signer; do
+        cmp "$EXTERNAL_TARGET/release/$EXECUTABLE" "$INSTALL_FIXTURE/opt/oracle-node2/bin/$EXECUTABLE"
+    done
+    test ! -e "$INSTALL_FIXTURE/var/lib/oracle-node2/wallet.json"
+    if grep -E '^systemctl |^kaspa-setup ' "$INSTALL_FIXTURE/commands"; then fail 'Managed source installation touched services or RPC'; fi
+    passed 'managed source install stages the validated node and signer from an external Cargo target'
 
 fi
 printf '%s total installer checks passed\n' "$COUNT"

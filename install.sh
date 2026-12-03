@@ -19,15 +19,17 @@ else
 fi
 cd "$PROJECT"
 sh tools/verify-compiler.sh
+BUILD_TARGET=${CARGO_TARGET_DIR:-"$PROJECT/target"}
+case "$BUILD_TARGET" in /*) ;; *) BUILD_TARGET="$PROJECT/$BUILD_TARGET" ;; esac
 if [ -x bin/oracle-node ]; then
   NODE_SOURCE=bin/oracle-node
 else
   # Cargo checks the source/lock/toolchain even when a previous binary exists.
   cargo build --locked --release --bins
-  NODE_SOURCE=target/release/oracle-node
+  NODE_SOURCE=$BUILD_TARGET/release/oracle-node
 fi
 SIGNER_SOURCE=bin/oracle-signer
-[ -x "$SIGNER_SOURCE" ] || SIGNER_SOURCE=target/release/oracle-signer
+[ -x "$SIGNER_SOURCE" ] || SIGNER_SOURCE=$BUILD_TARGET/release/oracle-signer
 # Validate a complete release before changing configuration, accounts or code.
 for SOURCE in "$NODE_SOURCE" "$SIGNER_SOURCE" bin/silverc; do
   [ -f "$SOURCE" ] && [ -x "$SOURCE" ] && [ ! -L "$SOURCE" ] || { echo 'Missing or unsafe release executable; build both node and signer before installation.' >&2; exit 1; }
@@ -38,7 +40,7 @@ NODE_VERSION=$("$NODE_SOURCE" --version) || { echo 'Node executable cannot run o
 SIGNER_VERSION=$("$SIGNER_SOURCE" --version) || { echo 'Signer executable cannot run on this host; existing installation retained.' >&2; exit 1; }
 [ -n "$NODE_VERSION" ] && [ "$SIGNER_VERSION" = "oracle-signer $NODE_VERSION" ] || { echo 'Node and signer release versions differ; existing installation retained.' >&2; exit 1; }
 if [ "$PORTABLE" = false ]; then
-  exec sh "$PROJECT/tools/install-system.sh" "$PROJECT" "$NODE_SOURCE" "$SOFTWARE_ONLY"
+  exec sh "$PROJECT/tools/install-system.sh" "$PROJECT" "$NODE_SOURCE" "$SIGNER_SOURCE" "$SOFTWARE_ONLY"
 fi
 # Refuse an old protocol before staging or replacing any executable.
 python3 "$PROJECT/tools/manage-signer.py" --check-update "$PREFIX/config.json"

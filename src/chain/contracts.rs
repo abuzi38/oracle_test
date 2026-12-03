@@ -70,25 +70,9 @@ pub fn token_program(amount: u64, owner: &[u8], scheme: u8) -> Result<Vec<u8>> {
         amount <= i64::MAX as u64 && owner.len() == 32,
         "invalid token state"
     );
-    ensure!(
-        hex::encode(Sha256::digest(TOKEN_PROFILE))
-            == "49f871c170076a24549baeb9a7db181464f5557b617db5b35e0450966b189754",
-        "token profile differs"
-    );
-    let p: Value = serde_json::from_slice(TOKEN_PROFILE)?;
-    ensure!(
-        p["runtime_template_hash"] == TEMPLATE
-            && hex::encode(Sha256::digest(TOKEN_ARTIFACT)) == text(&p["upstream_artifact_sha256"])?,
-        "token artifact differs"
-    );
-    let prefix = hex::decode(text(&p["runtime_template_prefix_hex"])?)?;
-    let suffix = hex::decode(text(&p["runtime_template_suffix_hex"])?)?;
-    ensure!(
-        prefix.len() == 1 && suffix.len() == 3885,
-        "token layout differs"
-    );
+    let layout = token_layout()?;
     let fields = [
-        hex::decode(TEMPLATE)?,
+        layout.template.to_vec(),
         (amount as i64).to_le_bytes().to_vec(),
         owner.to_vec(),
         vec![scheme],
@@ -102,5 +86,114 @@ pub fn token_program(amount: u64, owner: &[u8], scheme: u8) -> Result<Vec<u8>> {
         state.extend(f);
     }
     ensure!(state.len() == 145, "token state span differs");
-    Ok([prefix, state, suffix].concat())
+    let mut program = Vec::with_capacity(layout.prefix.len() + state.len() + layout.suffix.len());
+    program.extend_from_slice(&layout.prefix);
+    program.extend_from_slice(&state);
+    program.extend_from_slice(&layout.suffix);
+    Ok(program)
+}
+
+struct TokenLayout {
+    template: [u8; 32],
+    prefix: Vec<u8>,
+    suffix: Vec<u8>,
+}
+
+fn token_layout() -> Result<&'static TokenLayout> {
+    static LAYOUT: std::sync::OnceLock<std::result::Result<TokenLayout, String>> =
+        std::sync::OnceLock::new();
+    LAYOUT
+        .get_or_init(|| {
+            load_token_layout(TOKEN_PROFILE, TOKEN_ARTIFACT).map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn load_token_layout(profile: &[u8], artifact: &[u8]) -> Result<TokenLayout> {
+    ensure!(
+        hex::encode(Sha256::digest(profile))
+            == "49f871c170076a24549baeb9a7db181464f5557b617db5b35e0450966b189754",
+        "token profile differs"
+    );
+    let p: Value = serde_json::from_slice(profile)?;
+    ensure!(
+        p["runtime_template_hash"] == TEMPLATE
+            && hex::encode(Sha256::digest(artifact)) == text(&p["upstream_artifact_sha256"])?,
+        "token artifact differs"
+    );
+    let prefix = hex::decode(text(&p["runtime_template_prefix_hex"])?)?;
+    let suffix = hex::decode(text(&p["runtime_template_suffix_hex"])?)?;
+    ensure!(
+        prefix.len() == 1 && suffix.len() == 3885,
+        "token layout differs"
+    );
+    Ok(TokenLayout {
+        template: hex::decode(TEMPLATE)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("token template width"))?,
+        prefix,
+        suffix,
+    })
+}
+
+#[cfg(test)]
+mod token_layout_tests {
+    use super::*;
+
+    #[test]
+    fn cached_layout_matches_actual_artifact_for_fresh_token_states() -> Result<()> {
+        let first = token_layout()?;
+        let second = token_layout()?;
+        assert!(std::ptr::eq(first, second));
+        let artifacts = crate::stake_v5::artifacts()?;
+        let builder = artifacts.builder()?;
+        for amount in [0u64, 1, 21_000_000_000, i64::MAX as u64] {
+            for scheme in [0u8, 3] {
+                let owner = [7u8; 32];
+                let state = argent_runtime::state! {
+                    amount: amount as i64, owner: owner.to_vec(), owner_scheme: scheme,
+                    borrow_scheme: 0u8, borrow_guard: vec![0;32], extension_commitment: vec![0;32]
+                };
+                let expected = builder.genesis_output(crate::stake_v5::TOKEN_ACTOR, state, 1)?;
+                assert_eq!(
+                    spk(&token_program(amount, &owner, scheme)?),
+                    expected.script_public_key.script()
+                );
+            }
+        }
+        assert_ne!(
+            token_program(1, &[7; 32], 0)?,
+            token_program(2, &[7; 32], 0)?
+        );
+        assert_ne!(
+            token_program(1, &[7; 32], 0)?,
+            token_program(1, &[8; 32], 0)?
+        );
+        assert!(token_program(u64::MAX, &[7; 32], 0).is_err());
+        assert!(token_program(1, &[7; 31], 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn token_layout_requires_both_original_profile_and_artifact_pins() {
+        let mut profile = TOKEN_PROFILE.to_vec();
+        profile[0] ^= 1;
+        assert!(
+            load_token_layout(&profile, TOKEN_ARTIFACT)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("profile differs")
+        );
+        let mut artifact = TOKEN_ARTIFACT.to_vec();
+        artifact[0] ^= 1;
+        assert!(
+            load_token_layout(TOKEN_PROFILE, &artifact)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("artifact differs")
+        );
+    }
 }

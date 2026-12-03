@@ -1,10 +1,11 @@
 #!/bin/sh
 # Managed host installation. Keys are created only by an explicit operator command.
 set -eu
-[ "$#" -eq 3 ] || { echo 'Usage: install-system.sh /source/project node-source true|false' >&2; exit 2; }
+[ "$#" -eq 4 ] || { echo 'Usage: install-system.sh /source/project node-source signer-source true|false' >&2; exit 2; }
 PROJECT=$1
 NODE_SOURCE=$2
-SOFTWARE_ONLY=$3
+SIGNER_SOURCE=$3
+SOFTWARE_ONLY=$4
 fail() { echo "System installation: $*" >&2; exit 1; }
 [ "$(/usr/bin/id -u)" = 0 ] || fail 'Root is required; run sudo sh install.sh.'
 case "$SOFTWARE_ONLY" in true|false) ;; *) fail 'Invalid software-only setting.' ;; esac
@@ -163,8 +164,7 @@ SIGNERJSON
 # Existing root-owned signer policy must match before any executable changes.
 install -d -m 755 "$PREFIX" "$PREFIX/bin"
 case "$NODE_SOURCE" in /*) ;; *) NODE_SOURCE=$PROJECT/$NODE_SOURCE ;; esac
-SIGNER_SOURCE=$PROJECT/bin/oracle-signer
-[ -x "$SIGNER_SOURCE" ] || SIGNER_SOURCE=$PROJECT/target/release/oracle-signer
+case "$SIGNER_SOURCE" in /*) ;; *) SIGNER_SOURCE=$PROJECT/$SIGNER_SOURCE ;; esac
 sh "$PROJECT/tools/stage-executables.sh" "$PREFIX/bin" "$NODE_SOURCE" "$SIGNER_SOURCE" "$PROJECT/bin/silverc"
 install -d -m 755 "$PREFIX/libexec"
 install -m 755 "$PROJECT/tools/manage-signer.py" "$PREFIX/libexec/oracle-wallet-provision"
@@ -190,8 +190,13 @@ if [ "$SOFTWARE_ONLY" = false ]; then
             secure_root_path "$TARGET"
             if ! cmp -s "$EXPECTED" "$TARGET"; then
                 [ "$SERVICE" = oracle-node2.service ] || fail 'Existing signer service differs; it was left unchanged.'
-                sed '/^Requires=oracle-node2-signer.service$/d; /^ConditionPathExists=.*wallet-ready$/d; /^InaccessiblePaths=/d; /^PrivateDevices=yes$/d; s/ oracle-node2-signer.service$//' "$EXPECTED" > "$LEGACY"
-                cmp -s "$LEGACY" "$TARGET" || fail 'Existing Oracle service differs; it was left unchanged.'
+                # Recognize the exact previous signer-coupled unit, then the
+                # earlier public-worker unit. Never adopt arbitrary service edits.
+                sed '/^After=/a Requires=oracle-node2-signer.service' "$EXPECTED" | sed 's/^Wants=network-online.target oracle-node2-signer.service$/Wants=network-online.target/' > "$LEGACY"
+                if ! cmp -s "$LEGACY" "$TARGET"; then
+                    sed '/^Requires=oracle-node2-signer.service$/d; /^ConditionPathExists=.*wallet-ready$/d; /^InaccessiblePaths=/d; /^PrivateDevices=yes$/d; s/ oracle-node2-signer.service$//' "$EXPECTED" > "$LEGACY"
+                    cmp -s "$LEGACY" "$TARGET" || fail 'Existing Oracle service differs; it was left unchanged.'
+                fi
                 install -m 644 "$EXPECTED" "$TARGET"
                 systemctl daemon-reload
             fi

@@ -167,7 +167,11 @@ pub(super) fn send(r: &Value, k: &Keypair) -> Result<Value> {
         let m = mass(&mut measured, &entries)?;
         let needed = fee_policy.required(m, &measured)?;
         if needed > ceiling {
-            return Err("fee ceiling exceeded".into());
+            return Err(crate::wallet::FeeCeilingExceeded {
+                required: needed,
+                ceiling,
+            }
+            .into());
         }
         if fee < needed {
             fee = needed;
@@ -198,9 +202,17 @@ pub(super) fn send(r: &Value, k: &Keypair) -> Result<Value> {
                 return Err("transfer compute exceeded".into());
             }
         }
-        return Ok(
-            json!({"txid":signed.id().to_string(),"transaction":rpc(&signed),"fee_sompi":fee.to_string(),"mass":m,"inputs":points.iter().map(|p|json!({"txid":p.transaction_id.to_string(),"index":p.index})).collect::<Vec<_>>(),"vm_checked":true}),
-        );
+        return Ok(json!({
+        "txid":signed.id().to_string(),
+        "transaction":rpc(&signed),
+        "fee_sompi":fee.to_string(),
+        "mass":m,
+        "inputs":points.iter().map(|p|json!({
+        "txid":p.transaction_id.to_string(),
+        "index":p.index
+        })).collect::<Vec<_>>(),
+        "vm_checked":true
+        }));
     }
     Err("transfer fee convergence failed".into())
 }

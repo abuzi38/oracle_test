@@ -18,7 +18,7 @@ impl Chain {
         let bytes = serde_json::to_vec(&v)?.len();
         ensure!(
             bytes <= self.limits.max_block_bytes,
-            "DAG body exceeds capacity"
+            "DAG body exceeds capacity: {bytes} bytes; increase scan.max_block_bytes and max_cache_bytes"
         );
         while bytes > self.limits.max_cache_bytes - self.cache_bytes {
             let key = self
@@ -164,7 +164,7 @@ impl Chain {
         )?;
         ensure!(
             serde_json::to_vec(&response)?.len() <= self.limits.max_response_bytes,
-            "accepted chain response exceeds capacity"
+            "accepted chain response exceeds capacity; increase scan.max_response_bytes; cursor retained"
         );
         let removed = response
             .get("removedChainBlockHashes")
@@ -233,7 +233,7 @@ impl Chain {
                             .context("acceptance group byte overflow")?;
                         ensure!(
                             *found_bytes <= group_limit,
-                            "acceptance group exceeds capacity"
+                            "acceptance group exceeds capacity; increase scan.max_scan_bytes; cursor retained"
                         );
                         found_daa.insert(id.to_owned(), b["header"]["daaScore"].clone());
                         found.insert(id.into(), tx.clone());
@@ -275,11 +275,29 @@ impl Chain {
                 "accepted transaction body missing/pruned; cursor retained"
             );
             let stamp = uint(&header["accepted_at_ms"])?;
-            let events:Vec<Value>=ids.iter().map(|id|json!({"txid":id,"transaction":found[id],"accepting_block":anchor,"accepted_at_ms":stamp,"creation_daa_score":found_daa.get(id),"acceptance_daa_score":block["header"]["daaScore"]})).collect();
+            let events: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    json!({
+                    "txid":id,
+                    "transaction":found[
+                    id
+                    ],
+                    "accepting_block":anchor,
+                    "accepted_at_ms":stamp,
+                    "creation_daa_score":found_daa.get(id),
+                    "acceptance_daa_score":block[
+                    "header"
+                    ][
+                    "daaScore"
+                    ]
+                    })
+                })
+                .collect();
             let size = serde_json::to_vec(&events)?.len();
             ensure!(
                 size <= self.limits.max_scan_bytes,
-                "acceptance group exceeds capacity"
+                "acceptance group exceeds capacity; increase scan.max_scan_bytes; cursor retained"
             );
             if size > self.limits.max_scan_bytes - total {
                 break;

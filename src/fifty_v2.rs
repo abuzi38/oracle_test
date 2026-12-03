@@ -13,7 +13,26 @@ pub struct AnchorReclaimRequest {
     pub consumer: Option<ChainCell>,
     pub funding: FundingInput,
 }
+/// Immutable artifact verification and parsing run once per process. Each caller
+/// receives its own adapter handle; transaction and chain state are never cached.
 pub fn embedded() -> Result<FiftyAdapter> {
+    static ADAPTER: std::sync::OnceLock<std::result::Result<FiftyAdapter, String>> =
+        std::sync::OnceLock::new();
+    cached_adapter(&ADAPTER, load_embedded)
+}
+
+fn cached_adapter(
+    cache: &std::sync::OnceLock<std::result::Result<FiftyAdapter, String>>,
+    initialize: impl FnOnce() -> Result<FiftyAdapter>,
+) -> Result<FiftyAdapter> {
+    cache
+        .get_or_init(|| initialize().map_err(|error| format!("{error:#}")))
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn load_embedded() -> Result<FiftyAdapter> {
     let raw: [&[u8]; 6] = [
         include_bytes!("../contracts/fifty-v2/artifacts/job/artifact.json"),
         include_bytes!("../contracts/stake-v5/build/artifact.json"),
@@ -133,4 +152,26 @@ pub fn prepare_anchor_reclaim(
         .output(r.funding.change_script.clone(), None, change);
     entries.push(r.funding.utxo.clone());
     adapter.finish(ctx, entries, states, slots, funding_index)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn artifact_initialization_failure_is_cached_and_propagated() {
+        let cache = std::sync::OnceLock::new();
+        let first = cached_adapter(&cache, || anyhow::bail!("fixture artifact pin differs"));
+        assert_eq!(
+            first.err().unwrap().to_string(),
+            "fixture artifact pin differs"
+        );
+        let again = cached_adapter(&cache, || {
+            panic!("failed artifacts must not be reinitialized")
+        });
+        assert_eq!(
+            again.err().unwrap().to_string(),
+            "fixture artifact pin differs"
+        );
+    }
 }

@@ -71,6 +71,7 @@ impl Daemon {
         ensure!(!self.stopping, "daemon is shutting down");
         // A failed tick never inherits a prior catch-up hint and spins on it.
         self.discovery_healthy = false;
+        self.fifty.set_chain_healthy(false);
         self.discovery_more = false;
         let time = now();
         self.store
@@ -86,6 +87,7 @@ impl Daemon {
             }
         };
         let discovery_error = discovery_failure.is_some();
+        self.fifty.set_chain_healthy(self.discovery_healthy);
         if self.discovery_healthy {
             self.fifty.pulse();
         }
@@ -103,30 +105,18 @@ impl Daemon {
             return Ok(Duration::ZERO);
         }
         let mut delay = Duration::from_secs(self.config.poll_seconds);
+        if !self.fifty.enabled() {
+            return Ok(delay);
+        }
         let current = now();
-        for row in self.store.fifty_jobs()? {
-            if row["record"]["manifest"]["profile"] != crate::fifty_manifest::PROFILE_V2 {
-                continue;
-            }
-            if row["status"] != "ready" {
-                continue;
-            }
-            let query = uint(&row["record"]["manifest"]["query_at"])?;
-            if query > current {
-                delay = delay.min(Duration::from_secs(query - current));
-            } else {
-                let cell: crate::fifty::ChainCell =
-                    serde_json::from_value(row["record"]["job"].clone())?;
-                let view = crate::fifty::adapter_for_cell(&cell)?.validate_job(&cell)?;
-                let already_answered = self.wallet_state.as_ref().is_some_and(|w| {
-                    view.records
-                        .iter()
-                        .any(|r| hex::encode(&r[..32]) == w.node_key)
-                });
-                if view.phase < 2 && !already_answered {
-                    delay = delay.min(Duration::from_secs(1));
-                }
-            }
+        if let Some(query) = self.store.next_fifty_query(current)? {
+            delay = delay.min(Duration::from_secs(query.saturating_sub(current)));
+        }
+        // Scheduling is only a wake hint. Indexed due-work lookup avoids
+        // rebuilding every job's contract and hash tree on every scan turn.
+        // Executor still validates each accepted cell before any API or signing.
+        if self.store.has_fifty_due(current)? {
+            delay = delay.min(Duration::from_secs(1));
         }
         Ok(delay)
     }

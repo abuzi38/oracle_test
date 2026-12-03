@@ -1,6 +1,8 @@
 //! Bounded public HTTPS collection. Credentials never enter observations or errors.
 mod control;
 mod fifty;
+mod outcome;
+pub use outcome::NoValidNumericSources;
 mod request;
 mod response;
 mod transport;
@@ -138,7 +140,7 @@ impl HttpWorker {
         );
         let started = Instant::now();
         let deadline = started + Duration::from_secs(end - started_at);
-        let observations: Vec<Value> = std::thread::scope(|scope| {
+        let observations: Vec<Value> = std::thread::scope(|scope| -> Result<Vec<Value>> {
             let handles: Vec<_> = sources
                 .iter()
                 .enumerate()
@@ -164,27 +166,30 @@ impl HttpWorker {
                 .collect();
             handles
                 .into_iter()
-                .enumerate()
-                .map(|(index, h)| {
-                    h.ok().and_then(|h| h.join().ok()).unwrap_or_else(
-                        || json!({"source_index":index,"status":"error","error":"fetch_failed"}),
-                    )
+                .map(|handle| {
+                    let handle = handle.map_err(anyhow::Error::from)?;
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("source worker panicked"))
                 })
                 .collect()
-        });
+        })?;
         let successes: Vec<_> = observations
             .iter()
             .filter(|v| v["status"] == "ok")
             .collect();
-        ensure!(
-            successes.len()
-                >= minimum.unwrap_or_else(|| job["policy"]["min"]
-                    .as_u64()
-                    .unwrap_or(sources.len() as u64)
-                    as usize),
-            "minimum successful sources not met"
-        );
         ensure!(!cancellation.is_cancelled(), "collection cancelled");
+        let required = minimum.unwrap_or_else(|| {
+            job["policy"]["min"]
+                .as_u64()
+                .unwrap_or(sources.len() as u64) as usize
+        });
+        if successes.len() < required {
+            if minimum.is_some() {
+                return Err(outcome::completed_failure(&observations));
+            }
+            bail!("minimum successful sources not met");
+        }
         ensure!(Instant::now() < deadline, "collection window elapsed");
         let result = json!({"round_index":round_index,"target":target,"collected_at":started_at+started.elapsed().as_secs(),"observations":observations});
         crate::protocol::canonical(&result)?;
@@ -228,7 +233,16 @@ impl HttpWorker {
                     ),
             );
             let fetched = (|| {
-                let _slot = self.slots.acquire_cancellable(deadline, cancellation)?;
+                let _slot = self
+                    .slots
+                    .acquire_cancellable(deadline, cancellation)
+                    .map_err(|error| {
+                        if error.0 == "cancelled" {
+                            error
+                        } else {
+                            FetchError("http_budget_unavailable")
+                        }
+                    })?;
                 if cancellation.is_cancelled() {
                     return Err(FetchError("cancelled"));
                 }
@@ -292,3 +306,6 @@ impl HttpWorker {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod outcome_tests;

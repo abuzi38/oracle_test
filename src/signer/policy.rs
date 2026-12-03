@@ -67,7 +67,29 @@ pub(super) fn request(
         // reference independently, as well as all actual inputs after building.
         let proof = crate::wallet::native::fifty::proof(&job.outpoint, &job.utxo);
         let address = crate::chain::contracts::address(job.utxo.script_public_key.script())?;
-        let reference = serde_json::json!({"inputs":[{"txid":job.outpoint.transaction_id.to_string(),"index":job.outpoint.index}],"transaction":{"inputs":[{"previousOutpoint":proof["outpoint"]}]},"input_utxos":[proof],"input_addresses":[address]});
+        let reference = serde_json::json!({
+        "inputs":[
+        {
+        "txid":job.outpoint.transaction_id.to_string(),
+        "index":job.outpoint.index
+        }
+        ],
+        "transaction":{
+        "inputs":[
+        {
+        "previousOutpoint":proof[
+        "outpoint"
+        ]
+        }
+        ]
+        },
+        "input_utxos":[
+        proof
+        ],
+        "input_addresses":[
+        address
+        ]
+        });
         operator::validate_inputs(chain, &reference)?;
         return Ok(());
     }
@@ -172,7 +194,14 @@ mod tests {
     fn synchronized_rpc_cannot_be_substituted_by_request_fields() -> Result<()> {
         let chain = Chain::new(Arc::new(MockRpc), Path::new("/unused"));
         let key = "11".repeat(32);
-        let mut request = json!({"node_key":key,"network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),"max_fee_sompi":"100","observed_daa_score":"101","rpc_server":"attacker","compiler":"attacker"});
+        let mut request = json!({
+        "node_key":key,
+        "network_id":hex::encode(crate::governance::network_id("kaspa-mainnet")),
+        "max_fee_sompi":"100",
+        "observed_daa_score":"101",
+        "rpc_server":"attacker",
+        "compiler":"attacker"
+        });
         assert!(super::request(&chain, &key, "attested-claim", &mut request, 100).is_err());
         request["observed_daa_score"] = "100".into();
         assert!(super::request(&chain, &key, "attested-claim", &mut request, 100).is_err());
@@ -198,8 +227,33 @@ mod tests {
             &key,
         )
         .to_string();
-        let funding = json!({"outpoint":{"transactionId":"11".repeat(32),"index":0},"utxoEntry":{"amount":"1000000000","scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{}ac",hex::encode(key))},"blockDaaScore":"50","isCoinbase":false}});
-        let request = json!({"operation":"send-kas","node_key":hex::encode(key),"recipient":address,"amount_raw":"100000000","funding_utxos":[funding],"fee_rate_milli":"1000","max_fee_sompi":"10000000"});
+        let funding = json!({
+        "outpoint":{
+        "transactionId":"11".repeat(32),
+        "index":0
+        },
+        "utxoEntry":{
+        "amount":"1000000000",
+        "scriptPublicKey":{
+        "version":0,
+        "scriptPublicKey":format!("20{}ac",
+        hex::encode(key))
+        },
+        "blockDaaScore":"50",
+        "isCoinbase":false
+        }
+        });
+        let request = json!({
+        "operation":"send-kas",
+        "node_key":hex::encode(key),
+        "recipient":address,
+        "amount_raw":"100000000",
+        "funding_utxos":[
+        funding
+        ],
+        "fee_rate_milli":"1000",
+        "max_fee_sompi":"10000000"
+        });
         let signed = crate::wallet::native::run_with_key(&request, &pair)
             .map_err(|_| anyhow::anyhow!("synthetic transaction build failed"))?;
         let chain = Chain::new(Arc::new(FundingRpc(funding.clone())), Path::new("/unused"));

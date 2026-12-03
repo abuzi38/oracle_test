@@ -9,13 +9,7 @@
   "max_fee_sompi": 50000000,
   "governance_registration": null,
   "storage": {
-    "max_jobs": 256,
-    "max_reports": 4096,
-    "max_wallet_cells": 2048,
-    "max_report_bytes": 2097152,
-    "max_db_bytes": 67108864,
-    "max_outbox_bytes": 33554432,
-    "max_wallet_bytes": 8388608
+    "max_report_bytes": 2097152
   },
   "max_funding_inputs": 20,
   "shutdown_grace_seconds": 5,

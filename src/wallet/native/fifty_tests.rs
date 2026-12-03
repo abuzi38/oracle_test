@@ -74,9 +74,11 @@ fn validate_public_input_api(prepared: &Value) -> anyhow::Result<()> {
         fn call(&self, method: &str, _: &Value) -> anyhow::Result<Value> {
             match method {
                 "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
-                "getBlockDagInfo" => Ok(
-                    json!({"networkName":"kaspa-mainnet","pastMedianTime":(crate::config::now()*1000).to_string(),"virtualDaaScore":(BIRTH+fifty::WAIT+3).to_string()}),
-                ),
+                "getBlockDagInfo" => Ok(json!({
+                "networkName":"kaspa-mainnet",
+                "pastMedianTime":(crate::config::now()*1000).to_string(),
+                "virtualDaaScore":(BIRTH+fifty::WAIT+3).to_string()
+                })),
                 "getUtxosByAddresses" => Ok(json!({"entries":self.0})),
                 _ => anyhow::bail!("unexpected public-input RPC"),
             }
@@ -229,7 +231,17 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
         manifest,
         funding: funding(93, &key),
     };
-    let activated = build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation signing")?;
+    let activated = build(
+        &json!({
+        "operation":"fifty-activate",
+        "activation":activation,
+        "node_key":hex::encode(node),
+        "max_fee_sompi":"50000000"
+        }),
+        &key,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))
+    .context("activation signing")?;
     assert!(
         !activated["input_addresses"]
             .as_array()
@@ -286,10 +298,30 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
     reaccepted_activation.job.utxo.block_daa_score = BIRTH + 9;
     reaccepted_activation.pledge.utxo.block_daa_score = BIRTH + 9;
     reaccepted_activation.token.utxo.block_daa_score = BIRTH + 9;
-    let changed_activation=build(&json!({"operation":"fifty-activate","activation":reaccepted_activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("activation reacceptance signing")?;
+    let changed_activation = build(
+        &json!({
+        "operation":"fifty-activate",
+        "activation":reaccepted_activation,
+        "node_key":hex::encode(node),
+        "max_fee_sompi":"50000000"
+        }),
+        &key,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))
+    .context("activation reacceptance signing")?;
     validate_public_input_api(&changed_activation)?;
     assert_ne!(changed_activation["txid"], activated["txid"]);
-    let restored_activation=build(&json!({"operation":"fifty-activate","activation":activation,"node_key":hex::encode(node),"max_fee_sompi":"50000000"}),&key).map_err(|e|anyhow::anyhow!(e.to_string())).context("restored activation signing")?;
+    let restored_activation = build(
+        &json!({
+        "operation":"fifty-activate",
+        "activation":activation,
+        "node_key":hex::encode(node),
+        "max_fee_sompi":"50000000"
+        }),
+        &key,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))
+    .context("restored activation signing")?;
     assert_eq!(restored_activation["transaction"], activated["transaction"]);
     let mut active = unpack(&activated, BIRTH + 11)?;
     let job = active.remove(0);
@@ -397,7 +429,19 @@ fn protected_wallet_builds_receipt_admission_reward_and_rejects_redirects() -> a
         .remove("stake_identity")
         .unwrap();
     let funding = funding(97, &key);
-    let reclaim_request = json!({"operation":"stake-v5-reclaim","node_key":hex::encode(node),"network_id":hex::encode(network),"receipt":descriptor,"stake":identity,"funding_utxos":[proof(&funding.outpoint,&funding.utxo)],"fee_rate_milli":"100000","max_fee_sompi":"50000000"});
+    let reclaim_request = json!({
+    "operation":"stake-v5-reclaim",
+    "node_key":hex::encode(node),
+    "network_id":hex::encode(network),
+    "receipt":descriptor,
+    "stake":identity,
+    "funding_utxos":[
+    proof(&funding.outpoint,
+    &funding.utxo)
+    ],
+    "fee_rate_milli":"100000",
+    "max_fee_sompi":"50000000"
+    });
     let mut reclaimed =
         crate::stake_v5::builder::build("stake-v5-reclaim", &reclaim_request, &key)?;
     crate::wallet::operator::attach_input_proofs(&mut reclaimed, &reclaim_request)?;

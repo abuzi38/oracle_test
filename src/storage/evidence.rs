@@ -104,7 +104,27 @@ mod tests {
             s.mark_wallet_transaction(&h(tx), "expired")?;
             expected.push(p);
         }
-        let receipt = json!({"txid":h(4),"transaction":{"outputs":[{"receipt":"public"}]},"inputs":[],"envelope":{"stake":{"amount":"3000"},"answer":{"value":"42"}}});
+        let receipt = json!({
+        "txid":h(4),
+        "transaction":{
+        "outputs":[
+        {
+        "receipt":"public"
+        }
+        ]
+        },
+        "inputs":[
+
+        ],
+        "envelope":{
+        "stake":{
+        "amount":"3000"
+        },
+        "answer":{
+        "value":"42"
+        }
+        }
+        });
         s.save_wallet_transaction(&receipt, "prepared")?;
         s.mark_wallet_transaction(&h(4), "expired")?;
         expected.push(receipt);
@@ -134,7 +154,32 @@ mod tests {
             "INSERT INTO wallet_transactions VALUES(?,?,'expired')",
             params![h(1), canonical(&p)?],
         )?;
-        let receipt = json!({"txid":h(2),"transaction":{"outputs":["receipt"]},"inputs":[],"fifty_origin":{"stake_origin":{"transactionId":h(900),"index":0}},"next_states":[[2,"stake",{"receipt":true}]]});
+        let receipt = json!({
+        "txid":h(2),
+        "transaction":{
+        "outputs":[
+        "receipt"
+        ]
+        },
+        "inputs":[
+
+        ],
+        "fifty_origin":{
+        "stake_origin":{
+        "transactionId":h(900),
+        "index":0
+        }
+        },
+        "next_states":[
+        [
+        2,
+        "stake",
+        {
+        "receipt":true
+        }
+        ]
+        ]
+        });
         s.db.execute(
             "INSERT INTO fifty_variants VALUES(?,?,?)",
             params![h(2), h(2), canonical(&receipt)?],

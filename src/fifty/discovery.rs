@@ -1,4 +1,7 @@
 use super::*;
+mod companions;
+mod witness;
+use witness::{journal_pushes, script_pushes};
 impl FiftyAdapter {
     /// Reconstruct public wallet or covenant authority jobs from their canonical manifest and
     /// authenticate the resulting program against the actual chain script hash.
@@ -20,7 +23,16 @@ impl FiftyAdapter {
             .context("query_at overflow")?;
         let n = manifest["sources"].as_array().context("sources")?.len() as i64;
         let network = crate::governance::network_id("kaspa-mainnet").to_vec();
-        let base = state! {data:initial_data(),network:network,manifestHash:hash(&raw).to_vec(),queryAt:query,sourceCount:n,authorityKind:0i64,walletOwner:owner,callerId:vec![0;32]};
+        let base = state! {
+            data: initial_data(),
+            network: network,
+            manifestHash: hash(&raw).to_vec(),
+            queryAt: query,
+            sourceCount: n,
+            authorityKind: 0i64,
+            walletOwner: owner,
+            callerId: vec![0;32]
+        };
         let Some((transport_manifest, caller_id)) = parse_manifest_payload(&tx.payload)? else {
             return Ok(vec![]);
         };
@@ -32,22 +44,38 @@ impl FiftyAdapter {
             base.insert("authorityKind".into(), ArtifactValue::Int(1));
             base.insert("callerId".into(), ArtifactValue::Bytes(id.to_vec()));
         }
+        // Witnesses are independent of the output under examination. Parse them
+        // once, rather than once per covenant output, and ignore duplicate hints.
+        let mut candidates = vec![base.clone()];
+        let mut journals = HashSet::from([initial_data()]);
+        let mut origins = HashSet::new();
+        for input in &tx.inputs {
+            for journal in journal_pushes(&input.signature_script) {
+                if journals.insert(journal.clone()) {
+                    let mut state = base.clone();
+                    state.insert("data".into(), ArtifactValue::Bytes(journal));
+                    candidates.push(state);
+                }
+            }
+            let pushes = script_pushes(&input.signature_script).unwrap_or_default();
+            if let (Some(author), Some(index)) = (pushes.first(), pushes.get(1))
+                && author.len() == 32
+                && let Ok(index) = deserialize_i64(index, false)
+                && (0..=u32::MAX as i64).contains(&index)
+            {
+                origins.insert(TransactionOutpoint::new(
+                    kaspa_consensus_core::Hash::from_bytes(author.as_slice().try_into()?),
+                    index as u32,
+                ));
+            }
+        }
         let mut found = vec![];
         for (i, o) in tx.outputs.iter().enumerate() {
             if o.covenant.is_none() {
                 continue;
             }
-            let mut candidates = vec![base.clone()];
-            // Runtime witnesses include the exact successor's 6172-byte data field.
-            for input in &tx.inputs {
-                for d in journal_pushes(&input.signature_script) {
-                    let mut s = base.clone();
-                    s.insert("data".into(), ArtifactValue::Bytes(d));
-                    candidates.push(s);
-                }
-            }
-            for state in candidates {
-                let Ok(cell) = ChainCell::from_tx(tx, i as u32, daa, JOB, state) else {
+            for state in &candidates {
+                let Ok(cell) = ChainCell::from_tx(tx, i as u32, daa, JOB, state.clone()) else {
                     continue;
                 };
                 if self.validate_job(&cell).is_err() {
@@ -58,47 +86,26 @@ impl FiftyAdapter {
                     let Some(input) = tx.inputs.get(binding.authorizing_input as usize) else {
                         continue;
                     };
-                    let mut canonical = tx.clone();
-                    canonical.outputs[i].covenant = None;
-                    if canonical
-                        .populate_genesis_covenants(&[
-                            kaspa_consensus_core::tx::GenesisCovenantGroup::new(
-                                binding.authorizing_input,
-                                vec![i as u32],
-                            ),
-                        ])
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if canonical.outputs[i].covenant != o.covenant {
+                    let mut output = o.clone();
+                    output.covenant = None;
+                    let expected = kaspa_consensus_core::hashing::covenant_id::covenant_id(
+                        input.previous_outpoint,
+                        std::iter::once((i as u32, &output)),
+                    );
+                    if expected != binding.covenant_id {
                         continue;
                     }
                     input.previous_outpoint
                 } else {
-                    let mut origin = None;
-                    for input in &tx.inputs {
-                        let pushes = script_pushes(&input.signature_script).unwrap_or_default();
-                        if let Some(p) = pushes.first()
-                            && p.len() == 32
-                        {
-                            let idx = pushes
-                                .get(1)
-                                .and_then(|b| deserialize_i64(b, false).ok())
-                                .unwrap_or(0);
-                            if (0..=u32::MAX as i64).contains(&idx) {
-                                origin = Some(TransactionOutpoint::new(
-                                    kaspa_consensus_core::Hash::from_bytes(
-                                        p.as_slice().try_into()?,
-                                    ),
-                                    idx as u32,
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    let Some(origin) = origin else { continue };
-                    origin
+                    // Funding inputs may contain unrelated 32-byte pushes. Only
+                    // a reconstructed matching CovenantID proves the job origin.
+                    let Some(origin) = origins
+                        .iter()
+                        .find(|origin| self.validate_job_origin(&cell, origin).is_ok())
+                    else {
+                        continue;
+                    };
+                    *origin
                 };
                 if self.validate_job_origin(&cell, &origin).is_err() {
                     continue;
@@ -213,96 +220,6 @@ impl FiftyAdapter {
             }
         }
         Ok(None)
-    }
-}
-fn script_pushes(script: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut out = vec![];
-    let mut p = 0;
-    while p < script.len() {
-        let op = script[p];
-        p += 1;
-        let n = match op {
-            0 => {
-                out.push(vec![]);
-                continue;
-            }
-            1..=75 => op as usize,
-            76 => {
-                ensure!(p < script.len(), "pushdata1");
-                let n = script[p] as usize;
-                p += 1;
-                n
-            }
-            77 => {
-                ensure!(p + 2 <= script.len(), "pushdata2");
-                let n = u16::from_le_bytes(script[p..p + 2].try_into()?) as usize;
-                p += 2;
-                n
-            }
-            78 => {
-                ensure!(p + 4 <= script.len(), "pushdata4");
-                let n = u32::from_le_bytes(script[p..p + 4].try_into()?) as usize;
-                p += 4;
-                n
-            }
-            79 => {
-                out.push(vec![129]);
-                continue;
-            }
-            81..=96 => {
-                out.push(vec![op - 80]);
-                continue;
-            }
-            _ => continue,
-        };
-        ensure!(p + n <= script.len(), "push bounds");
-        out.push(script[p..p + n].to_vec());
-        p += n;
-    }
-    Ok(out)
-}
-fn journal_pushes(script: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = vec![];
-    for p in script_pushes(script).unwrap_or_default() {
-        if p.len() == 6172 {
-            out.push(p);
-        } else if p.len() > 6172 {
-            for p in script_pushes(&p).unwrap_or_default() {
-                if p.len() == 6172 {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    out
-}
-impl FiftyAdapter {
-    pub fn discover_job_companions(
-        &self,
-        job: &ChainCell,
-        tx: &Transaction,
-        daa: u64,
-    ) -> Result<(ChainCell, ChainCell)> {
-        let view = self.validate_job(job)?;
-        ensure!(view.phase < 3, "closed job has no pledge");
-        let ps = state! {authorityKind:int(&job.state,"authorityKind")?,walletOwner:bytes(&job.state,"walletOwner")?.to_vec(),callerId:bytes(&job.state,"callerId")?.to_vec(),tokenId:hex::decode(TOKEN)?,tokenTemplateHash:hex::decode(TEMPLATE)?,tokenPrefixLen:1i64,tokenSuffixLen:3885i64,tokenExtension:vec![0;32],tokenDecimals:8i64,boundJobId:if view.phase==0{vec![0;32]}else{job.id()?.as_bytes().to_vec()}};
-        let pledge = ChainCell::from_tx(tx, 1, daa, PLEDGE, ps)?;
-        self.validate_cell(&pledge)?;
-        if view.phase > 0 {
-            ensure!(
-                bytes(&job.state, "data")?[49..81] == pledge.id()?.as_bytes(),
-                "pledge binding"
-            );
-        }
-        let ts = token_state(
-            PLEDGE_ATOMS,
-            pledge.utxo.script_public_key.script()[2..34].to_vec(),
-            3,
-        );
-        let token = ChainCell::from_tx(tx, 2, daa, TOKEN_ACTOR, ts)?;
-        self.validate_cell(&token)?;
-        ensure!(token.id()?.to_string() == TOKEN, "pledge token id");
-        Ok((pledge, token))
     }
 }
 impl FiftyAdapter {

@@ -47,26 +47,43 @@ impl HttpWorker {
         let hash = crate::fifty_manifest::hash(manifest)?;
         let mut result =
             self.collect_validated(&transport, 0, Some(now), cancellation, &hash, Some(1))?;
-        let candidates: Vec<Value> = result["observations"]
-            .as_array()
+        let mut candidates = Vec::new();
+        for observation in result["observations"]
+            .as_array_mut()
             .context("observations")?
-            .iter()
-            .filter(|o| o["status"] == "ok")
-            .filter_map(|o| numeric_value(o).ok().map(|value| (o.clone(), value)))
-            .map(|(mut o, value)| {
-                o["numeric_value"] = json!(value);
-                o
-            })
-            .collect();
-        ensure!(
-            !candidates.is_empty(),
-            "no successful numeric source response"
-        );
+        {
+            if observation["status"] != "ok" {
+                continue;
+            }
+            match numeric_value(observation) {
+                Ok(value) => candidates.push((observation["source_index"].clone(), value)),
+                Err(_) => {
+                    // Retain a hash and metadata for excluded bounded lexemes;
+                    // only representable numeric values enter source selection.
+                    if let Some(raw) = observation["value"].as_str() {
+                        observation["value_sha256"] =
+                            json!(hex::encode(Sha256::digest(raw.as_bytes())));
+                    }
+                    observation
+                        .as_object_mut()
+                        .context("observation object")?
+                        .remove("value");
+                    observation["status"] = json!("error");
+                    observation["error"] = json!("invalid_numeric_value");
+                }
+            }
+        }
+        ensure!(!cancellation.is_cancelled(), "collection cancelled");
+        if candidates.is_empty() {
+            return Err(outcome::completed_failure(
+                result["observations"].as_array().context("observations")?,
+            ));
+        }
         let chosen =
             &candidates[random_index(candidates.len(), std::fs::File::open("/dev/urandom")?)?];
         result["manifest_hash"] = json!(hash);
-        result["selected_source_index"] = chosen["source_index"].clone();
-        result["selected_value"] = chosen["numeric_value"].clone();
+        result["selected_source_index"] = chosen.0.clone();
+        result["selected_value"] = json!(chosen.1);
         result["source_policy"] = json!(crate::fifty_manifest::SOURCE_POLICY);
         result["query_at"] = json!(query);
         Ok(result)
@@ -81,6 +98,80 @@ mod tests {
         assert_eq!(random_index(1, &[255][..])?, 0);
         assert!(random_index(3, &[255][..]).is_err());
         assert!(random_index(0, &[0][..]).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod retained_evidence_tests {
+    use super::*;
+    struct MixedSources(Vec<u8>);
+    impl Transport for MixedSources {
+        fn fetch(&self, request: Request, _: Instant) -> std::result::Result<Response, FetchError> {
+            Ok(Response {
+                bytes: if request.url.path() == "/large" {
+                    self.0.clone()
+                } else {
+                    br#"{"price":42}"#.to_vec()
+                },
+                encoding: "identity".into(),
+            })
+        }
+    }
+    fn collect_mixed_sources(body: Vec<u8>) -> Result<Value> {
+        let worker = HttpWorker::with_transport(json!({}), Arc::new(MixedSources(body)))?;
+        let source = |path| {
+            json!({
+                "url":format!("https://api.example.com/{path}"),
+                "profile":"get-json/1",
+                "select":{"kind":"pointer","path":"/price"},
+                "as":"json","stamp":null,"limit":4194304
+            })
+        };
+        let manifest = crate::fifty_manifest::make_manifest(
+            &json!({"name":"mixed sources","query_at":1_000_000_000,
+                "sources":[source("large"),source("numeric")]}),
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            &"11".repeat(32),
+        )?;
+        worker.collect_fifty(&manifest, Some(1_000_000_000), &Cancellation::default())
+    }
+    #[test]
+    fn bounded_nonnumeric_value_is_compacted_without_affecting_numeric_selection() -> Result<()> {
+        let invalid_value = format!("\"{}\"", "x".repeat(12 * 1024));
+        let body = format!("{{\"price\":{invalid_value}}}").into_bytes();
+        let body_hash = hex::encode(Sha256::digest(&body));
+        let observation = collect_mixed_sources(body)?;
+        assert_eq!(observation["selected_source_index"], 1);
+        assert_eq!(observation["selected_value"], "42");
+        let excluded = &observation["observations"][0];
+        assert_eq!(excluded["status"], "error");
+        assert_eq!(excluded["error"], "invalid_numeric_value");
+        assert!(excluded.get("value").is_none());
+        assert_eq!(
+            excluded["value_sha256"],
+            hex::encode(Sha256::digest(invalid_value.as_bytes()))
+        );
+        assert_eq!(excluded["response_sha256"], body_hash);
+        assert_eq!(observation["observations"][1]["value"], "42");
+        assert!(crate::protocol::canonical(&observation)?.len() < 2048);
+        Ok(())
+    }
+    #[test]
+    fn oversized_selected_token_is_rejected_without_blocking_numeric_source() -> Result<()> {
+        // The source body fits its transport budget; the selected token exceeds
+        // the independent 16-KiB extraction bound and never reaches compaction.
+        let body = format!("{{\"price\":\"{}\"}}", "x".repeat(3 * 1024 * 1024)).into_bytes();
+        let observation = collect_mixed_sources(body)?;
+        assert_eq!(observation["selected_source_index"], 1);
+        assert_eq!(observation["selected_value"], "42");
+        let rejected = &observation["observations"][0];
+        assert_eq!(rejected["status"], "error");
+        assert_eq!(rejected["error"], "invalid_response");
+        assert!(rejected.get("value").is_none());
+        assert!(rejected.get("value_sha256").is_none());
+        assert_eq!(observation["observations"][1]["value"], "42");
+        assert!(crate::protocol::canonical(&observation)?.len() < 2048);
         Ok(())
     }
 }

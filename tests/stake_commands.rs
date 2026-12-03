@@ -723,3 +723,6 @@ fn current_v5_journal_names_do_not_imply_an_unsupported_active_stake_profile() -
     assert_eq!(deposit(&s, 1)?["stake"]["protocol"], 5);
     Ok(())
 }
+
+#[path = "support/wallet_stake_funding.rs"]
+mod wallet_funding;
