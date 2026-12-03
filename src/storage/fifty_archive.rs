@@ -1,7 +1,7 @@
 //! Final public results leave the working set only after their reorg/evidence pin expires.
 use super::*;
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use std::io::{Read, Write};
+use flate2::read::GzDecoder;
+use std::io::Read;
 
 // Public readers do not load configuration. Bound decompression even for a corrupt DB.
 const MAX_DECODED_RECORD: u64 = 64 * 1024 * 1024;
@@ -141,106 +141,27 @@ impl Store {
                         lookup(&self.db, &id)?.context("Fifty archived head missing")?,
                     );
                 }
+                let id: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT job_id FROM fifty_refund_proofs WHERE head_txid=? AND head_index=?",
+                        params![txid, index],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = id
+                    && !heads.contains_key(&id)
+                    && let Some(proof) = self.fifty_refund_proof(&id)?
+                {
+                    heads.insert(
+                        id.clone(),
+                        json!({"job_id":id,"status":"closed",
+                        "anchor":proof["anchor"],"record":proof}),
+                    );
+                }
             }
         }
         Ok(heads.into_values().collect())
-    }
-
-    pub(super) fn archive_closed_fifty(&self) -> Result<()> {
-        // Both directions of the retained events matter. A recently inspected old
-        // result must still rewind to its previous finalized head.
-        let candidates = self.rows(
-            concat!(
-"SELECT h.* FROM fifty_heads h WHERE h.status='closed' AND h.anchor IS NOT NULL
-             AND NOT ",
-"EXISTS(SELECT 1 FROM scan_history s WHERE s.anchor=h.anchor)
-             AND NOT EXISTS(SELECT 1 FROM ",
-"fifty_events e JOIN scan_history s ON s.anchor=e.anchor WHERE e.job_id=h.job_id)
-             AND NOT ",
-"EXISTS(SELECT 1 FROM wallet_transactions w WHERE w.status IN ('prepared','submitted') AND
-               ",
-"(EXISTS(SELECT 1 FROM fifty_receipts r WHERE r.txid=w.txid AND r.job_id=h.job_id) OR
-                ",
-"EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid AND a.job_id=h.job_id)))
-             ORDER BY ",
-"h.job_id"
-),
-            [],
-        )?;
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let reserved = self.reserved_inputs()?;
-        let mut used: i64 = if self.limits["max_fifty_archive_bytes"] == i64::MAX {
-            0
-        } else {
-            self.db.query_row(
-                "SELECT coalesce(sum(length(record)),0) FROM fifty_closed_archive",
-                [],
-                |r| r.get(0),
-            )?
-        };
-        for head in candidates {
-            let id = field(&head, "job_id")?;
-            let mut record: Value = serde_json::from_str(field(&head, "record")?)?;
-            let (txid, index) = point(&record["job"]["outpoint"])?;
-            if reserved.contains(&(txid.clone(), index)) {
-                continue;
-            }
-            // Frozen API choices move with the durable result, freeing the hot
-            // observation budget without losing evidence or drawing a new source.
-            let observations = self.rows(
-                "SELECT node_key,observation FROM fifty_observations WHERE job_id=?",
-                [id],
-            )?;
-            for row in observations {
-                let node = field(&row, "node_key")?;
-                record["local_observations"][node] =
-                    serde_json::from_str(field(&row, "observation")?)?;
-            }
-            let raw = canonical(&record)?;
-            ensure!(
-                raw.len() as u64 <= MAX_DECODED_RECORD,
-                "Fifty archive record exceeds safe decoded capacity; cursor retained"
-            );
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(raw.as_bytes())?;
-            let bytes = encoder.finish()?;
-            let old: i64 = self.db.query_row("SELECT coalesce((SELECT length(record) FROM fifty_closed_archive WHERE job_id=?),0)", [id], |r| r.get(0))?;
-            used = used
-                .checked_sub(old)
-                .and_then(|v| v.checked_add(bytes.len() as i64))
-                .context("Fifty archive byte accounting overflow")?;
-            ensure!(
-                used <= self.limits["max_fifty_archive_bytes"],
-                "Fifty result archive byte capacity reached; cursor retained; increase storage.max_fifty_archive_bytes and max_db_bytes or export verified results before an explicit retention change"
-            );
-            self.db.execute(concat!(
-"INSERT INTO fifty_closed_archive(job_id,genesis_txid,head_txid,head_index,anchor,record,decoded_bytes) ",
-"VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET ",
-"genesis_txid=excluded.genesis_txid,head_txid=excluded.head_txid,head_index=excluded.head_index,anchor=excluded.anchor,record=excluded.record,decoded_bytes=excluded.decoded_bytes"
-),
-                params![id,record["genesis_txid"].as_str(),txid,index,field(&head,"anchor")?,bytes,raw.len() as i64])?;
-            self.db
-                .execute("DELETE FROM fifty_events WHERE job_id=?", [id])?;
-            self.db
-                .execute("DELETE FROM fifty_heads WHERE job_id=?", [id])?;
-            self.db
-                .execute("DELETE FROM fifty_observations WHERE job_id=?", [id])?;
-            // Signed variants, receipts, outbox rows and input reservations remain
-            // separate immutable financial evidence. Frozen observations are above.
-        }
-        if self.limits["max_fifty_archive_bytes"] != i64::MAX
-            && used > 0
-            && used
-                >= self.limits["max_fifty_archive_bytes"]
-                    - self.limits["max_fifty_archive_bytes"] / 10
-        {
-            crate::logging::event(
-                "fifty_result_archive_near_capacity increase_storage_budget_or_export_results",
-            );
-        }
-        Ok(())
     }
 }
 
@@ -269,31 +190,24 @@ mod tests {
         s.apply_scan(&json!({"cursor":h(anchor),"scan_anchors":[h(anchor)],"accepted_txids":[h(anchor+10000)],"fifty_updates":updates}))
     }
     #[test]
-    fn accepted_inspect_rehydrates_indexed_archive_and_rewinds_to_finalized_baseline() -> Result<()>
-    {
+    fn terminal_retirement_forgets_public_results_and_cannot_rehydrate_them() -> Result<()> {
         let s = Store::open(Path::new(":memory:"), None)?;
         scan(&s, 1, Some(record(101)))?;
         for anchor in 2..=257 {
             scan(&s, anchor, None)?;
         }
         assert!(s.fifty_jobs()?.is_empty());
-        let event = |tx| json!({"transaction":{"inputs":[{"previousOutpoint":{"transactionId":h(tx),"index":2}}]}});
-        let heads = s.fifty_heads_for_events(&[event(101)])?;
-        assert_eq!(heads.len(), 1);
-        assert_eq!(heads[0]["record"], record(101));
-        assert!(s.fifty_heads_for_events(&[event(999)])?.is_empty());
+        assert!(s.fifty_job(&h(1))?.is_none());
+        assert!(s.fifty_job_retired(&h(1))?);
+        assert!(s.fifty_job_retired(&h(1000))?);
+        let event = json!({"transaction":{"inputs":[{"previousOutpoint":{"transactionId":h(101),"index":2}}]}});
+        assert!(s.fifty_heads_for_events(&[event])?.is_empty());
         scan(&s, 258, Some(record(102)))?;
+        assert!(s.fifty_job(&h(1))?.is_none());
         let snapshot = s.recovery_snapshot()?;
         s.recover_reorg_verified(&h(258), &[h(258)], &h(257), &snapshot, &[], &[])?;
-        assert_eq!(s.fifty_job(&h(1))?.unwrap()["record"], record(101));
-        scan(&s, 258, Some(record(102)))?;
-        for anchor in 259..=514 {
-            scan(&s, anchor, None)?;
-        }
-        assert!(s.fifty_jobs()?.is_empty());
-        assert!(s.fifty_heads_for_events(&[event(101)])?.is_empty());
-        assert_eq!(s.fifty_heads_for_events(&[event(102)])?.len(), 1);
-        assert_eq!(s.fifty_head(&h(1000))?.unwrap()["record"], record(102));
+        assert!(s.fifty_job_retired(&h(1))?);
+        assert!(s.fifty_job(&h(1))?.is_none());
         Ok(())
     }
 }

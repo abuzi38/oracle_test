@@ -32,6 +32,13 @@ impl Store {
     pub(super) fn apply_fifty_updates(&self, updates: &[Value]) -> Result<()> {
         for update in updates {
             let id = crate::config::hex32(&update["job_id"])?;
+            if self.fifty_job_retired(id)? {
+                if update["record"]["refund_proof"] == true {
+                    ensure!(update["status"] == "closed", "retired Job cannot reopen");
+                    self.update_retired_refund(id, field(update, "anchor")?, &update["record"])?;
+                }
+                continue;
+            }
             let retired: bool = self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM fifty_job_rejections WHERE job_id=?1) \
                  AND NOT EXISTS(SELECT 1 FROM fifty_heads WHERE job_id=?1)",
@@ -114,10 +121,11 @@ impl Store {
 "max(sequence) FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) GROUP BY job_id)"
 ),[])?;
         self.prune_rejected_fifty()?;
-        self.archive_closed_fifty()?;
+        self.retire_closed_fifty()?;
         Ok(())
     }
     pub(super) fn rewind_fifty(&self, removed: &[String]) -> Result<()> {
+        self.rewind_refund_proofs(removed)?;
         let mut ids = BTreeSet::new();
         for anchor in removed {
             let conflicts =

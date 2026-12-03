@@ -221,3 +221,46 @@ fn failed_completion_commit_retains_result_and_retries_without_recollection() ->
         Ok(())
     }))
 }
+
+#[test]
+fn late_completion_retries_missing_job_until_explicit_retirement() -> Result<()> {
+    executor_profile_with(Some(|e, node, api, _genesis| {
+        activate(e, node)?;
+        let head = e.store.fifty_jobs()?[0].clone();
+        let id = head["job_id"].as_str().unwrap();
+        e.step()?;
+        // A missing head alone may be an unresolved reorganization, not retirement.
+        let database = rusqlite::Connection::open(&e.config.database)?;
+        database.execute("DELETE FROM fifty_heads WHERE job_id=?", [id])?;
+        assert!(!e.store.fifty_job_retired(id)?);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if e.flush_collections().is_err() {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "late completion did not arrive");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(e.collections_commit_pending());
+        assert!(e.collections_busy());
+        assert!(e.flush_collections().is_err());
+        // Storage owns finality decisions. Model its explicit durable marker here.
+        database.execute(
+            "INSERT INTO fifty_retired(job_id,genesis_txid,head_txid,head_index,anchor) VALUES(?,?,?,?,?)",
+            rusqlite::params![id, head["record"]["genesis_txid"].as_str(),
+                head["record"]["job"]["outpoint"]["transactionId"].as_str(),
+                head["record"]["job"]["outpoint"]["index"].as_u64(),head["anchor"].as_str()],
+        )?;
+        assert!(e.store.fifty_job_retired(id)?);
+        e.flush_collections()?;
+        assert!(!e.collections_commit_pending());
+        assert!(!e.collections_busy());
+        assert!(
+            e.store
+                .fifty_observation(id, &e.identity.node_key)?
+                .is_none()
+        );
+        assert_eq!(*api.0.lock().unwrap(), 1);
+        Ok(())
+    }))
+}

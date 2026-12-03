@@ -3,9 +3,7 @@ use super::*;
 pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction)> {
     let k = key(r)?;
     let script = p2pk(&k);
-    let profile = r["manifest"]["profile"]
-        .as_str()
-        .context("manifest profile required")?;
+    let profile = request_profile(r)?;
     ensure!(
         profile == crate::fifty_manifest::PROFILE,
         "unsupported Fifty profile; only Fifty2 is available"
@@ -29,11 +27,13 @@ pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction
         );
     }
     let manifest = &r["manifest"];
-    crate::fifty_manifest::validate(manifest)?;
-    ensure!(
-        manifest["owner"] == r["public_key"],
-        "wallet differs from manifest owner"
-    );
+    if !refund_only(r) {
+        crate::fifty_manifest::validate(manifest)?;
+        ensure!(
+            manifest["owner"] == r["public_key"],
+            "wallet differs from manifest owner"
+        );
+    }
     let operation = r["operation"].as_str().context("operation")?;
     let funding = r["funding_utxos"].as_array().context("funding required")?;
     ensure!(
@@ -166,7 +166,7 @@ pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction
         ensure!(
             job.state.get("manifestHash")
                 == Some(&argent_runtime::ArtifactValue::Bytes(hex::decode(
-                    crate::fifty_manifest::hash(manifest)?
+                    request_manifest_hash(r)?
                 )?)),
             "head manifest differs"
         );
@@ -201,7 +201,7 @@ pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction
         ensure!(
             job.state.get("manifestHash")
                 == Some(&argent_runtime::ArtifactValue::Bytes(hex::decode(
-                    crate::fifty_manifest::hash(manifest)?
+                    request_manifest_hash(r)?
                 )?)),
             "head manifest differs"
         );

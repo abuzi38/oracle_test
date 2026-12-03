@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Delete finalized job data after the reorg recovery window and pending financial work have cleared.
+- Retain compact completion markers and only the local wallet's required anchor refund proofs.
+- Clean up legacy archives and discard late source results for retired jobs.
+
 ## 1.0.1
 
 - Reduce empty-scan database work and retain immutable block data across verified reorganizations.

@@ -376,6 +376,7 @@ fn new_wallet_job_returns_full_terminal_anchor() -> Result<()> {
         .find(|(_, a, _)| a == JOB)
         .context("closed job")?;
     let job = ChainCell::from_tx(&tx, index, 500000010, actor, state)?;
+    refund_tests::check_retained_refund_without_manifest(&r, &k, &job, native.funding.outpoint)?;
     let mut reclaim = r.clone();
     reclaim["operation"] = json!("fifty-prepare-anchor-reclaim");
     reclaim["head"] = json!({"native_cells":{"job":job},"job_origin":native.funding.outpoint});
@@ -464,3 +465,6 @@ fn only_pinned_fifty2_is_available() -> Result<()> {
     assert!(run(&request).is_err());
     Ok(())
 }
+
+#[path = "fifty_cli_refund_tests.rs"]
+mod refund_tests;

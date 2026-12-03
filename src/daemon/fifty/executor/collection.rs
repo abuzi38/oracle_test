@@ -90,6 +90,11 @@ impl Executor {
                 if self.token.is_cancelled() {
                     return Ok(());
                 }
+                // Only an explicit finalized-retirement marker authorizes dropping
+                // late results. Missing/reorganized jobs and DB errors must retry.
+                if self.store.fifty_job_retired(&id)? {
+                    return Ok(());
+                }
                 if self
                     .store
                     .fifty_job_rejection(&id, &self.identity.node_key)?

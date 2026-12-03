@@ -49,7 +49,10 @@ impl Chain {
         let mut heads: BTreeMap<String, Value> = store
             .fifty_heads_for_events(events)?
             .into_iter()
-            .filter(|r| r["record"]["manifest"]["profile"] == crate::fifty_manifest::PROFILE_V2)
+            .filter(|r| {
+                r["record"]["manifest"]["profile"] == crate::fifty_manifest::PROFILE_V2
+                    || r["record"]["refund_proof"] == true
+            })
             .map(|r| Ok((text(&r["job_id"])?.to_owned(), r["record"].clone())))
             .collect::<Result<_>>()?;
         let mut updates = vec![];
@@ -110,6 +113,19 @@ impl Chain {
                 }
                 let adapter = crate::fifty::adapter_for_cell(&previous)?;
                 let previous_view = adapter.validate_job(&previous)?;
+                let refund_proof = record["refund_proof"] == true;
+                if refund_proof {
+                    ensure!(
+                        previous_view.phase >= 3
+                            && previous_view.network
+                                == crate::governance::network_id(&self.network),
+                        "refund proof is not a terminal current-network job"
+                    );
+                    adapter.validate_job_origin(
+                        &previous,
+                        &serde_json::from_value(record["job_origin"].clone())?,
+                    )?;
+                }
                 let profile = crate::fifty_manifest::PROFILE_V2;
                 record["profile"] = json!(profile);
                 let mut next = adapter
@@ -136,7 +152,16 @@ impl Chain {
                     }
                 }
                 let status = if let Some(cell) = next {
-                    let view = adapter.validate_job(&cell)?;
+                    let view = match adapter.validate_job(&cell) {
+                        Ok(view) if !refund_proof || view.phase >= 3 => view,
+                        _ if refund_proof => {
+                            updates.push(unresolved_refund_update(id, record, event));
+                            changed.insert(id.clone());
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                        Ok(_) => unreachable!(),
+                    };
                     if view.phase == 1 && adapter.validate_job(&previous)?.phase == 0 {
                         if let Ok((pledge, token)) =
                             adapter.discover_job_companions(&cell, &tx, daa)
@@ -150,10 +175,11 @@ impl Chain {
                         }
                     }
                     record["job"] = serde_json::to_value(cell)?;
-                    record
+                    let fields = record
                         .as_object_mut()
-                        .context("Fifty record object required")?
-                        .remove("anchor_spent");
+                        .context("Fifty record object required")?;
+                    fields.remove("anchor_spent");
+                    fields.remove("refund_unresolved");
                     if view.phase >= 3 { "closed" } else { "ready" }
                 } else if profile == crate::fifty_manifest::PROFILE_V2
                     && previous_view.phase >= 3
@@ -165,9 +191,18 @@ impl Chain {
                     // The pinned Fifty2 terminal program permits an authorized
                     // no-successor anchor redemption. Keep the final result and
                     // journal its spent evidence so a reorg can restore the UTXO.
+                    record
+                        .as_object_mut()
+                        .context("Fifty record object required")?
+                        .remove("refund_unresolved");
                     record["anchor_spent"] = json!({"txid":tx.id().to_string(),"anchor":event["accepting_block"],"outpoint":previous.outpoint});
                     "closed"
                 } else {
+                    if refund_proof {
+                        updates.push(unresolved_refund_update(id, record, event));
+                        changed.insert(id.clone());
+                        continue;
+                    }
                     "unknown"
                 };
                 updates.push(json!({"job_id":id,"anchor":event["accepting_block"],"txid":event["txid"],"status":status,"record":record}));
@@ -192,7 +227,10 @@ impl Chain {
                             continue;
                         }
                         let id = job.id()?.to_string();
-                        if changed.contains(&id) {
+                        if changed.contains(&id) || store.fifty_job_retired(&id)? {
+                            // A finalized job deliberately removed after its
+                            // recovery window must not return through replay or
+                            // another accepted advertisement of the same cell.
                             continue;
                         }
                         let companions = if view.phase < 3 {
@@ -243,6 +281,18 @@ impl Chain {
         }
         Ok(updates)
     }
+}
+
+fn unresolved_refund_update(id: &str, record: &mut Value, event: &Value) -> Value {
+    // Unknown successor data blocks this financial claim only. Preserve its
+    // last authenticated cell for recovery and let unrelated discovery proceed.
+    record["refund_unresolved"] = json!({
+        "txid":event["txid"],
+        "anchor":event["accepting_block"],
+        "reason":"successor_unavailable"
+    });
+    json!({"job_id":id,"anchor":event["accepting_block"],
+        "txid":event["txid"],"status":"closed","record":record})
 }
 #[cfg(test)]
 #[path = "fifty_profile_tests.rs"]

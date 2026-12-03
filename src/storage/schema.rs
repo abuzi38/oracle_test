@@ -5,6 +5,10 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("BEGIN IMMEDIATE; INSERT OR IGNORE INTO metadata VALUES ('reorg_epoch','0'); INSERT OR IGNORE INTO metadata SELECT 'reorg_baseline_ready',CASE WHEN EXISTS(SELECT 1 FROM metadata WHERE key='cursor') THEN '0' ELSE '1' END;")?;
     for table in [
         "fifty_closed_archive",
+        "fifty_retired",
+        "fifty_retirement_quarantine",
+        "fifty_refund_proofs",
+        "fifty_refund_events",
         "fifty_job_rejections",
         "fifty_variants",
         "fifty_conflicts",

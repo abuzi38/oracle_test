@@ -1,4 +1,4 @@
-//! Real Store/SQLite acceptance, archival and recovery; no wallet or network.
+//! Real Store/SQLite acceptance, terminal deletion and recovery; no wallet or network.
 use anyhow::Result;
 use oracle_node::storage::Store;
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ fn update(id: u64, anchor: u64, status: &str) -> Value {
     json!({"job_id":h(id),"txid":h(1_000_000+anchor),"anchor":h(anchor),"status":status,"record":record(id,1_000_000+anchor)})
 }
 #[test]
-fn more_than_256_lifetime_closed_jobs_keep_public_results_and_pending_inputs() -> Result<()> {
+fn more_than_256_closed_jobs_delete_old_results_but_keep_pending_inputs() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("archive.sqlite3");
     let s = Store::open(&path, None)?;
@@ -46,12 +46,8 @@ fn more_than_256_lifetime_closed_jobs_keep_public_results_and_pending_inputs() -
         anchor += 1;
     }
     let status = Store::read_status(&path)?;
-    assert!(
-        status["fifty_storage"]["archived_results"]
-            .as_i64()
-            .unwrap()
-            > 100
-    );
+    assert_eq!(status["fifty_storage"]["archived_results"], 0);
+    assert!(s.fifty_job_retired(&h(2))?);
     assert_eq!(status["fifty_storage"]["active_jobs"], 0);
     // The closed job with unresolved own financial work must stay hot.
     assert!(s.fifty_jobs()?.iter().any(|r| r["job_id"] == h(1)));
@@ -62,18 +58,23 @@ fn more_than_256_lifetime_closed_jobs_keep_public_results_and_pending_inputs() -
         "42"
     );
     for id in 1..=300 {
-        let canonical = s.fifty_head(&h(id))?.unwrap();
-        let public = Store::read_fifty_head(&path, &h(100_000 + id))?.unwrap();
+        let canonical = s.fifty_head(&h(id))?;
+        let public = Store::read_fifty_head(&path, &h(100_000 + id))?;
         assert_eq!(canonical, public);
-        assert_eq!(public["record"]["median"], "123.45");
-        assert_eq!(public["status"], "closed");
+        if s.fifty_job_retired(&h(id))? {
+            assert!(public.is_none());
+            assert!(s.fifty_job_retired(&h(100_000 + id))?);
+        } else {
+            assert_eq!(public.unwrap()["status"], "closed");
+        }
     }
-    // Rewind the final close, retaining a genuinely archived old result and own outbox.
+    // Recent closure still rewinds, while old deleted results stay retired.
     let last = anchor - 1;
     let snapshot = s.recovery_snapshot()?;
     s.recover_reorg_verified(&h(last), &[h(last)], &h(last - 1), &snapshot, &[], &[])?;
     assert_eq!(s.fifty_job(&h(300))?.unwrap()["status"], "ready");
-    assert_eq!(s.fifty_job(&h(2))?.unwrap()["status"], "closed");
+    assert!(s.fifty_job(&h(2))?.is_none());
+    assert!(s.fifty_job_retired(&h(2))?);
     assert_eq!(s.fifty_transactions()?[0]["payload"], frozen);
     assert!(s.reserved_inputs()?.contains(&(h(8_000_000), 0)));
     Ok(())
@@ -93,7 +94,7 @@ fn active_overload_is_explicit_atomic_and_configurable() -> Result<()> {
     Ok(())
 }
 #[test]
-fn archival_waits_for_the_entire_retained_reorg_window() -> Result<()> {
+fn deletion_waits_for_the_entire_retained_reorg_window() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("boundary.sqlite3");
     let s = Store::open(&path, None)?;
@@ -107,31 +108,36 @@ fn archival_waits_for_the_entire_retained_reorg_window() -> Result<()> {
         0
     );
     assert_eq!(s.fifty_jobs()?.len(), 1);
+    assert!(!s.fifty_job_retired(&h(1))?);
     apply(&s, 258, vec![])?;
     assert_eq!(
         Store::read_status(&path)?["fifty_storage"]["archived_results"],
-        1
+        0
     );
     assert!(s.fifty_jobs()?.is_empty());
-    assert_eq!(s.fifty_job(&h(1))?.unwrap()["status"], "closed");
+    assert!(s.fifty_job(&h(1))?.is_none());
+    assert!(s.fifty_job_retired(&h(1))?);
+    s.close()?;
+    let reopened = Store::open(&path, None)?;
+    assert!(reopened.fifty_job_retired(&h(1))?);
+    assert!(reopened.fifty_job_retired(&h(100_001))?);
+    apply(&reopened, 259, vec![update(1, 259, "ready")])?;
+    assert!(reopened.fifty_job(&h(1))?.is_none());
     Ok(())
 }
 #[test]
-fn archive_budget_failure_preserves_cursor_and_all_results() -> Result<()> {
+fn obsolete_archive_budget_does_not_block_terminal_deletion() -> Result<()> {
     let s = Store::open(
         Path::new(":memory:"),
         Some(json!({"max_fifty_archive_bytes":1})),
     )?;
     apply(&s, 1, vec![update(1, 1, "closed")])?;
-    for anchor in 2..=256 {
+    for anchor in 2..=257 {
         apply(&s, anchor, vec![])?;
     }
-    let before = s.recovery_snapshot()?;
-    let err = apply(&s, 257, vec![]).unwrap_err();
-    assert!(err.to_string().contains("archive byte capacity"));
-    assert_eq!(s.recovery_snapshot()?, before);
-    assert_eq!(s.get_cursor()?.as_deref(), Some(h(256).as_str()));
-    assert_eq!(s.fifty_job(&h(1))?.unwrap()["record"], record(1, 1_000_001));
+    assert_eq!(s.get_cursor()?.as_deref(), Some(h(257).as_str()));
+    assert!(s.fifty_job(&h(1))?.is_none());
+    assert!(s.fifty_job_retired(&h(1))?);
     Ok(())
 }
 
@@ -172,7 +178,7 @@ fn a_pending_anchor_reclaim_pins_the_closed_head_even_without_fifty_outbox_links
 }
 
 #[test]
-fn archived_source_choices_free_hot_capacity_without_losing_frozen_evidence() -> Result<()> {
+fn terminal_source_choices_are_deleted_and_cannot_be_sampled_again() -> Result<()> {
     let s = Store::open(Path::new(":memory:"), Some(json!({"max_reports":2})))?;
     let node = h(999);
     let observation =
@@ -185,17 +191,45 @@ fn archived_source_choices_free_hot_capacity_without_losing_frozen_evidence() ->
         apply(&s, anchor, vec![])?;
     }
     assert!(s.fifty_jobs()?.is_empty());
-    assert_eq!(
-        s.fifty_observation(&h(1), &node)?,
-        Some(observation.clone())
-    );
-    assert_eq!(
-        s.fifty_observation(&h(100_001), &node)?,
-        Some(observation.clone())
+    assert!(s.fifty_observation(&h(1), &node)?.is_none());
+    assert!(s.fifty_observation(&h(100_001), &node)?.is_none());
+    assert!(s.fifty_job_retired(&h(1))?);
+    assert!(
+        s.save_fifty_observation(&h(1), &node, &observation)
+            .is_err()
     );
     apply(&s, 259, vec![update(2, 259, "ready")])?;
     s.save_fifty_observation(&h(2), &node, &json!({"selected_value":"99"}))?;
     s.save_fifty_observation(&h(2), &h(998), &json!({"selected_value":"99"}))?;
-    assert_eq!(s.fifty_observation(&h(1), &node)?, Some(observation));
+    assert!(s.fifty_observation(&h(1), &node)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn terminal_delete_failure_rolls_back_marker_job_and_scan_cursor() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("atomic-delete.sqlite3");
+    let s = Store::open(&path, None)?;
+    apply(&s, 1, vec![update(1, 1, "closed")])?;
+    for anchor in 2..=256 {
+        apply(&s, anchor, vec![])?;
+    }
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TRIGGER fail_terminal_delete BEFORE DELETE ON fifty_heads BEGIN SELECT RAISE(ABORT,'injected terminal deletion failure'); END;")?;
+    let before = s.recovery_snapshot()?;
+    let error = apply(&s, 257, vec![]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected terminal deletion failure")
+    );
+    assert_eq!(s.recovery_snapshot()?, before);
+    assert!(!s.fifty_job_retired(&h(1))?);
+    assert!(s.fifty_job(&h(1))?.is_some());
+    assert_eq!(s.get_cursor()?.as_deref(), Some(h(256).as_str()));
+    db.execute_batch("DROP TRIGGER fail_terminal_delete;")?;
+    apply(&s, 257, vec![])?;
+    assert!(s.fifty_job_retired(&h(1))?);
+    assert!(s.fifty_job(&h(1))?.is_none());
     Ok(())
 }

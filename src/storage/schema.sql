@@ -106,6 +106,23 @@ CREATE TABLE IF NOT EXISTS fifty_closed_archive(
 );
 CREATE INDEX IF NOT EXISTS fifty_archive_genesis ON fifty_closed_archive(genesis_txid);
 CREATE UNIQUE INDEX IF NOT EXISTS fifty_archive_head ON fifty_closed_archive(head_txid,head_index);
+-- Terminal public results are forgotten; compact markers prevent rediscovery.
+CREATE TABLE IF NOT EXISTS fifty_retired(
+ job_id TEXT PRIMARY KEY,genesis_txid TEXT,head_txid TEXT NOT NULL,head_index INTEGER NOT NULL,anchor TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fifty_retired_genesis ON fifty_retired(genesis_txid);
+CREATE TABLE IF NOT EXISTS fifty_retirement_quarantine(job_id TEXT PRIMARY KEY,reason TEXT NOT NULL);
+-- Only locally owned, still redeemable anchors retain minimal signing evidence.
+CREATE TABLE IF NOT EXISTS fifty_refund_proofs(
+ job_id TEXT PRIMARY KEY,genesis_txid TEXT,head_txid TEXT NOT NULL,head_index INTEGER NOT NULL,
+ anchor TEXT NOT NULL,proof TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS fifty_refund_head ON fifty_refund_proofs(head_txid,head_index);
+CREATE INDEX IF NOT EXISTS fifty_refund_genesis ON fifty_refund_proofs(genesis_txid);
+CREATE TABLE IF NOT EXISTS fifty_refund_events(
+ sequence INTEGER PRIMARY KEY AUTOINCREMENT,job_id TEXT NOT NULL,anchor TEXT NOT NULL,proof TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fifty_refund_event_job ON fifty_refund_events(job_id,sequence);
 CREATE INDEX IF NOT EXISTS fifty_events_anchor ON fifty_events(anchor);
 
 -- Indexed public head lookups and bounded keyset scheduling.

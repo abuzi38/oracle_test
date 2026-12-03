@@ -52,6 +52,9 @@ impl Daemon {
         } else {
             None
         };
+        if let Some(identity) = &wallet_state {
+            store.set_fifty_refund_owner(&identity.node_key)?;
+        }
         let fifty = fifty::FiftyWorker::new(&config, &chain, observe)?;
         Ok(Self {
             store,

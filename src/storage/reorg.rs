@@ -50,6 +50,7 @@ impl Store {
         i64>(0))?
         });
         s["wallet_cells"] = json!(self.wallet_cells()?);
+        s["fifty_retired"] = self.retired_summary()?;
         s["history"] = json!(self.rows(
             "SELECT rowid AS position,* FROM scan_history ORDER BY rowid",
             []
