@@ -61,8 +61,7 @@ impl Executor {
         // Closure during those RPCs can still expire a provably unsent intent;
         // an uncertain actual submit must retain its input reservations.
         self.store
-            .mark_wallet_transaction(text(&current["txid"])?, "submitted")?;
-        self.ensure_job_active(job_id)?;
+            .begin_fifty_submission(job_id, payload, || self.ensure_job_active(job_id))?;
         self.chain.submit(payload)?;
         Ok(())
     }

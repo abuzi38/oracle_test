@@ -76,13 +76,21 @@ impl Store {
             "SELECT node_key,observation FROM fifty_observations WHERE job_id=?",
             [id],
         )?;
-        if observations.is_empty() {
+        let rejections = self.rows(
+            "SELECT node_key,reason FROM fifty_job_rejections WHERE job_id=?",
+            [id],
+        )?;
+        if observations.is_empty() && rejections.is_empty() {
             return Ok(());
         }
         let mut record: Value = serde_json::from_str(field(prior, "record")?)?;
         for observation in observations {
             record["rollback_observations"][field(&observation, "node_key")?] =
                 serde_json::from_str(field(&observation, "observation")?)?;
+        }
+        for rejection in rejections {
+            record["rollback_rejections"][field(&rejection, "node_key")?] =
+                rejection["reason"].clone();
         }
         self.db.execute(
             "UPDATE fifty_events SET record=? WHERE sequence=?",
@@ -92,6 +100,12 @@ impl Store {
     }
     pub(super) fn restore_open_reorg_head(&self, id: &str, prior: &Value) -> Result<()> {
         let mut record: Value = serde_json::from_str(field(prior, "record")?)?;
+        self.restore_fifty_reorg_decisions(id, &mut record)?;
+        self.db.execute("INSERT INTO fifty_heads VALUES(?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET record=excluded.record,status=excluded.status,anchor=excluded.anchor",
+            params![id,canonical(&record)?,field(prior,"status")?,prior["anchor"].as_str()])?;
+        Ok(())
+    }
+    fn restore_fifty_reorg_decisions(&self, id: &str, record: &mut Value) -> Result<()> {
         if let Some(observations) = record
             .as_object_mut()
             .and_then(|r| r.remove("rollback_observations"))
@@ -106,8 +120,75 @@ impl Store {
                 )?;
             }
         }
-        self.db.execute("INSERT INTO fifty_heads VALUES(?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET record=excluded.record,status=excluded.status,anchor=excluded.anchor",
-            params![id,canonical(&record)?,field(prior,"status")?,field(prior,"anchor")?])?;
+        if let Some(rejections) = record
+            .as_object_mut()
+            .and_then(|r| r.remove("rollback_rejections"))
+        {
+            for (node, reason) in rejections
+                .as_object()
+                .context("rollback rejections must be object")?
+            {
+                ensure!(
+                    reason == "no_valid_numeric_sources",
+                    "invalid rollback rejection"
+                );
+                self.db.execute(
+                    "INSERT OR IGNORE INTO fifty_job_rejections VALUES(?,?,?)",
+                    params![id, node, reason.as_str()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn rewind_fifty_heads(&self, removed: &[String]) -> Result<()> {
+        let mut ids = BTreeSet::new();
+        let mut open = BTreeMap::new();
+        // Capture the frozen local decision before its open event can disappear
+        // with the closure. A surviving earlier baseline may not contain it.
+        for anchor in removed {
+            for row in self.rows(
+                "SELECT job_id,record,status,anchor FROM fifty_events WHERE anchor=? ORDER BY sequence DESC",
+                [anchor],
+            )? {
+                let id = field(&row, "job_id")?.to_owned();
+                ids.insert(id.clone());
+                if row["status"] != "closed" {
+                    open.entry(id).or_insert(row);
+                }
+            }
+        }
+        for anchor in removed {
+            self.db
+                .execute("DELETE FROM fifty_events WHERE anchor=?", [anchor])?;
+        }
+        for id in ids {
+            let previous = self.rows(
+                "SELECT record,status,anchor FROM fifty_events WHERE job_id=? ORDER BY sequence DESC LIMIT 1",
+                [&id],
+            )?;
+            if let Some(prior) = previous.first() {
+                if prior["status"] == "closed" {
+                    self.delete_closed_job(&id)?;
+                    continue;
+                }
+                self.restore_open_reorg_head(&id, prior)?;
+                if let Some(removed_open) = open.get(&id) {
+                    let mut record = serde_json::from_str(field(removed_open, "record")?)?;
+                    self.restore_fifty_reorg_decisions(&id, &mut record)?;
+                }
+            } else if let Some(mut prior) = open.remove(&id) {
+                // The old origin is no longer accepted. Preserve the local
+                // choice but require rediscovery before authorizing any work.
+                prior["status"] = json!("unknown");
+                prior["anchor"] = Value::Null;
+                self.restore_open_reorg_head(&id, &prior)?;
+            } else {
+                self.db.execute(
+                    "UPDATE fifty_heads SET status='unknown',anchor=NULL WHERE job_id=?",
+                    [&id],
+                )?;
+            }
+        }
         Ok(())
     }
     pub(super) fn remove_legacy_closed_jobs(&self) -> Result<()> {

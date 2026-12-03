@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.0.2
 
-- Stop closed jobs immediately: cancel source requests, discard late results and prevent further submissions.
-- Delete closed jobs from active storage without archives or permanent completion markers.
-- Keep bounded reorg recovery and independently reconcile transactions already sent before closure.
+- Cancel source requests and discard late results immediately after accepted job closure.
+- Delete closed jobs without permanent markers; retain bounded reorg recovery and financial journals.
+- Preserve frozen source choices across multi-anchor reorganizations.
+- Restore terminal source failures when closure is reorganized.
+- Commit final send checks atomically with the financial submission state.
+- Report job-worker initialization failures during startup.
+- Check job state before manual worker submissions; reconcile confirmed or mempool transactions without resending.
 
 ## 1.0.1
 

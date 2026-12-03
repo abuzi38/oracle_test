@@ -1,6 +1,12 @@
 //! Accepted closure cancels new financial work at the final RPC boundaries.
 use super::*;
 
+#[path = "five_fix_runtime_tests.rs"]
+mod five_fix_runtime_tests;
+
+#[path = "five_fix_submission_tests.rs"]
+mod five_fix_submission_tests;
+
 fn close_transaction(e: &Executor, node: &Node) -> Result<Transaction> {
     let row = e
         .store

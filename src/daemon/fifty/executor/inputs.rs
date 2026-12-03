@@ -16,7 +16,7 @@ impl std::fmt::Display for JobStopped {
 }
 impl std::error::Error for JobStopped {}
 impl Executor {
-    pub(super) fn ensure_job_active(&self, id: &str) -> Result<()> {
+    pub(in crate::daemon::fifty) fn ensure_job_active(&self, id: &str) -> Result<()> {
         if self.token.is_cancelled() || self.store.fifty_job_execution_state(id)? != "ready" {
             return Err(JobStopped.into());
         }

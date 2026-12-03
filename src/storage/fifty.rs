@@ -110,7 +110,6 @@ impl Store {
         Ok(())
     }
     pub(super) fn rewind_fifty(&self, removed: &[String]) -> Result<()> {
-        let mut ids = BTreeSet::new();
         for anchor in removed {
             let conflicts =
                 self.rows("SELECT txid FROM fifty_conflicts WHERE anchor=?", [anchor])?;
@@ -130,32 +129,7 @@ impl Store {
                 [anchor],
             )?;
         }
-        for anchor in removed {
-            for row in self.rows(
-                "SELECT DISTINCT job_id FROM fifty_events WHERE anchor=?",
-                [anchor],
-            )? {
-                ids.insert(field(&row, "job_id")?.to_owned());
-            }
-            self.db
-                .execute("DELETE FROM fifty_events WHERE anchor=?", [anchor])?;
-        }
-        for id in ids {
-            let previous=self.rows("SELECT record,status,anchor FROM fifty_events WHERE job_id=? ORDER BY sequence DESC LIMIT 1",[&id])?;
-            if let Some(p) = previous.first() {
-                if p["status"] == "closed" {
-                    self.delete_closed_job(&id)?;
-                } else {
-                    self.restore_open_reorg_head(&id, p)?;
-                }
-            } else {
-                // Keep identity and collected observation, but never authorize work without origin.
-                self.db.execute(
-                    "UPDATE fifty_heads SET status='unknown',anchor=NULL WHERE job_id=?",
-                    [&id],
-                )?;
-            }
-        }
+        self.rewind_fifty_heads(removed)?;
         Ok(())
     }
     /// Freeze both the random source choice and its original observations once.

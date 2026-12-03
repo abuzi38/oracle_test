@@ -78,37 +78,31 @@ impl FiftyWorker {
             let config = config.clone();
             let chain =
                 Chain::with_limits(chain.rpc.clone(), &config.compiler, config.scan.clone())?;
+            // Fallible resources must be ready before startup can report an
+            // enabled worker. A transient failure returns to the caller instead
+            // of leaving a successfully constructed handle to a dead thread.
+            let mut collections = executor::collection::Collections::new(config.workers);
+            collections.set_wake(worker_wake.clone());
+            collections.set_cancellations(collection_cancellations);
+            let mut worker = Executor {
+                collections,
+                chain_healthy: healthy,
+                store: Store::open(&config.database, config.storage.clone())?,
+                wallet: Wallet::new(&config.wallet),
+                identity: WalletState::new(&Wallet::new(&config.wallet))?,
+                http: HttpWorker::with_limits(config.credentials.clone(), config.http.clone())?,
+                config,
+                chain,
+                token: token.clone(),
+                after: None,
+                attempting: None,
+                pending_after: None,
+                cooldown: BTreeMap::new(),
+            };
             Some(
                 thread::Builder::new()
                     .name("oracle-fifty".into())
                     .spawn(move || {
-                        let worker = (|| -> Result<Executor> {
-                            let mut collections = executor::collection::Collections::new(config.workers);
-                            collections.set_wake(worker_wake.clone());
-                            collections.set_cancellations(collection_cancellations);
-                            Ok(Executor {
-                                collections,
-                                chain_healthy: healthy,
-                                store: Store::open(&config.database, config.storage.clone())?,
-                                wallet: Wallet::new(&config.wallet),
-                                identity: WalletState::new(&Wallet::new(&config.wallet))?,
-                                http: HttpWorker::with_limits(
-                                    config.credentials.clone(),
-                                    config.http.clone(),
-                                )?,
-                                config,
-                                chain,
-                                token: token.clone(),
-                                after: None,
-                                attempting: None,
-                                pending_after: None,
-                                cooldown: BTreeMap::new(),
-                            })
-                        })();
-                        let Ok(mut worker) = worker else {
-                            crate::logging::event("fifty_executor_initialization_failed");
-                            return;
-                        };
                         let mut retry_after = Instant::now();
                         while !token.is_cancelled() {
                             let retry = worker.collections_commit_pending();

@@ -51,6 +51,8 @@ pub fn submit_once(chain: &Chain, store: &Store, prepared: &Value, ceiling: u64)
         store.record_wallet_delivery(txid, "accepted", None)?;
         return Ok(outcome(prepared, "accepted", None, true, false));
     }
+    let jobs = submission_jobs(store, prepared)?;
+    ensure_jobs_ready(store, &jobs)?;
     let requirements = super::prepared_fee_requirements(prepared, 100_000)?;
     let relay_minimum = uint(&requirements["minimum_relay_fee_sompi"])?;
     if uint(&prepared["fee_sompi"])? < relay_minimum {
@@ -65,8 +67,9 @@ pub fn submit_once(chain: &Chain, store: &Store, prepared: &Value, ceiling: u64)
         return Ok(result);
     }
     operator::validate_inputs(chain, prepared)?;
-    // This marker also prevents daemon replay after a crash during the RPC call.
-    store.begin_wallet_submission(txid)?;
+    // Recheck closure after live proof RPCs, atomically with the durable marker.
+    // This also prevents daemon replay after a crash during the RPC call.
+    store.begin_wallet_submission_checked(prepared, || ensure_jobs_ready(store, &jobs))?;
     match chain.submit(prepared) {
         Ok(_) => {
             store.record_wallet_delivery(txid, "accepted", None)?;
@@ -87,6 +90,61 @@ pub fn submit_once(chain: &Chain, store: &Store, prepared: &Value, ceiling: u64)
         }
     }
 }
+/// Resolve worker intents from durable links and pinned public transaction evidence.
+/// Creation and terminal owner refunds deliberately have no execution-state gate.
+fn submission_jobs(store: &Store, prepared: &Value) -> Result<std::collections::BTreeSet<String>> {
+    let mut jobs: std::collections::BTreeSet<_> = store
+        .fifty_submission_jobs(text(&prepared["txid"])?)?
+        .into_iter()
+        .collect();
+    let fields = ["fifty_activation_request", "fifty_receipt_request"];
+    let has_job_output = prepared["next_states"]
+        .as_array()
+        .is_some_and(|states| states.iter().any(|state| state[1] == crate::fifty::JOB));
+    if !has_job_output && !fields.iter().any(|field| prepared[*field].is_object()) {
+        return Ok(jobs);
+    }
+    let adapter = crate::fifty_v2::embedded()?;
+    for field in fields {
+        if prepared[field].is_object() {
+            let job: crate::fifty::ChainCell =
+                serde_json::from_value(prepared[field]["job"].clone())?;
+            let origin = serde_json::from_value(prepared[field]["job_origin"].clone())?;
+            adapter.validate_job_origin(&job, &origin)?;
+            jobs.insert(job.id()?.to_string());
+        }
+    }
+    if let Some(states) = prepared["next_states"].as_array() {
+        let tx: kaspa_consensus_core::tx::Transaction =
+            crate::chain::rpc::to_native_transaction(&prepared["transaction"])?.try_into()?;
+        for state in states.iter().filter(|state| state[1] == crate::fifty::JOB) {
+            let (index, actor, state): (u32, String, crate::fifty::State) =
+                serde_json::from_value(state.clone())?;
+            let job = crate::fifty::ChainCell::from_tx(&tx, index, 0, actor, state)?;
+            let view = adapter.validate_job(&job)?;
+            // Phase zero is creation; phases three/four are owner closure/refund.
+            if view.phase == 1 || view.phase == 2 {
+                if prepared["fifty_origin"].is_object() {
+                    let origin =
+                        serde_json::from_value(prepared["fifty_origin"]["job_origin"].clone())?;
+                    adapter.validate_job_origin(&job, &origin)?;
+                }
+                jobs.insert(job.id()?.to_string());
+            }
+        }
+    }
+    Ok(jobs)
+}
+fn ensure_jobs_ready(store: &Store, jobs: &std::collections::BTreeSet<String>) -> Result<()> {
+    for id in jobs {
+        ensure!(
+            store.fifty_job_execution_state(id)? == "ready",
+            "accepted Fifty job is no longer ready; transaction was not sent; financial evidence and reservations retained"
+        );
+    }
+    Ok(())
+}
+
 fn outcome(
     prepared: &Value,
     status: &str,
