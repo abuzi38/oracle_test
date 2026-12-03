@@ -52,9 +52,6 @@ impl Daemon {
         } else {
             None
         };
-        if let Some(identity) = &wallet_state {
-            store.set_fifty_refund_owner(&identity.node_key)?;
-        }
         let fifty = fifty::FiftyWorker::new(&config, &chain, observe)?;
         Ok(Self {
             store,
@@ -103,7 +100,10 @@ impl Daemon {
         };
         let discovery_error = discovery_failure.is_some();
         self.fifty.set_chain_healthy(self.discovery_healthy);
-        if self.discovery_healthy && self.store.has_executor_work(now())? {
+        if self.discovery_healthy {
+            self.fifty.cancel_inactive_collections(&self.store)?;
+        }
+        if self.discovery_healthy && (!self.fifty.idle() || self.store.has_executor_work(now())?) {
             self.fifty.pulse();
         }
         Ok(

@@ -32,20 +32,13 @@ impl Store {
     pub(super) fn apply_fifty_updates(&self, updates: &[Value]) -> Result<()> {
         for update in updates {
             let id = crate::config::hex32(&update["job_id"])?;
-            if self.fifty_job_retired(id)? {
-                if update["record"]["refund_proof"] == true {
-                    ensure!(update["status"] == "closed", "retired Job cannot reopen");
-                    self.update_retired_refund(id, field(update, "anchor")?, &update["record"])?;
-                }
-                continue;
-            }
             let retired: bool = self.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM fifty_job_rejections WHERE job_id=?1) \
                  AND NOT EXISTS(SELECT 1 FROM fifty_heads WHERE job_id=?1)",
                 [id],
                 |row| row.get(0),
             )?;
-            if retired {
+            if retired && update["status"] != "closed" {
                 continue;
             }
             let anchor = crate::config::hex32(&update["anchor"])?;
@@ -54,20 +47,18 @@ impl Store {
                 ["ready", "unknown", "closed"].contains(&status),
                 "invalid Fifty head status"
             );
-            let raw = canonical(&update["record"])?;
+            if status == "closed" {
+                self.freeze_open_reorg_observations(id)?;
+            }
+            let raw = if status == "closed" {
+                canonical(&json!({"genesis_txid":update["record"]["genesis_txid"]}))?
+            } else {
+                canonical(&update["record"])?
+            };
             ensure!(
                 raw.len() as i64 <= self.limits["max_report_bytes"],
                 "Fifty head exceeds capacity"
             );
-            let baseline = if !self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM fifty_heads WHERE job_id=?)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )? {
-                super::fifty_archive::lookup(&self.db, id)?
-            } else {
-                None
-            };
             let count: i64 = if self.limits["max_reports"] == i64::MAX {
                 0
             } else {
@@ -75,7 +66,7 @@ impl Store {
                     .query_row("SELECT count(*) FROM fifty_events", [], |r| r.get(0))?
             };
             ensure!(
-                count + 1 + i64::from(baseline.is_some()) <= self.limits["max_reports"],
+                count < self.limits["max_reports"],
                 "Fifty journal capacity reached; cursor retained; increase storage.max_reports or inspect retained reorg and financial evidence"
             );
             if status != "closed" && self.limits["max_jobs"] != i64::MAX {
@@ -96,21 +87,15 @@ impl Store {
                     );
                 }
             }
-            // If an archived terminal head is inspected, preserve its baseline
-            // until the new acceptance suffix leaves the recovery window.
-            if let Some(old) = baseline {
-                self.db.execute(
-                    "INSERT INTO fifty_events(job_id,anchor,record,status) VALUES(?,?,?,'closed')",
-                    params![id, field(&old, "anchor")?, canonical(&old["record"])?],
-                )?;
-            }
-            self.db
-                .execute("DELETE FROM fifty_closed_archive WHERE job_id=?", [id])?;
             self.db.execute(
                 "INSERT INTO fifty_events(job_id,anchor,record,status) VALUES(?,?,?,?)",
                 params![id, anchor, raw, status],
             )?;
-            self.db.execute("INSERT INTO fifty_heads VALUES(?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET record=excluded.record,status=excluded.status,anchor=excluded.anchor",params![id,raw,status,anchor])?;
+            if status == "closed" {
+                self.delete_closed_job(id)?;
+            } else {
+                self.db.execute("INSERT INTO fifty_heads VALUES(?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET record=excluded.record,status=excluded.status,anchor=excluded.anchor",params![id,raw,status,anchor])?;
+            }
         }
         Ok(())
     }
@@ -121,11 +106,10 @@ impl Store {
 "max(sequence) FROM fifty_events WHERE anchor NOT IN(SELECT anchor FROM scan_history) GROUP BY job_id)"
 ),[])?;
         self.prune_rejected_fifty()?;
-        self.retire_closed_fifty()?;
+        self.purge_closed_history()?;
         Ok(())
     }
     pub(super) fn rewind_fifty(&self, removed: &[String]) -> Result<()> {
-        self.rewind_refund_proofs(removed)?;
         let mut ids = BTreeSet::new();
         for anchor in removed {
             let conflicts =
@@ -159,15 +143,11 @@ impl Store {
         for id in ids {
             let previous=self.rows("SELECT record,status,anchor FROM fifty_events WHERE job_id=? ORDER BY sequence DESC LIMIT 1",[&id])?;
             if let Some(p) = previous.first() {
-                self.db.execute(
-                    "UPDATE fifty_heads SET record=?,status=?,anchor=? WHERE job_id=?",
-                    params![
-                        field(p, "record")?,
-                        field(p, "status")?,
-                        field(p, "anchor")?,
-                        id
-                    ],
-                )?;
+                if p["status"] == "closed" {
+                    self.delete_closed_job(&id)?;
+                } else {
+                    self.restore_open_reorg_head(&id, p)?;
+                }
             } else {
                 // Keep identity and collected observation, but never authorize work without origin.
                 self.db.execute(
@@ -261,7 +241,7 @@ impl Store {
             )?;
             for old in existing {
                 if old["txid"] == txid {
-                    return Ok(false);
+                    return self.save_fifty_prepared(id, payload);
                 }
                 let prior = self.wallet_transaction(field(&old, "txid")?)?;
                 ensure!(
@@ -269,7 +249,7 @@ impl Store {
                     "previous admission remains reserved until accepted competitor proof"
                 );
             }
-            let inserted = self.save_wallet_transaction(payload, "prepared")?;
+            let inserted = self.save_fifty_prepared(id, payload)?;
             self.db.execute(
                 "INSERT INTO fifty_admissions VALUES(?,?,?)",
                 params![id, node, txid],
@@ -291,7 +271,7 @@ impl Store {
                 "Fifty activation origin unavailable"
             );
             let txid = crate::config::hex32(&payload["txid"])?;
-            let inserted = self.save_wallet_transaction(payload, "prepared")?;
+            let inserted = self.save_fifty_prepared(id, payload)?;
             // All executor operations share recovery/accepted-cell tracking.
             self.db.execute(
                 "INSERT OR IGNORE INTO fifty_receipts VALUES(?,?,?)",
@@ -318,7 +298,7 @@ impl Store {
                 "source choice must be durable before receipt signing"
             );
             let txid = crate::config::hex32(&payload["txid"])?;
-            let inserted = self.save_wallet_transaction(payload, "prepared")?;
+            let inserted = self.save_fifty_prepared(id, payload)?;
             self.db.execute(
                 "INSERT OR IGNORE INTO fifty_receipts VALUES(?,?,?)",
                 params![id, node, txid],

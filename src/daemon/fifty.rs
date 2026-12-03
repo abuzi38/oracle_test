@@ -8,6 +8,7 @@ use crate::fifty::{
 use argent_runtime::ArtifactValue;
 use kaspa_consensus_core::tx::TransactionOutpoint;
 use std::sync::{
+    Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -52,12 +53,15 @@ pub(super) struct FiftyWorker {
     collecting: Arc<AtomicBool>,
     chain_healthy: Arc<AtomicBool>,
     cancellation: Cancellation,
+    cancellations: Arc<Mutex<BTreeMap<String, Cancellation>>>,
     handle: Option<JoinHandle<()>>,
 }
 impl FiftyWorker {
     pub fn new(config: &Config, chain: &Chain, observe: bool) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let cancellation = Cancellation::default();
+        let cancellations = Arc::new(Mutex::new(BTreeMap::new()));
+        let collection_cancellations = cancellations.clone();
         let token = cancellation.clone();
         let wake = Wake::new(sender);
         let worker_wake = wake.clone();
@@ -81,6 +85,7 @@ impl FiftyWorker {
                         let worker = (|| -> Result<Executor> {
                             let mut collections = executor::collection::Collections::new(config.workers);
                             collections.set_wake(worker_wake.clone());
+                            collections.set_cancellations(collection_cancellations);
                             Ok(Executor {
                                 collections,
                                 chain_healthy: healthy,
@@ -155,6 +160,7 @@ impl FiftyWorker {
             collecting,
             chain_healthy,
             cancellation,
+            cancellations,
             handle,
         })
     }
@@ -165,6 +171,21 @@ impl FiftyWorker {
         if self.handle.is_some() {
             self.wake.pulse();
         }
+    }
+    pub fn cancel_inactive_collections(&self, store: &Store) -> Result<()> {
+        let active = self
+            .cancellations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("collection cancellation registry unavailable"))?
+            .iter()
+            .map(|(id, token)| (id.clone(), token.clone()))
+            .collect::<Vec<_>>();
+        for (id, token) in active {
+            if matches!(store.fifty_job_execution_state(&id)?, "closed" | "missing") {
+                token.cancel();
+            }
+        }
+        Ok(())
     }
     pub fn enabled(&self) -> bool {
         self.handle.is_some()

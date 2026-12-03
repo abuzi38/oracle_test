@@ -293,10 +293,8 @@ fn wallet_bridge_finalizes_unactivated_job_atomically() -> Result<()> {
     let tracked: ChainCell = serde_json::from_value(updates[0]["record"]["job"].clone())?;
     assert_eq!(tracked.state, derived.state);
     store.apply_scan(&json!({"cursor":close_anchor,"scan_anchors":[close_anchor],"accepted_txids":[close.id().to_string()],"fifty_updates":updates}))?;
-    assert_eq!(
-        store.fifty_job(&id)?.context("closed head")?["status"],
-        "closed"
-    );
+    assert!(store.fifty_job(&id)?.is_none());
+    assert_eq!(store.fifty_job_execution_state(&id)?, "closed");
     Ok(())
 }
 
@@ -376,7 +374,6 @@ fn new_wallet_job_returns_full_terminal_anchor() -> Result<()> {
         .find(|(_, a, _)| a == JOB)
         .context("closed job")?;
     let job = ChainCell::from_tx(&tx, index, 500000010, actor, state)?;
-    refund_tests::check_retained_refund_without_manifest(&r, &k, &job, native.funding.outpoint)?;
     let mut reclaim = r.clone();
     reclaim["operation"] = json!("fifty-prepare-anchor-reclaim");
     reclaim["head"] = json!({"native_cells":{"job":job},"job_origin":native.funding.outpoint});
@@ -465,6 +462,3 @@ fn only_pinned_fifty2_is_available() -> Result<()> {
     assert!(run(&request).is_err());
     Ok(())
 }
-
-#[path = "fifty_cli_refund_tests.rs"]
-mod refund_tests;

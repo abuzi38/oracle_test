@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS wallet_deliveries (
 CREATE TABLE IF NOT EXISTS fifty_heads(job_id TEXT PRIMARY KEY,record TEXT NOT NULL,status TEXT NOT NULL,anchor TEXT);
 CREATE TABLE IF NOT EXISTS fifty_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,job_id TEXT NOT NULL,anchor TEXT NOT NULL,record TEXT NOT NULL,status TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS fifty_events_job ON fifty_events(job_id,sequence);
+CREATE INDEX IF NOT EXISTS fifty_events_genesis ON fifty_events(json_extract(record,'$.genesis_txid'),sequence);
 CREATE TABLE IF NOT EXISTS fifty_observations(job_id TEXT NOT NULL,node_key TEXT NOT NULL,observation TEXT NOT NULL,PRIMARY KEY(job_id,node_key));
 CREATE TABLE IF NOT EXISTS fifty_admissions(job_id TEXT NOT NULL,node_key TEXT NOT NULL,txid TEXT NOT NULL UNIQUE,PRIMARY KEY(job_id,node_key,txid));
 CREATE TABLE IF NOT EXISTS fifty_receipts(job_id TEXT NOT NULL,node_key TEXT NOT NULL,txid TEXT NOT NULL UNIQUE,PRIMARY KEY(job_id,node_key,txid));
@@ -99,30 +100,6 @@ CREATE TABLE IF NOT EXISTS fifty_conflicts(txid TEXT NOT NULL,anchor TEXT NOT NU
 CREATE TABLE IF NOT EXISTS fifty_variants(txid TEXT PRIMARY KEY,family_id TEXT NOT NULL,payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS fifty_variant_family ON fifty_variants(family_id);
 
--- Finalized public results, compressed after the complete reorg window expires.
-CREATE TABLE IF NOT EXISTS fifty_closed_archive(
- job_id TEXT PRIMARY KEY,genesis_txid TEXT,head_txid TEXT NOT NULL,head_index INTEGER NOT NULL,
- anchor TEXT NOT NULL,record BLOB NOT NULL,decoded_bytes INTEGER NOT NULL CHECK(decoded_bytes>=0)
-);
-CREATE INDEX IF NOT EXISTS fifty_archive_genesis ON fifty_closed_archive(genesis_txid);
-CREATE UNIQUE INDEX IF NOT EXISTS fifty_archive_head ON fifty_closed_archive(head_txid,head_index);
--- Terminal public results are forgotten; compact markers prevent rediscovery.
-CREATE TABLE IF NOT EXISTS fifty_retired(
- job_id TEXT PRIMARY KEY,genesis_txid TEXT,head_txid TEXT NOT NULL,head_index INTEGER NOT NULL,anchor TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS fifty_retired_genesis ON fifty_retired(genesis_txid);
-CREATE TABLE IF NOT EXISTS fifty_retirement_quarantine(job_id TEXT PRIMARY KEY,reason TEXT NOT NULL);
--- Only locally owned, still redeemable anchors retain minimal signing evidence.
-CREATE TABLE IF NOT EXISTS fifty_refund_proofs(
- job_id TEXT PRIMARY KEY,genesis_txid TEXT,head_txid TEXT NOT NULL,head_index INTEGER NOT NULL,
- anchor TEXT NOT NULL,proof TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS fifty_refund_head ON fifty_refund_proofs(head_txid,head_index);
-CREATE INDEX IF NOT EXISTS fifty_refund_genesis ON fifty_refund_proofs(genesis_txid);
-CREATE TABLE IF NOT EXISTS fifty_refund_events(
- sequence INTEGER PRIMARY KEY AUTOINCREMENT,job_id TEXT NOT NULL,anchor TEXT NOT NULL,proof TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS fifty_refund_event_job ON fifty_refund_events(job_id,sequence);
 CREATE INDEX IF NOT EXISTS fifty_events_anchor ON fifty_events(anchor);
 
 -- Indexed public head lookups and bounded keyset scheduling.

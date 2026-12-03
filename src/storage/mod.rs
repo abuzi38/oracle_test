@@ -11,7 +11,6 @@ mod observations;
 mod outbox;
 mod pending_page;
 mod prune;
-mod refund_proofs;
 mod rejections;
 mod reorg;
 mod retirement;
@@ -209,6 +208,7 @@ impl Store {
             limits: all,
             poisoned: Cell::new(false),
         };
+        store.write(|| store.remove_legacy_closed_jobs())?;
         store.set_meta(
             "fifty_storage_limits",
             &canonical(&json!({

@@ -23,17 +23,19 @@ impl Executor {
         self.attempting = None;
         self.cooldown.retain(|_, until| *until > Instant::now());
         let result = self.advance();
-        if result
-            .as_ref()
-            .is_err_and(|error| !error.is::<inputs::ScanHealthPaused>())
-            && let Some(id) = &self.attempting
+        if result.as_ref().is_err_and(|error| {
+            !error.is::<inputs::ScanHealthPaused>() && !error.is::<inputs::JobStopped>()
+        }) && let Some(id) = &self.attempting
         {
             self.cooldown.insert(
                 id.clone(),
                 Instant::now() + Duration::from_secs(self.config.poll_seconds.clamp(5, 60)),
             );
         }
-        result
+        match result {
+            Err(error) if error.is::<inputs::JobStopped>() => Ok(()),
+            result => result,
+        }
     }
     fn advance(&mut self) -> Result<()> {
         self.flush_collections()?;
@@ -57,6 +59,9 @@ impl Executor {
                 return Ok(());
             }
             if let Err(error) = self.retry_pending(row) {
+                if error.is::<inputs::JobStopped>() {
+                    continue;
+                }
                 crate::logging::event(&format!(
                     "fifty_submission_deferred_inputs_retained {}",
                     crate::logging::discovery_failure(&error)
@@ -75,6 +80,13 @@ impl Executor {
                 continue;
             }
             self.after = Some(text(&row["job_id"])?.to_owned());
+            if self
+                .store
+                .fifty_job_execution_state(text(&row["job_id"])?)?
+                != "ready"
+            {
+                continue;
+            }
             if self
                 .store
                 .fifty_job_rejection(text(&row["job_id"])?, &self.identity.node_key)?
@@ -154,7 +166,7 @@ impl Executor {
                 let rate = rewards::recommended_fee_milli(
                     &self.chain.rpc.call("getFeeEstimate", &json!({}))?,
                 )?;
-                self.ensure_chain_healthy()?;
+                self.ensure_current(&row)?;
                 let mut prepared = self.wallet.call(
                     "fifty-activate",
                     json!({
@@ -168,6 +180,7 @@ impl Executor {
                 crate::wallet::operator::attach_input_proofs(&mut prepared, &json!({}))?;
                 crate::wallet::operator::validate_prepared(&prepared)?;
                 crate::wallet::operator::validate_inputs(&self.chain, &prepared)?;
+                self.ensure_current(&row)?;
                 self.store.prepare_fifty_activation(
                     text(&row["job_id"])?,
                     &self.identity.node_key,
@@ -214,9 +227,11 @@ impl Executor {
             else {
                 // Independent jobs can fetch while the shared stake is reserved.
                 // Neither these threads nor their completion queue can sign.
-                self.ensure_chain_healthy()?;
+                self.ensure_current(&row)?;
                 self.collections
-                    .start(id, manifest, &self.http, &self.token)?;
+                    .start(id, manifest, &self.http, &self.token, || {
+                        self.store.fifty_job_execution_state(id)
+                    })?;
                 continue;
             };
             if stake_pending {
@@ -270,11 +285,12 @@ impl Executor {
                 )?
                 .to_string()
             );
-            self.ensure_chain_healthy()?;
+            self.ensure_current(&row)?;
             let mut prepared = self.wallet.call(operation, request)?;
             crate::wallet::operator::attach_input_proofs(&mut prepared, &json!({}))?;
             crate::wallet::operator::validate_prepared(&prepared)?;
             crate::wallet::operator::validate_inputs(&self.chain, &prepared)?;
+            self.ensure_current(&row)?;
             if operation == "fifty-admit" {
                 self.store.prepare_fifty_admission(
                     id,

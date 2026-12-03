@@ -38,53 +38,19 @@ pub(super) fn head(r: &Value) -> Result<Value> {
             .as_str()
             .context("trusted node config path required")?,
     );
-    let database = Config::database_path(path)?;
-    let row = Store::read_fifty_head(&database, id)?;
-    if let Some(row) = &row {
-        ensure!(
-            row["status"] == "ready" || row["status"] == "closed",
-            "job origin is quarantined"
-        );
-    }
+    let row = Store::read_fifty_head(&Config::database_path(path)?, id)?
+        .context("Fifty job has not been discovered")?;
+    ensure!(
+        row["status"] == "ready" || row["status"] == "closed",
+        "job origin is quarantined"
+    );
     let config = protocol::loads(&crate::config::read_bounded(path, 65536, false)?)?;
     let endpoint = config["rpc_server"].as_str().unwrap_or("127.0.0.1:16110");
     let chain = Chain::new(
         std::sync::Arc::new(rpc::DirectRpc::new(endpoint)?),
         std::path::Path::new("unused-offline-compiler"),
     );
-    if let Some(row) = row {
-        head_from_row(&row, &chain)
-    } else {
-        let proof = Store::read_fifty_refund_proof(&database, id)?
-            .context("Fifty job is unavailable; no unspent local refund proof retained")?;
-        refund_head_from_proof(&proof, &chain)
-    }
-}
-/// A retained local financial input is not a historical job-result archive.
-pub(super) fn refund_head_from_proof(proof: &Value, chain: &crate::chain::Chain) -> Result<Value> {
-    chain.state()?;
-    let anchor = protocol::hex32(&proof["anchor"])?;
-    chain.header(anchor, true)?;
-    let saved: ChainCell = serde_json::from_value(proof["job"].clone())?;
-    let job = chain
-        .live_fifty_cell(&saved)?
-        .context("refund anchor is no longer live")?;
-    let adapter = crate::fifty_v2::embedded()?;
-    adapter.validate_job_origin(&job, &serde_json::from_value(proof["job_origin"].clone())?)?;
-    let view = adapter.validate_job(&job)?;
-    ensure!(
-        view.phase >= 3
-            && job.utxo.amount == KAS
-            && view.network == crate::governance::network_id("kaspa-mainnet"),
-        "closed mainnet refund anchor required"
-    );
-    chain.header(anchor, true)?;
-    Ok(
-        json!({"financial_proof_only":true,"profile":crate::fifty_manifest::PROFILE_V2,
-        "job_txid":proof["genesis_txid"],"job_covenant_id":job.id()?.to_string(),
-        "current_outpoint":public_cell(&job)["outpoint"],"manifest_hash":hex::encode(view.manifest_hash),
-        "live_anchor":true,"native_cells":{"job":job},"job_origin":proof["job_origin"],"anchor":anchor}),
-    )
+    head_from_row(&row, &chain)
 }
 pub(super) fn head_from_row(row: &Value, chain: &crate::chain::Chain) -> Result<Value> {
     chain.state()?;

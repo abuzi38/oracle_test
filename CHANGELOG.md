@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- Delete finalized job data after the reorg recovery window and pending financial work have cleared.
-- Retain compact completion markers and only the local wallet's required anchor refund proofs.
-- Clean up legacy archives and discard late source results for retired jobs.
+- Stop closed jobs immediately: cancel source requests, discard late results and prevent further submissions.
+- Delete closed jobs from active storage without archives or permanent completion markers.
+- Keep bounded reorg recovery and independently reconcile transactions already sent before closure.
 
 ## 1.0.1
 

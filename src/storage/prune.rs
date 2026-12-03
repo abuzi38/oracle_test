@@ -28,6 +28,19 @@ impl Store {
                     )?;
                 }
             }
+            // These links have no foreign key. Keep them while either the live
+            // financial journal or any signed repair variant still needs them.
+            for table in ["fifty_receipts", "fifty_admissions"] {
+                self.db.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE NOT EXISTS \
+                         (SELECT 1 FROM wallet_transactions w WHERE w.txid={table}.txid) \
+                         AND NOT EXISTS \
+                         (SELECT 1 FROM fifty_variants v WHERE v.txid={table}.txid)"
+                    ),
+                    [],
+                )?;
+            }
             let mut reports_by_job: BTreeMap<String, Vec<Value>> = BTreeMap::new();
             for report in self.reports("WHERE status IN ('confirmed','expired')")? {
                 reports_by_job

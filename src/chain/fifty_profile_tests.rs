@@ -50,9 +50,8 @@ fn commit(store: &Store, anchor: u64, updates: Vec<Value>, tx: Option<&Transacti
     }))
 }
 #[test]
-fn finalized_jobs_rewind_within_history_then_retire_without_rediscovery() -> Result<()> {
-    for local_owner in [false, true] {
-        let profile = crate::fifty_manifest::PROFILE_V2;
+fn closed_jobs_leave_only_bounded_rollback_history_without_rediscovery() -> Result<()> {
+    for profile in [crate::fifty_manifest::PROFILE_V2] {
         let adapter = crate::fifty_v2::embedded()?;
         let manifest = crate::fifty_manifest::make_manifest(
             &json!({
@@ -107,9 +106,6 @@ fn finalized_jobs_rewind_within_history_then_retire_without_rediscovery() -> Res
             .collect::<Result<Vec<_>>>()?;
         let chain = Chain::new(Arc::new(NoRpc), Path::new("/unused"));
         let store = Store::open(Path::new(":memory:"), None)?;
-        if local_owner {
-            store.set_fifty_refund_owner(&hex::encode(owner()))?;
-        }
         let updates = chain.fifty_updates(&store, &[event(&genesis.transaction, 1)])?;
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0]["record"]["profile"], profile);
@@ -129,187 +125,84 @@ fn finalized_jobs_rewind_within_history_then_retire_without_rediscovery() -> Res
         let updates = chain.fifty_updates(&store, &[event(&close.transaction, 2)])?;
         assert_eq!(updates[0]["status"], "closed");
         commit(&store, 2, updates, Some(&close.transaction))?;
-        let closed = store.fifty_job(&id)?.unwrap();
-        let job: ChainCell = serde_json::from_value(closed["record"]["job"].clone())?;
-        assert_eq!(job.utxo.block_daa_score, 500_000_002);
-        assert!(!store.fifty_job_retired(&id)?);
-        // Recent closure remains fully reversible, with its accepted genesis
-        // and companions intact until the retained recovery window expires.
+        assert!(store.fifty_job(&id)?.is_none());
+        assert_eq!(store.fifty_job_execution_state(&id)?, "closed");
+        assert!(store.fifty_observation(&id, &node_key)?.is_none());
+        // A recent closure can leave the accepted chain. The retained bounded
+        // rollback journal restores its open predecessor without a tombstone.
         let snapshot = store.recovery_snapshot()?;
         store.recover_reorg_verified(&h(2), &[h(2)], &h(1), &snapshot, &[], &[])?;
         let restored = store.fifty_job(&id)?.unwrap();
         assert_eq!(restored["status"], "ready");
         assert_eq!(restored["record"]["job"], serde_json::to_value(&cells[0])?);
+        assert_eq!(store.fifty_job_execution_state(&id)?, "ready");
         assert_eq!(store.fifty_observation(&id, &node_key)?, Some(observation));
-        assert!(!store.fifty_job_retired(&id)?);
         let updates = chain.fifty_updates(&store, &[event(&close.transaction, 2)])?;
         commit(&store, 2, updates, Some(&close.transaction))?;
+        // No retained working head means a later terminal advertisement must
+        // be ignored rather than inserted again as a closed local Job.
+        let (index, actor, state) = close
+            .next_states
+            .iter()
+            .find(|(_, actor, _)| actor == crate::fifty::JOB)
+            .unwrap();
+        let terminal = ChainCell::from_tx(
+            &close.transaction,
+            *index,
+            500_000_002,
+            actor.clone(),
+            state.clone(),
+        )?;
+        let origin = funding(7).outpoint;
+        let mut advertised = adapter.builder()?.build_unsigned(
+            &TxContext::new()
+                .actor_input(
+                    crate::fifty::JOB,
+                    terminal.state.clone(),
+                    EntryCall::new("inspect").args(args![
+                        origin.transaction_id.as_bytes().to_vec(),
+                        origin.index as i64
+                    ]),
+                    terminal.outpoint,
+                    terminal.utxo.clone(),
+                    0,
+                )
+                .actor_output(
+                    crate::fifty::JOB,
+                    terminal.state.clone(),
+                    CovenantBinding::new(0, terminal.id()?),
+                    KAS,
+                ),
+        )?;
+        advertised.payload = genesis.transaction.payload.clone();
+        advertised.finalize();
+        assert_eq!(
+            adapter
+                .discover_jobs(&manifest, &advertised, 500_000_003)?
+                .len(),
+            1
+        );
+        assert!(
+            chain
+                .fifty_updates(&store, &[event(&advertised, 3)])?
+                .is_empty()
+        );
         for anchor in 3..=258 {
             commit(&store, anchor, vec![], None)?;
         }
-        let genesis_id = genesis.transaction.id().to_string();
         assert!(store.fifty_jobs()?.is_empty());
         assert!(store.fifty_job(&id)?.is_none());
-        assert!(store.fifty_job(&genesis_id)?.is_none());
         assert!(store.fifty_observation(&id, &node_key)?.is_none());
-        assert!(store.fifty_job_retired(&id)?);
-        assert!(store.fifty_job_retired(&genesis_id)?);
-        // Even a fully authenticated genesis replay cannot re-create a ready
-        // record or make this retired job eligible for fresh source sampling.
-        let replay = chain.fifty_updates(&store, &[event(&genesis.transaction, 259)])?;
-        assert!(replay.is_empty());
-        if local_owner {
-            local_refund_successor_and_reclaim_rewind_without_public_result(
-                &chain, &store, &adapter, &id, &job, &manifest, &token,
-            )?;
-            continue;
-        }
-        assert!(store.fifty_refund_proof(&id)?.is_none());
-        let reclaim = crate::fifty_v2::prepare_anchor_reclaim(
-            &adapter,
-            &crate::fifty_v2::AnchorReclaimRequest {
-                job,
-                job_origin: funding(7).outpoint,
-                consumer: None,
-                funding: funding(9),
-            },
-        )?;
-        // The native terminal anchor can still be spent on chain; forgetting
-        // its public result intentionally stops local terminal-head tracking.
-        let updates = chain.fifty_updates(&store, &[event(&reclaim.transaction, 259)])?;
-        assert!(updates.is_empty());
-        commit(&store, 259, updates, Some(&reclaim.transaction))?;
-        let snapshot = store.recovery_snapshot()?;
-        store.recover_reorg_verified(&h(259), &[h(259)], &h(258), &snapshot, &[], &[])?;
-        assert!(store.fifty_job(&id)?.is_none());
-        assert!(store.fifty_job_retired(&id)?);
+        assert_eq!(store.fifty_job_execution_state(&id)?, "missing");
         assert!(
             chain
-                .fifty_updates(&store, &[event(&genesis.transaction, 259)])?
+                .fifty_updates(&store, &[event(&advertised, 259)])?
                 .is_empty()
         );
     }
     Ok(())
 }
 
-fn local_refund_successor_and_reclaim_rewind_without_public_result(
-    chain: &Chain,
-    store: &Store,
-    adapter: &crate::fifty::FiftyAdapter,
-    id: &str,
-    job: &ChainCell,
-    manifest: &Value,
-    token: &ChainCell,
-) -> Result<()> {
-    let original = store.fifty_refund_proof(id)?.unwrap();
-    assert_eq!(original["job"], serde_json::to_value(job)?);
-    assert!(original.get("manifest").is_none());
-    let origin = funding(7).outpoint;
-    let inspect = adapter.builder()?.build_unsigned(
-        &TxContext::new()
-            .actor_input(
-                crate::fifty::JOB,
-                job.state.clone(),
-                EntryCall::new("inspect").args(args![
-                    origin.transaction_id.as_bytes().to_vec(),
-                    origin.index as i64
-                ]),
-                job.outpoint,
-                job.utxo.clone(),
-                0,
-            )
-            .actor_output(
-                crate::fifty::JOB,
-                job.state.clone(),
-                CovenantBinding::new(0, job.id()?),
-                KAS,
-            ),
-    )?;
-    // Failure injection: an accepted body whose successor cannot be rebuilt
-    // quarantines only this claim; another authentic genesis still advances.
-    let mut unrecognized = inspect.clone();
-    unrecognized.outputs[0].script_public_key = crate::wallet::native::p2pk(&owner());
-    unrecognized.finalize();
-    let mut other_token = token.clone();
-    other_token.outpoint = TransactionOutpoint::new([76; 32].into(), 0);
-    let other = adapter.prepare_genesis(&GenesisRequest {
-        network: crate::governance::network_id("kaspa-mainnet"),
-        manifest: crate::protocol::canonical(manifest)?,
-        query_at: 1_900_000_000_000,
-        wallet_owner: owner(),
-        caller_id: [0; 32],
-        source_count: 1,
-        token: other_token,
-        funding: funding(77),
-    })?;
-    let other_id = other.transaction.outputs[0]
-        .covenant
-        .unwrap()
-        .covenant_id
-        .to_string();
-    let updates = chain.fifty_updates(
-        store,
-        &[event(&unrecognized, 259), event(&other.transaction, 259)],
-    )?;
-    assert_eq!(updates.len(), 2);
-    assert_eq!(updates[0]["record"]["job"], serde_json::to_value(job)?);
-    assert!(!updates[0]["record"]["refund_unresolved"].is_null());
-    assert!(updates[0]["record"]["anchor_spent"].is_null());
-    store.apply_scan(&json!({"cursor":h(259),"scan_anchors":[h(259)],
-        "accepted_txids":[unrecognized.id().to_string(),other.transaction.id().to_string()],
-        "fifty_updates":updates}))?;
-    assert_eq!(store.get_cursor()?, Some(h(259)));
-    assert_eq!(store.fifty_job(&other_id)?.unwrap()["status"], "ready");
-    assert!(store.fifty_refund_proof(id)?.is_none());
-    let snapshot = store.recovery_snapshot()?;
-    store.recover_reorg_verified(&h(259), &[h(259)], &h(258), &snapshot, &[], &[])?;
-    assert_eq!(store.fifty_refund_proof(id)?, Some(original.clone()));
-    let updates = chain.fifty_updates(store, &[event(&inspect, 259)])?;
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0]["record"]["refund_proof"], true);
-    assert_eq!(updates[0]["status"], "closed");
-    assert!(updates[0]["record"].get("manifest").is_none());
-    commit(store, 259, updates, Some(&inspect))?;
-    let continued = store.fifty_refund_proof(id)?.unwrap();
-    let successor: ChainCell = serde_json::from_value(continued["job"].clone())?;
-    assert_eq!(
-        successor.outpoint,
-        TransactionOutpoint::new(inspect.id(), 0)
-    );
-    assert!(store.fifty_job(id)?.is_none());
-    let snapshot = store.recovery_snapshot()?;
-    store.recover_reorg_verified(&h(259), &[h(259)], &h(258), &snapshot, &[], &[])?;
-    assert_eq!(store.fifty_refund_proof(id)?, Some(original));
-    assert!(store.fifty_job(id)?.is_none());
-    let updates = chain.fifty_updates(store, &[event(&inspect, 259)])?;
-    commit(store, 259, updates, Some(&inspect))?;
-    let reclaim = crate::fifty_v2::prepare_anchor_reclaim(
-        adapter,
-        &crate::fifty_v2::AnchorReclaimRequest {
-            job: successor,
-            job_origin: origin,
-            consumer: None,
-            funding: funding(9),
-        },
-    )?;
-    let updates = chain.fifty_updates(store, &[event(&reclaim.transaction, 260)])?;
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0]["record"]["refund_proof"], true);
-    assert!(!updates[0]["record"]["anchor_spent"].is_null());
-    commit(store, 260, updates, Some(&reclaim.transaction))?;
-    assert!(store.fifty_refund_proof(id)?.is_none());
-    let snapshot = store.recovery_snapshot()?;
-    store.recover_reorg_verified(&h(260), &[h(260)], &h(259), &snapshot, &[], &[])?;
-    assert_eq!(store.fifty_refund_proof(id)?, Some(continued));
-    assert!(store.fifty_job(id)?.is_none());
-    assert!(
-        store
-            .fifty_observation(id, &hex::encode(owner()))?
-            .is_none()
-    );
-    assert!(store.fifty_job_retired(id)?);
-    Ok(())
-}
 #[test]
 fn live_cells_use_exact_pinned_v5_script_and_never_reinterpret_state() -> Result<()> {
     struct RowRpc(Value);

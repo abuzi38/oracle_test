@@ -1,124 +1,138 @@
-//! Forget terminal public results only after chain and financial pins expire.
+//! Closed jobs leave no active records or permanent identity markers.
 use super::*;
 
 impl Store {
-    pub fn fifty_job_retired(&self, id: &str) -> Result<bool> {
+    /// A current execution hint, never a durable blacklist. Closed state exists
+    /// only while its accepting event is inside the supported reorg journal.
+    pub fn fifty_job_execution_state(&self, id: &str) -> Result<&'static str> {
         crate::config::hex32(&json!(id))?;
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM fifty_retired WHERE job_id=?1 OR genesis_txid=?1)",
-            [id],
-            |r| r.get(0),
-        )?)
+        let status: Option<String> = self.db.query_row(
+            "SELECT status FROM fifty_heads WHERE job_id=?1 OR json_extract(record,'$.genesis_txid')=?1",
+            [id], |r|r.get(0),
+        ).optional()?;
+        if let Some(status) = status {
+            return Ok(if status == "ready" {
+                "ready"
+            } else if status == "closed" {
+                "closed"
+            } else {
+                "unknown"
+            });
+        }
+        let status: Option<String> = self
+            .db
+            .query_row(
+                "SELECT status FROM fifty_events WHERE job_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if status.as_deref() == Some("closed") {
+            return Ok("closed");
+        }
+        let status: Option<String> = self.db.query_row(
+            "SELECT status FROM fifty_events WHERE json_extract(record,'$.genesis_txid')=?1 ORDER BY sequence DESC LIMIT 1",
+            [id],|r|r.get(0),
+        ).optional()?;
+        Ok(if status.as_deref() == Some("closed") {
+            "closed"
+        } else {
+            "missing"
+        })
     }
-    pub fn set_fifty_refund_owner(&self, node_key: &str) -> Result<()> {
-        crate::config::hex32(&json!(node_key))?;
-        self.write(|| self.set_meta("fifty_refund_owner", node_key))
-    }
-    pub(super) fn closed_financial_pin(&self, id: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM wallet_transactions w WHERE w.status IN ('prepared','submitted') \
-             AND (EXISTS(SELECT 1 FROM fifty_receipts r WHERE r.txid=w.txid AND r.job_id=?1) \
-             OR EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid AND a.job_id=?1)))",
-            [id], |r| r.get(0),
-        )?)
-    }
-    pub(super) fn retire_closed_fifty(&self) -> Result<()> {
-        let sql = "SELECT * FROM (SELECT job_id,record,anchor,0 AS archived FROM fifty_heads h WHERE status='closed' AND anchor IS NOT NULL \
-             AND NOT EXISTS(SELECT 1 FROM scan_history s WHERE s.anchor=h.anchor) \
-             AND NOT EXISTS(SELECT 1 FROM fifty_events e JOIN scan_history s ON s.anchor=e.anchor WHERE e.job_id=h.job_id) \
-             UNION ALL SELECT job_id,NULL AS record,anchor,1 AS archived FROM fifty_closed_archive h \
-             WHERE NOT EXISTS(SELECT 1 FROM scan_history s WHERE s.anchor=h.anchor) \
-             AND NOT EXISTS(SELECT 1 FROM fifty_events e JOIN scan_history s ON s.anchor=e.anchor WHERE e.job_id=h.job_id) \
-             AND NOT EXISTS(SELECT 1 FROM fifty_heads f WHERE f.job_id=h.job_id)) c WHERE job_id>?1 \
-             AND NOT EXISTS(SELECT 1 FROM fifty_retirement_quarantine q WHERE q.job_id=c.job_id) ORDER BY job_id LIMIT 64";
-        let after = self.meta("fifty_retirement_after")?.unwrap_or_default();
-        let mut candidates = self.rows(sql, [&after])?;
-        if candidates.is_empty() && !after.is_empty() {
-            candidates = self.rows(sql, [""])?;
+    pub(super) fn delete_closed_job(&self, id: &str) -> Result<()> {
+        self.stop_fifty_job(id)?;
+        for table in ["fifty_heads", "fifty_observations", "fifty_job_rejections"] {
+            self.db
+                .execute(&format!("DELETE FROM {table} WHERE job_id=?"), [id])?;
         }
-        if candidates.is_empty() {
-            self.prune_refund_history()?;
-            return Ok(());
-        }
-        let reserved = self.reserved_inputs()?;
-        let last = candidates
-            .last()
-            .map(|r| field(r, "job_id").map(str::to_owned))
-            .transpose()?;
-        for row in candidates {
-            let id = field(&row, "job_id")?;
-            if self.closed_financial_pin(id)? {
-                continue;
-            }
-            let prepared = (|| -> Result<(Value, String, i64)> {
-                let record = if row["archived"] == 1 {
-                    super::fifty_archive::lookup(&self.db, id)?
-                        .context("legacy closed result missing")?["record"]
-                        .clone()
-                } else {
-                    serde_json::from_str(field(&row, "record")?)?
-                };
-                let (txid, index) = point(&record["job"]["outpoint"])?;
-                Ok((record, txid, index))
-            })();
-            let (record, txid, index) = match prepared {
-                Ok(record) => record,
-                Err(error) => {
-                    self.quarantine_retirement(id, error)?;
-                    continue;
-                }
-            };
-            if reserved.contains(&(txid.clone(), index)) {
-                continue;
-            }
-            let anchor = field(&row, "anchor")?;
-            if let Err(error) = self.retain_local_refund_proof(id, anchor, &record) {
-                self.quarantine_retirement(id, error)?;
-                continue;
-            }
-            self.db.execute(
-                "INSERT INTO fifty_retired VALUES(?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING",
-                params![id, record["genesis_txid"].as_str(), txid, index, anchor],
-            )?;
-            for table in [
-                "fifty_events",
-                "fifty_heads",
-                "fifty_observations",
-                "fifty_closed_archive",
-            ] {
-                self.db
-                    .execute(&format!("DELETE FROM {table} WHERE job_id=?"), [id])?;
-            }
-        }
-        if let Some(last) = last {
-            self.set_meta("fifty_retirement_after", &last)?;
-        }
-        self.prune_refund_history()
-    }
-    fn quarantine_retirement(&self, id: &str, error: anyhow::Error) -> Result<()> {
-        // SQLite failures are transactional failures, never bad-public-record
-        // hints. Propagate them so the enclosing scan rolls back in full.
-        if error.downcast_ref::<rusqlite::Error>().is_some() {
-            return Err(error);
-        }
-        self.db.execute(
-            "INSERT OR IGNORE INTO fifty_retirement_quarantine VALUES(?,'invalid_closed_evidence')",
-            [id],
-        )?;
-        crate::logging::event("fifty_closed_evidence_quarantined_retirement_deferred");
         Ok(())
     }
-    pub(super) fn retired_summary(&self) -> Result<Value> {
-        // Every marker mutation advances the global epoch through schema triggers.
-        // Recovery must not deserialize lifetime markers on each short DAG reorg.
-        Ok(
-            json!({"count":self.db.query_row("SELECT count(*) FROM fifty_retired",[],|r|r.get::<_,i64>(0))?,
-            "refund_proofs":self.db.query_row("SELECT count(*) FROM fifty_refund_proofs",[],|r|r.get::<_,i64>(0))?,
-            "refund_events":self.db.query_row("SELECT count(*) FROM fifty_refund_events",[],|r|r.get::<_,i64>(0))?}),
-        )
+    /// Cancel only intents that have never entered the submission path. Signed
+    /// bytes and financial links remain available for independent reconciliation.
+    pub fn stop_fifty_job(&self, id: &str) -> Result<usize> {
+        crate::config::hex32(&json!(id))?;
+        self.write(|| {
+            let rows=self.rows("SELECT txid FROM wallet_transactions w WHERE status='prepared'
+                AND (EXISTS(SELECT 1 FROM fifty_receipts r WHERE r.txid=w.txid AND r.job_id=?1)
+                OR EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid AND a.job_id=?1))
+                AND NOT EXISTS(SELECT 1 FROM wallet_deliveries d WHERE d.txid=w.txid AND d.status<>'prepared')",[id])?;
+            for row in &rows {
+                let txid=field(row,"txid")?;
+                self.db.execute("INSERT INTO wallet_deliveries(txid,status,reason) VALUES(?,'prepared','fifty_job_stopped_unsent')
+                    ON CONFLICT(txid) DO UPDATE SET reason='fifty_job_stopped_unsent' WHERE status='prepared'",[txid])?;
+                self.db.execute("UPDATE wallet_transactions SET status='expired' WHERE txid=? AND status='prepared'",[txid])?;
+            }
+            Ok(rows.len())
+        })
+    }
+
+    pub(super) fn freeze_open_reorg_observations(&self, id: &str) -> Result<()> {
+        let prior = self.rows("SELECT sequence,record,status FROM fifty_events WHERE job_id=? AND status!='closed' ORDER BY sequence DESC LIMIT 1",[id])?;
+        let Some(prior) = prior.first().filter(|r| r["status"] != "closed") else {
+            return Ok(());
+        };
+        let observations = self.rows(
+            "SELECT node_key,observation FROM fifty_observations WHERE job_id=?",
+            [id],
+        )?;
+        if observations.is_empty() {
+            return Ok(());
+        }
+        let mut record: Value = serde_json::from_str(field(prior, "record")?)?;
+        for observation in observations {
+            record["rollback_observations"][field(&observation, "node_key")?] =
+                serde_json::from_str(field(&observation, "observation")?)?;
+        }
+        self.db.execute(
+            "UPDATE fifty_events SET record=? WHERE sequence=?",
+            params![canonical(&record)?, integer(&prior["sequence"])?],
+        )?;
+        Ok(())
+    }
+    pub(super) fn restore_open_reorg_head(&self, id: &str, prior: &Value) -> Result<()> {
+        let mut record: Value = serde_json::from_str(field(prior, "record")?)?;
+        if let Some(observations) = record
+            .as_object_mut()
+            .and_then(|r| r.remove("rollback_observations"))
+        {
+            for (node, observation) in observations
+                .as_object()
+                .context("rollback observations must be object")?
+            {
+                self.db.execute(
+                    "INSERT OR IGNORE INTO fifty_observations VALUES(?,?,?)",
+                    params![id, node, canonical(observation)?],
+                )?;
+            }
+        }
+        self.db.execute("INSERT INTO fifty_heads VALUES(?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET record=excluded.record,status=excluded.status,anchor=excluded.anchor",
+            params![id,canonical(&record)?,field(prior,"status")?,field(prior,"anchor")?])?;
+        Ok(())
+    }
+    pub(super) fn remove_legacy_closed_jobs(&self) -> Result<()> {
+        for row in self.rows("SELECT job_id FROM fifty_heads WHERE status='closed'", [])? {
+            let id = field(&row, "job_id")?;
+            self.freeze_open_reorg_observations(id)?;
+            self.delete_closed_job(id)?;
+        }
+        self.db.execute(
+            "UPDATE fifty_events SET record=CASE WHEN json_valid(record)
+            THEN json_object('genesis_txid',json_extract(record,'$.genesis_txid')) ELSE '{}' END
+            WHERE status='closed' AND record<>CASE WHEN json_valid(record)
+            THEN json_object('genesis_txid',json_extract(record,'$.genesis_txid')) ELSE '{}' END",
+            [],
+        )?;
+        self.purge_closed_history()
+    }
+    pub(super) fn purge_closed_history(&self) -> Result<()> {
+        // Unlike active jobs, closed jobs do not retain an eternal baseline.
+        // Their previous open state is needed only until closure can no longer
+        // be rolled back within the retained accepted-chain suffix.
+        self.db.execute("DELETE FROM fifty_events WHERE job_id IN (
+            SELECT e.job_id FROM fifty_events e WHERE e.status='closed'
+            AND e.sequence=(SELECT max(p.sequence) FROM fifty_events p WHERE p.job_id=e.job_id)
+            AND NOT EXISTS(SELECT 1 FROM fifty_events p JOIN scan_history s ON s.anchor=p.anchor WHERE p.job_id=e.job_id))",[])?;
+        Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "retirement_tests.rs"]
-mod retirement_tests;

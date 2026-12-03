@@ -743,3 +743,6 @@ mod runtime_tests;
 
 #[path = "fifty_collection_tests.rs"]
 mod collection_tests;
+
+#[path = "fifty_close_tests.rs"]
+mod close_tests;

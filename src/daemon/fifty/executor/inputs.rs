@@ -7,7 +7,21 @@ impl std::fmt::Display for ScanHealthPaused {
     }
 }
 impl std::error::Error for ScanHealthPaused {}
+#[derive(Debug)]
+pub(super) struct JobStopped;
+impl std::fmt::Display for JobStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("accepted job is no longer ready; financial work stopped")
+    }
+}
+impl std::error::Error for JobStopped {}
 impl Executor {
+    pub(super) fn ensure_job_active(&self, id: &str) -> Result<()> {
+        if self.token.is_cancelled() || self.store.fifty_job_execution_state(id)? != "ready" {
+            return Err(JobStopped.into());
+        }
+        self.ensure_chain_healthy()
+    }
     pub(super) fn ensure_chain_healthy(&self) -> Result<()> {
         if !self.chain_healthy.load(Ordering::Acquire) {
             return Err(ScanHealthPaused.into());
@@ -15,6 +29,7 @@ impl Executor {
         Ok(())
     }
     pub(super) fn ensure_current(&self, original: &Value) -> Result<()> {
+        self.ensure_job_active(text(&original["job_id"])?)?;
         let current = self
             .store
             .fifty_job(text(&original["job_id"])?)?

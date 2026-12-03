@@ -3,12 +3,17 @@
 use super::*;
 use std::{collections::BTreeMap, sync::mpsc};
 
+struct ActiveCollection {
+    handle: JoinHandle<()>,
+    cancellation: Cancellation,
+}
 pub(in crate::daemon::fifty) struct Collections {
     maximum: usize,
+    cancellations: Option<Arc<std::sync::Mutex<BTreeMap<String, Cancellation>>>>,
     wake: Option<Wake>,
     sender: mpsc::SyncSender<(String, Result<Value>)>,
     receiver: mpsc::Receiver<(String, Result<Value>)>,
-    active: BTreeMap<String, JoinHandle<()>>,
+    active: BTreeMap<String, ActiveCollection>,
     completed: BTreeMap<String, Result<Value>>,
 }
 impl Collections {
@@ -16,6 +21,7 @@ impl Collections {
         let (sender, receiver) = mpsc::sync_channel(maximum);
         Self {
             maximum,
+            cancellations: None,
             wake: None,
             sender,
             receiver,
@@ -25,6 +31,12 @@ impl Collections {
     }
     pub(in crate::daemon::fifty) fn set_wake(&mut self, wake: Wake) {
         self.wake = Some(wake);
+    }
+    pub(in crate::daemon::fifty) fn set_cancellations(
+        &mut self,
+        cancellations: Arc<std::sync::Mutex<BTreeMap<String, Cancellation>>>,
+    ) {
+        self.cancellations = Some(cancellations);
     }
     pub(super) fn busy(&self) -> bool {
         !self.active.is_empty() || !self.completed.is_empty()
@@ -38,6 +50,7 @@ impl Collections {
         manifest: &Value,
         http: &HttpWorker,
         cancellation: &Cancellation,
+        execution_state: impl FnOnce() -> Result<&'static str>,
     ) -> Result<bool> {
         if self.contains(id) || self.active.len() + self.completed.len() >= self.maximum {
             return Ok(false);
@@ -45,15 +58,35 @@ impl Collections {
         let id = id.to_owned();
         let manifest = manifest.clone();
         let http = http.clone();
-        let cancellation = cancellation.clone();
+        let cancellation = cancellation.child();
+        let task_cancellation = cancellation.clone();
         let sender = self.sender.clone();
         let wake = self.wake.clone();
         let key = id.clone();
-        let handle = thread::Builder::new()
+        if let Some(registry) = &self.cancellations {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.clone(), cancellation.clone());
+        }
+        // A close can commit after the caller's check but before registration.
+        // Recheck here; any later close sees this child's registered token.
+        match execution_state() {
+            Ok("closed" | "missing") => {
+                self.unregister(&key);
+                return Ok(false);
+            }
+            Err(error) => {
+                self.unregister(&key);
+                return Err(error);
+            }
+            _ => {}
+        }
+        let spawned = thread::Builder::new()
             .name("oracle-collection".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    http.collect_fifty(&manifest, Some(now()), &cancellation)
+                    http.collect_fifty(&manifest, Some(now()), &task_cancellation)
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("collection worker panicked")));
                 if sender.send((id, result)).is_ok()
@@ -61,14 +94,57 @@ impl Collections {
                 {
                     wake.pulse();
                 }
-            })?;
-        self.active.insert(key, handle);
+            });
+        let handle = match spawned {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some(registry) = &self.cancellations {
+                    registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
+                }
+                return Err(error.into());
+            }
+        };
+        self.active.insert(
+            key,
+            ActiveCollection {
+                handle,
+                cancellation,
+            },
+        );
         Ok(true)
+    }
+    fn unregister(&self, id: &str) {
+        if let Some(registry) = &self.cancellations {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(id);
+        }
+    }
+    fn cancel_inactive(&self, store: &Store) -> Result<()> {
+        for (id, task) in &self.active {
+            if matches!(store.fifty_job_execution_state(id)?, "closed" | "missing") {
+                task.cancellation.cancel();
+            }
+        }
+        Ok(())
     }
     fn poll(&mut self) {
         while let Ok((id, result)) = self.receiver.try_recv() {
-            if let Some(handle) = self.active.remove(&id) {
-                let _ = handle.join();
+            if let Some(active) = self.active.remove(&id) {
+                let _ = active.handle.join();
+                if let Some(registry) = &self.cancellations {
+                    registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                }
+                if active.cancellation.is_cancelled() {
+                    continue;
+                }
             }
             self.completed.insert(id, result);
         }
@@ -82,6 +158,7 @@ impl Executor {
         !self.collections.completed.is_empty()
     }
     pub(in crate::daemon::fifty) fn flush_collections(&mut self) -> Result<()> {
+        self.collections.cancel_inactive(&self.store)?;
         self.collections.poll();
         let ids: Vec<_> = self.collections.completed.keys().cloned().collect();
         let mut failure = None;
@@ -90,10 +167,12 @@ impl Executor {
                 if self.token.is_cancelled() {
                     return Ok(());
                 }
-                // Only an explicit finalized-retirement marker authorizes dropping
-                // late results. Missing/reorganized jobs and DB errors must retry.
-                if self.store.fifty_job_retired(&id)? {
-                    return Ok(());
+                // Closure or disappearance ends this collection. SQL failures
+                // still propagate and retain the result for a bounded retry.
+                match self.store.fifty_job_execution_state(&id)? {
+                    "closed" | "missing" => return Ok(()),
+                    "ready" | "unknown" => {}
+                    _ => anyhow::bail!("Fifty collection head is unresolved"),
                 }
                 if self
                     .store

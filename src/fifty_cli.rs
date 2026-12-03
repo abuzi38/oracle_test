@@ -34,35 +34,6 @@ fn p2pk(k: &[u8; 32]) -> kaspa_consensus_core::tx::ScriptPublicKey {
     b.push(0xac);
     kaspa_consensus_core::tx::ScriptPublicKey::new(0, b.into())
 }
-fn refund_only(r: &Value) -> bool {
-    r["operation"] == "fifty-prepare-anchor-reclaim"
-        && r["manifest"].is_null()
-        && r["head"]["financial_proof_only"] == true
-}
-fn request_profile(r: &Value) -> Result<&str> {
-    let value = if refund_only(r) {
-        &r["head"]["profile"]
-    } else {
-        &r["manifest"]["profile"]
-    };
-    value
-        .as_str()
-        .context("manifest or refund proof profile required")
-}
-fn request_manifest_hash(r: &Value) -> Result<String> {
-    if refund_only(r) {
-        let job: ChainCell = serde_json::from_value(r["head"]["native_cells"]["job"].clone())?;
-        let view = crate::fifty_v2::embedded()?.validate_job(&job)?;
-        let hash = hex::encode(view.manifest_hash);
-        ensure!(
-            r["head"]["manifest_hash"] == hash,
-            "refund proof manifest hash differs"
-        );
-        Ok(hash)
-    } else {
-        crate::fifty_manifest::hash(&r["manifest"])
-    }
-}
 pub fn run(r: &Value) -> Result<Value> {
     match r["operation"].as_str().context("operation required")? {
         "make-manifest" | "fifty-make-manifest" => crate::fifty_manifest::make_manifest(
@@ -88,9 +59,9 @@ pub fn run(r: &Value) -> Result<Value> {
         "fifty-prepare-create" | "fifty-prepare-finalize" | "fifty-prepare-anchor-reclaim" => {
             let (native, p, fee, mass) = prepare(r)?;
             let w = wallet(&p)?;
-            Ok(json!({"profile":request_profile(r)?,
+            Ok(json!({"profile":r["manifest"]["profile"],
 "manifest":r["manifest"],
-"manifest_hash":request_manifest_hash(r)?,
+"manifest_hash":crate::fifty_manifest::hash(&r["manifest"])?,
 "wallet_transaction_json":serde_json::to_string(&w)?,
 "transaction":wire::rpc(&p.transaction),
 "sign_inputs":p.signature_slots.iter().map(|i|json!({"index":i,
@@ -122,7 +93,7 @@ pub fn run(r: &Value) -> Result<Value> {
                     && check.storage_mass() == tx.storage_mass(),
                 "signed mass changed"
             );
-            Ok(json!({"profile":request_profile(original)?,
+            Ok(json!({"profile":original["manifest"]["profile"],
 "vm_verified":true,
 "transaction_id":tx.id().to_string(),
 "transaction":wire::rpc(&tx),

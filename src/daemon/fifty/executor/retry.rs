@@ -2,9 +2,12 @@ use super::*;
 impl Executor {
     /// Rebuild only an activation or first-birth receipt against the identical
     /// exclusive inputs. All variants stay archived; no APIs or new funding.
-    pub(super) fn prepare_fifty_retry(&self, row: &Value) -> Result<Value> {
+    pub(in crate::daemon::fifty) fn prepare_fifty_retry(&self, row: &Value) -> Result<Value> {
+        let job_id = text(&row["job_id"])?;
+        self.ensure_job_active(job_id)?;
         let frozen = &row["payload"];
         let fresh = input_refresh::refresh_report_inputs(&self.chain, frozen)?;
+        self.ensure_job_active(job_id)?;
         if fresh["input_utxos"] == frozen["input_utxos"] {
             return Ok(row.clone());
         }
@@ -138,7 +141,7 @@ impl Executor {
                 frozen["minimum_relay_fee_rate_milli"].clone();
         }
         ensure!(!self.token.is_cancelled(), "Fifty shutdown requested");
-        self.ensure_chain_healthy()?;
+        self.ensure_job_active(job_id)?;
         let mut rebuilt = self.wallet.call(operation, request)?;
         crate::wallet::operator::attach_input_proofs(&mut rebuilt, &json!({}))?;
         crate::wallet::operator::validate_prepared(&rebuilt)?;
@@ -147,6 +150,7 @@ impl Executor {
             uint(&rebuilt["fee_sompi"])? <= self.config.max_fee_sompi,
             "Fifty repair fee exceeds current ceiling"
         );
+        self.ensure_job_active(job_id)?;
         self.store.repair_fifty_attempt(row, &rebuilt)?;
         self.store
             .fifty_transactions()?

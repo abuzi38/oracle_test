@@ -54,13 +54,28 @@ impl HttpLimits {
     }
 }
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation {
+    cancelled: Arc<AtomicBool>,
+    parents: Vec<Arc<AtomicBool>>,
+}
 impl Cancellation {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
+            || self
+                .parents
+                .iter()
+                .any(|parent| parent.load(Ordering::Acquire))
+    }
+    pub(crate) fn child(&self) -> Self {
+        let mut parents = self.parents.clone();
+        parents.push(self.cancelled.clone());
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parents,
+        }
     }
     pub(crate) fn wait(&self, delay: Duration, deadline: Instant) -> bool {
         let end = Instant::now()
@@ -74,5 +89,39 @@ impl Cancellation {
             );
         }
         !self.is_cancelled() && Instant::now() < deadline
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    #[test]
+    fn job_cancellation_isolated_while_shutdown_reaches_all_descendants() {
+        let shutdown = Cancellation::default();
+        let job = shutdown.child();
+        let sibling = shutdown.child();
+        let descendant = job.child();
+        job.cancel();
+        assert!(job.is_cancelled() && descendant.is_cancelled());
+        assert!(!shutdown.is_cancelled() && !sibling.is_cancelled());
+        shutdown.cancel();
+        assert!(sibling.is_cancelled());
+    }
+    #[test]
+    fn child_cancellation_interrupts_existing_retry_wait() {
+        let shutdown = Cancellation::default();
+        let job = shutdown.child();
+        let waiting = job.clone();
+        let started = Instant::now();
+        let task = std::thread::spawn(move || {
+            waiting.wait(
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(10),
+            )
+        });
+        job.cancel();
+        assert!(!task.join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!shutdown.is_cancelled());
     }
 }

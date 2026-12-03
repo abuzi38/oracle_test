@@ -246,7 +246,8 @@ impl HttpWorker {
                 if cancellation.is_cancelled() {
                     return Err(FetchError("cancelled"));
                 }
-                self.transport.fetch(self.prepare(source)?, deadline)
+                self.transport
+                    .fetch_cancellable(self.prepare(source)?, deadline, cancellation)
             })();
             let response = match fetched {
                 Ok(r) => r,

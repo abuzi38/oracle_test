@@ -1,9 +1,9 @@
+mod cancellable;
 mod cookies;
 use cookies::Cookies;
-use reqwest::{blocking::Client, redirect::Policy};
+use reqwest::{Client, redirect::Policy};
 use std::{
     collections::VecDeque,
-    io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant, SystemTime},
@@ -92,6 +92,22 @@ pub(crate) struct Response {
 }
 pub(crate) trait Transport: Send + Sync {
     fn fetch(&self, request: Request, deadline: Instant) -> FetchResult<Response>;
+    fn fetch_cancellable(
+        &self,
+        request: Request,
+        deadline: Instant,
+        cancellation: &super::Cancellation,
+    ) -> FetchResult<Response> {
+        if cancellation.is_cancelled() {
+            return Err(FetchError("cancelled"));
+        }
+        let response = self.fetch(request, deadline);
+        if cancellation.is_cancelled() {
+            Err(FetchError("cancelled"))
+        } else {
+            response
+        }
+    }
 }
 type ClientKey = (String, Vec<SocketAddr>);
 pub(crate) struct PublicHttps {
@@ -204,7 +220,15 @@ pub fn validate_destination(input: &str) -> FetchResult<Url> {
     }
     Ok(url)
 }
-fn resolve(slots: &Arc<Slots>, host: &str, deadline: Instant) -> FetchResult<Vec<SocketAddr>> {
+fn resolve(
+    slots: &Arc<Slots>,
+    host: &str,
+    deadline: Instant,
+    cancellation: &super::Cancellation,
+) -> FetchResult<Vec<SocketAddr>> {
+    if cancellation.is_cancelled() {
+        return Err(FetchError("cancelled"));
+    }
     let slot = slots.try_acquire()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let owned = host.to_owned();
@@ -218,10 +242,19 @@ fn resolve(slots: &Arc<Slots>, host: &str, deadline: Instant) -> FetchResult<Vec
             let _ = tx.send(result);
         })
         .map_err(|_| FetchError("dns_busy"))?;
-    let answers = rx
-        .recv_timeout(remaining(deadline)?)
-        .map_err(|_| FetchError("dns_timeout"))?
-        .map_err(|_| FetchError("dns_failure"))?;
+    let answers = loop {
+        if cancellation.is_cancelled() {
+            return Err(FetchError("cancelled"));
+        }
+        let wait = remaining(deadline)
+            .map_err(|_| FetchError("dns_timeout"))?
+            .min(Duration::from_millis(20));
+        match rx.recv_timeout(wait) {
+            Ok(result) => break result.map_err(|_| FetchError("dns_failure"))?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err(FetchError("dns_failure")),
+        }
+    };
     if answers.is_empty() {
         return Err(FetchError("dns_failure"));
     }
@@ -292,7 +325,15 @@ fn advance_redirect(
     Ok(())
 }
 impl Transport for PublicHttps {
-    fn fetch(&self, mut request: Request, deadline: Instant) -> FetchResult<Response> {
+    fn fetch(&self, request: Request, deadline: Instant) -> FetchResult<Response> {
+        self.fetch_cancellable(request, deadline, &super::Cancellation::default())
+    }
+    fn fetch_cancellable(
+        &self,
+        mut request: Request,
+        deadline: Instant,
+        cancellation: &super::Cancellation,
+    ) -> FetchResult<Response> {
         let mut cookies = Cookies::default();
         for hop in 0..6 {
             request.url = validate_destination(request.url.as_str())?;
@@ -302,7 +343,7 @@ impl Transport for PublicHttps {
                 .ok_or(FetchError("unsafe_address"))?
                 .trim_matches(['[', ']'])
                 .to_ascii_lowercase();
-            let answers = resolve(&self.dns_slots, &host, deadline)?;
+            let answers = resolve(&self.dns_slots, &host, deadline, cancellation)?;
             let client = self.client_for(&host, &answers)?;
             let mut builder = client
                 .request(
@@ -332,13 +373,14 @@ impl Transport for PublicHttps {
             if let Some(body) = &request.body {
                 builder = builder.body(body.clone());
             }
-            let mut response = builder.send().map_err(|e| {
-                if e.is_timeout() {
-                    FetchError("timeout")
-                } else {
-                    FetchError("fetch_failed")
-                }
-            })?;
+            let mut response =
+                cancellable::run(builder.send(), deadline, cancellation)?.map_err(|e| {
+                    if e.is_timeout() {
+                        FetchError("timeout")
+                    } else {
+                        FetchError("fetch_failed")
+                    }
+                })?;
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if hop == 5 {
@@ -399,19 +441,23 @@ impl Transport for PublicHttps {
                 None => None,
             };
             let mut bytes = Vec::new();
-            response
-                .by_ref()
-                .take(request.limit as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| {
-                    if Instant::now() >= deadline {
-                        FetchError("timeout")
-                    } else {
-                        FetchError("truncated_response")
-                    }
-                })?;
-            if bytes.len() > request.limit {
-                return Err(FetchError("response_limit"));
+            loop {
+                let chunk = cancellable::run(response.chunk(), deadline, cancellation)?.map_err(
+                    |error| {
+                        if error.is_timeout() {
+                            FetchError("timeout")
+                        } else {
+                            FetchError("truncated_response")
+                        }
+                    },
+                )?;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                if chunk.len() > request.limit.saturating_sub(bytes.len()) {
+                    return Err(FetchError("response_limit"));
+                }
+                bytes.extend_from_slice(&chunk);
             }
             if length.is_some_and(|n| n != bytes.len()) {
                 return Err(FetchError("truncated_response"));

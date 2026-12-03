@@ -161,6 +161,32 @@ impl Store {
             Ok(true)
         })
     }
+    /// Only a proven unsent Fifty cancellation may be prepared again following
+    /// a closure reorg. Generic expired/conflicting sends remain immutable.
+    pub(super) fn save_fifty_prepared(&self, job: &str, payload: &Value) -> Result<bool> {
+        self.write(|| {
+            ensure!(self.fifty_job_execution_state(job)? == "ready", "Fifty job stopped before prepare");
+            let txid=field(payload,"txid")?;
+            let old=self.rows("SELECT payload,status FROM wallet_transactions WHERE txid=?",[txid])?;
+            let canceled:bool=self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM wallet_deliveries WHERE txid=?1 AND status='prepared'
+                 AND reason='fifty_job_stopped_unsent') AND NOT EXISTS(SELECT 1 FROM fifty_conflicts WHERE txid=?1)",
+                [txid],|r|r.get(0))?;
+            if old.first().is_some_and(|row|row["status"]=="expired") && canceled {
+                ensure!(old[0]["payload"]==canonical(payload)?, "wallet transaction identity changed");
+                let linked:bool=self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fifty_receipts WHERE txid=?1 AND job_id=?2)
+                     OR EXISTS(SELECT 1 FROM fifty_admissions WHERE txid=?1 AND job_id=?2)",
+                    params![txid,job],|r|r.get(0))?;
+                ensure!(linked,"canceled intent belongs to another job");
+                self.check_inputs(payload)?;
+                self.db.execute("UPDATE wallet_transactions SET status='prepared' WHERE txid=? AND status='expired'",[txid])?;
+                self.db.execute("UPDATE wallet_deliveries SET reason=NULL WHERE txid=? AND status='prepared'",[txid])?;
+                return Ok(true);
+            }
+            self.save_wallet_transaction(payload,"prepared")
+        })
+    }
     pub fn wallet_transactions(&self, statuses: Option<&[&str]>) -> Result<Vec<Value>> {
         let allowed = ["prepared", "submitted", "confirmed", "expired"];
         let statuses = statuses.unwrap_or(&allowed);

@@ -55,6 +55,7 @@ fn worker_idle_accounts_for_processing_and_uncommitted_collection() {
         collecting: Arc::new(AtomicBool::new(false)),
         chain_healthy: Arc::new(AtomicBool::new(true)),
         cancellation: Cancellation::default(),
+        cancellations: Arc::new(Mutex::new(BTreeMap::new())),
         handle: None,
     };
     assert!(worker.idle());
@@ -65,4 +66,37 @@ fn worker_idle_accounts_for_processing_and_uncommitted_collection() {
     assert!(!worker.idle());
     worker.collecting.store(false, Ordering::Release);
     assert!(worker.idle());
+}
+
+#[test]
+fn scanner_cancels_missing_collection_without_waiting_for_executor() -> Result<()> {
+    let store = Store::open(std::path::Path::new(":memory:"), None)?;
+    let live = format!("{:064x}", 2);
+    let removed = format!("{:064x}", 3);
+    let anchor = format!("{:064x}", 4);
+    let txid = format!("{:064x}", 5);
+    store.apply_scan(&json!({"cursor":anchor,"scan_anchors":[anchor],
+        "accepted_txids":[txid],"fifty_updates":[{"job_id":live,"txid":txid,
+        "anchor":anchor,"status":"ready","record":{"manifest":{"profile":crate::fifty_manifest::PROFILE_V2}}}]}))?;
+    let active = Cancellation::default();
+    let closed = Cancellation::default();
+    let (sender, _receiver) = mpsc::sync_channel(1);
+    let worker = FiftyWorker {
+        wake: Wake::new(sender),
+        collecting: Arc::new(AtomicBool::new(true)),
+        chain_healthy: Arc::new(AtomicBool::new(true)),
+        cancellation: Cancellation::default(),
+        cancellations: Arc::new(Mutex::new(BTreeMap::from([
+            (live, active.clone()),
+            (removed, closed.clone()),
+        ]))),
+        handle: None,
+    };
+    // The scan thread can cancel a job even while the executor is occupied.
+    worker.wake.begin();
+    worker.cancel_inactive_collections(&store)?;
+    assert!(closed.is_cancelled());
+    assert!(!active.is_cancelled());
+    assert!(!worker.cancellation.is_cancelled());
+    Ok(())
 }

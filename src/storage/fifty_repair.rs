@@ -165,7 +165,7 @@ impl Store {
             "fifty_repair_payload_limit"
         );
         self.write(||{
-            self.current_fifty_attempt(expected)?;
+            let current = self.current_fifty_attempt(expected)?;
             let old_id=field(old,"txid")?;let new_id=field(replacement,"txid")?;
             ensure!(old_id!=new_id,"fifty_repair_requires_new_signed_variant");
             let family:Option<String>=self.db.query_row("SELECT family_id FROM fifty_variants WHERE txid=?",[old_id],|r|r.get(0)).optional()?;
@@ -191,8 +191,10 @@ impl Store {
             self.db.execute("INSERT OR IGNORE INTO fifty_variants VALUES(?,?,?)",params![new_id,family,new_raw])?;
             let receipt=self.rows("SELECT job_id,node_key FROM fifty_receipts WHERE txid=?",[old_id])?.pop().context("fifty_repair_receipt_owner_missing")?;
             self.db.execute("INSERT OR IGNORE INTO fifty_receipts VALUES(?,?,?)",params![field(&receipt,"job_id")?,field(&receipt,"node_key")?,new_id])?;
+            let submitted:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wallet_transactions w JOIN fifty_variants v USING(txid) WHERE v.family_id=? AND w.status='submitted')",[&family],|r|r.get(0))?;
+            let next_status=if current["status"]=="submitted" || submitted {"submitted"} else {"prepared"};
             self.db.execute("UPDATE wallet_transactions SET status='expired' WHERE txid IN(SELECT txid FROM fifty_variants WHERE family_id=?)",[&family])?;
-            self.db.execute("INSERT INTO wallet_transactions VALUES(?,?,'submitted') ON CONFLICT(txid) DO UPDATE SET payload=excluded.payload,status='submitted'",params![new_id,new_raw])?;
+            self.db.execute("INSERT INTO wallet_transactions VALUES(?,?,?) ON CONFLICT(txid) DO UPDATE SET payload=excluded.payload,status=excluded.status",params![new_id,new_raw,next_status])?;
             Ok(())
         })
     }
