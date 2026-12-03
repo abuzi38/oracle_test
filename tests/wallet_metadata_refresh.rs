@@ -241,7 +241,6 @@ fn generic_proof_extension_presence_and_nested_metadata_remain_immutable() -> Re
         "/attestation_digest",
         "/utxoEntry/proof_extension",
         "/amount_raw",
-        "/utxoEntry/covenantId",
     ] {
         let store = store(None)?;
         let original = ordinary();

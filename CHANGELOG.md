@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4
+
+- Reconcile absent and null covenant IDs in wallet scans without changing retained proofs.
+- Advance accepted job activation scans when ordinary wallet change was already cached.
+
 ## 1.0.3
 
 - Match ordinary input proofs to Kaspa RPC covenant IDs without changing frozen transactions.

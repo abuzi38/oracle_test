@@ -90,6 +90,13 @@ impl Store {
                             .and_then(Value::as_object_mut)
                             .context("stored wallet entry object required")?;
                         for (field, observation) in entry {
+                            if field == "covenantId"
+                                && observation.is_null()
+                                && !previous.contains_key(field)
+                            {
+                                // Equivalent absence must not rewrite a retained legacy proof.
+                                continue;
+                            }
                             if field == "blockDaaScore" {
                                 crate::config::uint(observation)?;
                             } else if let Some(recorded) = previous.get(field) {

@@ -208,6 +208,11 @@ fn executor(config: &Config, node: Arc<Node>, api: Arc<Api>) -> Result<Executor>
 fn scan(e: &mut Executor) -> Result<()> {
     let scan = e.chain.scan_events(e.store.get_cursor()?.as_deref())?;
     let updates = e.chain.fifty_updates(&e.store, &scan.events)?;
+    let deltas = if SDK_UTXO_FIXTURE.with(|enabled| enabled.get()) {
+        WalletState::new(&e.wallet)?.deltas(&e.chain, &e.store, &scan.events)?
+    } else {
+        json!({"upserts":[],"spent":[],"hints":[],"local_effect":false})
+    };
     e.store.apply_scan(&json!({
     "cursor":scan.cursor,
     "fifty_updates":updates,
@@ -217,6 +222,10 @@ fn scan(e: &mut Executor) -> Result<()> {
     ].clone()).collect::<Vec<_>>(),
     "scan_anchors":scan.anchors,
     "scan_anchor_details":scan.details,
+    "wallet_upserts":deltas["upserts"],
+    "wallet_spent":deltas["spent"],
+    "wallet_hints":deltas["hints"],
+    "local_effect":deltas["local_effect"],
     "now":now()
     }))
 }
@@ -462,6 +471,31 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
         &repaired_activation
     );
     node.accept_last(1_000_011)?;
+    if SDK_UTXO_FIXTURE.with(|enabled| enabled.get()) {
+        // A balance/RPC refresh may cache accepted ordinary change before the
+        // scanner reaches its accepting block. Preserve that real SDK shape so
+        // the next production delta must reconcile null against its own hint.
+        let accepted: Transaction =
+            crate::chain::rpc::to_native_transaction(&repaired_activation)?.try_into()?;
+        let response = e.chain.rpc.call(
+            "getUtxosByAddresses",
+            &json!({"addresses":[e.identity.address]}),
+        )?;
+        let mut cached = Vec::new();
+        for row in response["entries"].as_array().context("SDK change rows")? {
+            if row["outpoint"]["transactionId"] == accepted.id().to_string() {
+                assert_eq!(row["utxoEntry"].get("covenantId"), Some(&Value::Null));
+                let mut cell = row.clone();
+                cell["asset"] = "kas".into();
+                cached.push(cell);
+            }
+        }
+        ensure!(
+            !cached.is_empty(),
+            "activation must create own ordinary change"
+        );
+        e.store.import_wallet_cells(&cached)?;
+    }
     scan(&mut e)?;
     e.step().context("parallel collection dispatch")?;
     let deadline = Instant::now() + Duration::from_secs(5);

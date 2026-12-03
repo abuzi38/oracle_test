@@ -71,9 +71,9 @@ impl Store {
             .collect()
     }
     pub(super) fn wallet_identity(cell: &Value) -> Value {
-        // Presence is part of immutable identity: absent fields never silently
-        // turn into explicit nulls. Optional proof extensions are retained and
-        // checked by the generic merge instead of naming a publication format.
+        // The SDK's optional covenant ID uses null where legacy hints omit it.
+        // Normalize only this comparison view; all other identity fields retain
+        // exact presence and value, and stored proof extensions stay unchanged.
         json!(
             [
                 "/asset",
@@ -83,7 +83,14 @@ impl Store {
                 "/utxoEntry/covenantId",
                 "/utxoEntry/isCoinbase"
             ]
-            .map(|path| json!([cell.pointer(path).is_some(), cell.pointer(path)]))
+            .map(|path| {
+                let value = cell.pointer(path);
+                if path == "/utxoEntry/covenantId" && value.is_none_or(Value::is_null) {
+                    json!([false, Value::Null])
+                } else {
+                    json!([value.is_some(), value])
+                }
+            })
         )
     }
 

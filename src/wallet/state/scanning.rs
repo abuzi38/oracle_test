@@ -105,15 +105,13 @@ impl WalletState {
                 ],
                 "blockDaaScore":"0",
                 "isCoinbase":false,
+                "covenantId":expected,
                 "scriptPublicKey":output[
                 "scriptPublicKey"
                 ]
                 },
                 "asset":asset
                 });
-                if !expected.is_null() {
-                    hint["utxoEntry"]["covenantId"] = expected.clone();
-                }
                 if let Some(amount) = &amount {
                     hint["amount_raw"] = json!(amount);
                 }
