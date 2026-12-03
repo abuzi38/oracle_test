@@ -270,3 +270,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "policy_utxo_null_tests.rs"]
+mod utxo_null_tests;

@@ -282,3 +282,6 @@ impl Wallet {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod utxo_null_tests;

@@ -356,6 +356,13 @@ pub fn to_native_transaction(v: &Value) -> Result<RpcTransaction> {
     Ok(serde_json::from_value(v)?)
 }
 
+// Regression support: exercise SDK serialization through the production
+// normalization boundary without creating an RPC client or contacting a node.
+#[cfg(test)]
+pub(crate) fn normalize_sdk_fixture(response: &mut Value) -> Result<()> {
+    normalize(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

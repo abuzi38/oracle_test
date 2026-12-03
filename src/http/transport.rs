@@ -374,7 +374,7 @@ impl Transport for PublicHttps {
                 builder = builder.body(body.clone());
             }
             let mut response =
-                cancellable::run(builder.send(), deadline, cancellation)?.map_err(|e| {
+                cancellable::request(builder, deadline, cancellation)?.map_err(|e| {
                     if e.is_timeout() {
                         FetchError("timeout")
                     } else {

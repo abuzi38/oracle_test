@@ -140,11 +140,25 @@ pub fn validate_inputs(chain: &Chain, p: &Value) -> Result<()> {
             .get(point_expected)
             .context("prepared input no longer live")?;
         ensure!(
-            current["utxoEntry"] == proof["utxoEntry"] && proof["utxoEntry"]["isCoinbase"] == false,
+            same_utxo_entry(&current["utxoEntry"], &proof["utxoEntry"])
+                && proof["utxoEntry"]["isCoinbase"] == false,
             "prepared input changed"
         );
     }
     Ok(())
+}
+
+// Legacy proofs omit the optional covenant ID; RPC serializes its absence as null.
+// Compare temporary copies so frozen transactions and every other field stay exact.
+fn same_utxo_entry(current: &Value, proof: &Value) -> bool {
+    let (Some(current), Some(proof)) = (current.as_object(), proof.as_object()) else {
+        return false;
+    };
+    let mut current = current.clone();
+    let mut proof = proof.clone();
+    current.entry("covenantId").or_insert(Value::Null);
+    proof.entry("covenantId").or_insert(Value::Null);
+    current == proof
 }
 
 /// Reject a substituted registration program before the wallet signs or locks tokens.

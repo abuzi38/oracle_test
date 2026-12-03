@@ -1,11 +1,11 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "rust": "1.94.0",
   "network": "kaspa-mainnet",
   "tx_version": 1,
   "kaspa_revision": "a41a333b08848f41bf737b72592e463a6011b8ac",
   "silverscript_revision": "3ed973335b59269293564805cc2c58a14595ec03",
-  "cargo_lock_sha256": "83d5558d03cac0351cdacc05f04a774ee4f59613a70bba2245f88e7a2d0e5b09",
+  "cargo_lock_sha256": "9a4d170b8ed4e82d4e22561c64fda789929e033f4c2b6b6651a9ba2bc89473b7",
   "live_wallet_e2e": false,
   "real_funds_spent": false,
   "stake_v5_artifact_sha256": "c91926f37be2415e14f9956379ec98fde9f60ab86d0817808415267701edbec9",

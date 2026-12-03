@@ -182,11 +182,18 @@ impl Rpc for Node {
     }
 }
 fn executor(config: &Config, node: Arc<Node>, api: Arc<Api>) -> Result<Executor> {
+    let rpc: Arc<dyn Rpc> = SDK_UTXO_FIXTURE.with(|enabled| {
+        if enabled.get() {
+            Arc::new(SdkUtxos(node.clone())) as Arc<dyn Rpc>
+        } else {
+            node.clone() as Arc<dyn Rpc>
+        }
+    });
     Ok(Executor {
         collections: executor::collection::Collections::new(config.workers),
         chain_healthy: Arc::new(AtomicBool::new(true)),
         store: Store::open(&config.database, None)?,
-        chain: Chain::new(node, &config.compiler),
+        chain: Chain::new(rpc, &config.compiler),
         config: config.clone(),
         wallet: Wallet::new(&config.wallet),
         identity: WalletState::new(&Wallet::new(&config.wallet))?,
@@ -746,3 +753,69 @@ mod collection_tests;
 
 #[path = "fifty_close_tests.rs"]
 mod close_tests;
+
+// Only the new differential test selects this independently serialized wire
+// shape. Existing native fixtures retain their original responses unchanged.
+thread_local! {
+    static SDK_UTXO_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static SDK_NONE_UTXOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SDK_SOME_UTXOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct SdkUtxos(Arc<Node>);
+impl Rpc for SdkUtxos {
+    fn call(&self, method: &str, request: &Value) -> Result<Value> {
+        let response = self.0.call(method, request)?;
+        if method != "getUtxosByAddresses" {
+            return Ok(response);
+        }
+        let entries = response["entries"]
+            .as_array()
+            .context("SDK fixture entries missing")?;
+        let mut wire = Vec::new();
+        for entry in entries {
+            let (point, native) = crate::wallet::native::entry(entry)
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let has_covenant = native.covenant_id.is_some();
+            // Construct the pinned SDK type rather than copying the builder's
+            // proof JSON. Option::None therefore really passes through serde.
+            let row = kaspa_rpc_core::RpcUtxosByAddressesEntry {
+                address: None,
+                outpoint: point.into(),
+                utxo_entry: kaspa_rpc_core::RpcUtxoEntry::from(native),
+            };
+            let encoded = serde_json::to_value(row)?;
+            if has_covenant {
+                assert!(encoded["utxoEntry"]["covenantId"].is_string());
+                SDK_SOME_UTXOS.fetch_add(1, Ordering::SeqCst);
+            } else {
+                assert_eq!(encoded["utxoEntry"].get("covenantId"), Some(&Value::Null));
+                SDK_NONE_UTXOS.fetch_add(1, Ordering::SeqCst);
+            }
+            wire.push(encoded);
+        }
+        let mut response = json!({"entries":wire});
+        crate::chain::rpc::normalize_sdk_fixture(&mut response)?;
+        Ok(response)
+    }
+}
+
+#[test]
+fn sdk_null_wire_executor_lifecycle() -> Result<()> {
+    struct ResetWireFixture;
+    impl Drop for ResetWireFixture {
+        fn drop(&mut self) {
+            SDK_UTXO_FIXTURE.with(|enabled| enabled.set(false));
+        }
+    }
+    SDK_UTXO_FIXTURE.with(|enabled| assert!(!enabled.replace(true)));
+    let _reset = ResetWireFixture;
+    SDK_NONE_UTXOS.store(0, Ordering::SeqCst);
+    SDK_SOME_UTXOS.store(0, Ordering::SeqCst);
+    // Real native covenant VM, mature stake, activation, one frozen API draw,
+    // receipt, restart/DAA repair, competing admission and accepted median/reward.
+    // The synthetic accepted chain never broadcasts to a network.
+    executor_profile()?;
+    assert!(SDK_NONE_UTXOS.load(Ordering::SeqCst) > 0);
+    assert!(SDK_SOME_UTXOS.load(Ordering::SeqCst) > 0);
+    Ok(())
+}

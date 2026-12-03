@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Match ordinary input proofs to Kaspa RPC covenant IDs without changing frozen transactions.
+- Start HTTP request timeouts inside the network runtime so source collection can complete.
+
 ## 1.0.2
 
 - Cancel source requests and discard late results immediately after accepted job closure.

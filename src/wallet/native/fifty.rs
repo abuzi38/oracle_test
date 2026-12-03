@@ -23,7 +23,7 @@ fn funding_owner(key: &str, funding: &FundingInput) -> anyhow::Result<()> {
 }
 
 pub(crate) fn proof(point: &TransactionOutpoint, entry: &UtxoEntry) -> Value {
-    let mut row = json!({
+    json!({
     "outpoint":{
     "transactionId":point.transaction_id.to_string(),
     "index":point.index
@@ -35,13 +35,10 @@ pub(crate) fn proof(point: &TransactionOutpoint, entry: &UtxoEntry) -> Value {
     "scriptPublicKey":hex::encode(entry.script_public_key.script())
     },
     "blockDaaScore":entry.block_daa_score.to_string(),
-    "isCoinbase":entry.is_coinbase
+    "isCoinbase":entry.is_coinbase,
+    "covenantId":entry.covenant_id.map(|id| id.to_string())
     }
-    });
-    if let Some(id) = entry.covenant_id {
-        row["utxoEntry"]["covenantId"] = json!(id.to_string());
-    }
-    row
+    })
 }
 
 fn extra_funding(request: &Value, key: &str) -> anyhow::Result<Vec<FundingInput>> {

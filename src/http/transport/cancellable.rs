@@ -38,6 +38,16 @@ pub(super) fn run<F: Future>(
     })
 }
 
+/// RequestBuilder::send creates timeout timers eagerly. Defer that call until
+/// the first poll inside our runtime, including callers on ordinary OS threads.
+pub(super) fn request(
+    builder: reqwest::RequestBuilder,
+    deadline: Instant,
+    cancellation: &Cancellation,
+) -> FetchResult<reqwest::Result<reqwest::Response>> {
+    run(async move { builder.send().await }, deadline, cancellation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,3 +161,7 @@ mod socket_tests {
         assert!(!parent.is_cancelled());
     }
 }
+
+#[cfg(test)]
+#[path = "request_tests.rs"]
+mod request_tests;
