@@ -1,6 +1,6 @@
 [package]
 name = "oracle-node"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2024"
 rust-version = "1.94.0"
 publish = false
@@ -71,3 +71,8 @@ thiserror = "2"
 
 [dev-dependencies]
 governance-consensus-adapter = { path = "tests/support/job_governance/consensus_adapter" }
+kaspa-grpc-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+futures-core = "=0.3.34"
+tokio-stream = { version = "=0.1.19", features = ["net"] }
+tonic = { version = "=0.14.9", features = ["transport", "gzip"] }
+tokio = { version = "1", features = ["net", "sync"] }

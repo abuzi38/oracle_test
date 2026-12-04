@@ -309,7 +309,7 @@ impl Store {
             }
             self.adopt_accepted_fifty_variants(&accepted)?;
             ensure!(reward_updates.is_empty() && reward_spends.is_empty(), "legacy reward updates unsupported; Fifty2 required");
-            self.confirm_accepted(&accepted, cursor, anchors.is_some())?;
+            self.confirm_accepted(&accepted, cursor, anchors.as_deref(), &fifty_events)?;
             if let Some(anchors) = &anchors
                 && !anchors.is_empty() {
                 self.db.execute(
@@ -341,6 +341,7 @@ impl Store {
             self.apply_fifty_updates(&fifty_updates)?;
             let affected = local || self.reorg_epoch()? != before || previous_epoch.is_some_and(|epoch| epoch != before);
             self.record_scan(previous.as_deref(), cursor, anchors.as_deref(), affected)?;
+            self.reconcile_fifty_ancestors()?;
             self.prune_fifty_history()?;
             self.set_cursor(cursor)?;
             Ok(())

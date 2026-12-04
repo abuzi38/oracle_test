@@ -72,10 +72,22 @@ impl Daemon {
         wallet_reconcile::reconcile(&self.store, &self.chain)
     }
     pub fn tick(&mut self) -> Result<Value> {
+        let result = self.tick_once();
+        if result.is_err() {
+            self.set_discovery_health(false);
+            self.discovery_more = false;
+        }
+        result
+    }
+    fn set_discovery_health(&mut self, healthy: bool) {
+        self.discovery_healthy = healthy;
+        self.fifty.set_chain_healthy(healthy);
+    }
+    fn tick_once(&mut self) -> Result<Value> {
         ensure!(!self.stopping, "daemon is shutting down");
-        // A failed tick never inherits a prior catch-up hint and spins on it.
-        self.discovery_healthy = false;
-        self.fifty.set_chain_healthy(false);
+        // An ordinary refresh keeps the last committed view available. A real
+        // failure or reorganization invalidates it inside discovery immediately.
+        // Failed ticks never inherit a prior catch-up hint and spin on it.
         self.discovery_more = false;
         self.scan_activity = "unchanged";
         let time = now();
@@ -88,7 +100,7 @@ impl Daemon {
                 .context("discovery phase: prune")?;
             self.last_maintenance = Some(Instant::now());
         }
-        // Neither an in-flight HTTPS request nor outbox RPC can precede discovery.
+        // Accepted-head commits remain independent of collection and submission.
         let (discovered, discovery_failure) = match self.discover(time) {
             Ok(count) => (count, None),
             Err(error) => {
@@ -99,7 +111,6 @@ impl Daemon {
             }
         };
         let discovery_error = discovery_failure.is_some();
-        self.fifty.set_chain_healthy(self.discovery_healthy);
         if self.discovery_healthy {
             self.fifty.cancel_inactive_collections(&self.store)?;
         }
@@ -108,7 +119,7 @@ impl Daemon {
         }
         Ok(
             json!({"discovered":discovered,"discovery_error":discovery_error,"discovery_failure":discovery_failure,"discovery_more":self.discovery_more,"scan_activity":self.scan_activity,"counts":self.store.counts()?,
-            "cursor":self.store.get_cursor()?,"profile":crate::fifty_manifest::PROFILE_V2,"fifty_worker_idle":self.fifty.idle()}),
+            "cursor":self.store.get_cursor()?,"profile":crate::fifty_manifest::PROFILE,"fifty_worker_idle":self.fifty.idle()}),
         )
     }
     /// Catch up immediately; at the tip this is the safety-scan deadline even
@@ -127,12 +138,8 @@ impl Daemon {
         if let Some(query) = self.store.next_fifty_query(current)? {
             delay = delay.min(Duration::from_secs(query.saturating_sub(current)));
         }
-        // Scheduling is only a wake hint. Indexed due-work lookup avoids
-        // rebuilding every job's contract and hash tree on every scan turn.
-        // Executor still validates each accepted cell before any API or signing.
-        if self.store.has_fifty_due(current)? {
-            delay = delay.min(Duration::from_secs(1));
-        }
+        // The independent executor owns due-work continuations and retry
+        // deadlines. A due row alone must not impose a one-second scan loop.
         Ok(delay)
     }
     /// A notification only wakes the next authoritative accepted-chain scan.

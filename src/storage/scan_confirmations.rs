@@ -7,7 +7,8 @@ impl Store {
         &self,
         accepted: &BTreeSet<String>,
         cursor: &str,
-        track_anchors: bool,
+        anchors: Option<&[String]>,
+        events: &[Value],
     ) -> Result<()> {
         if accepted.is_empty() {
             return Ok(());
@@ -46,12 +47,43 @@ impl Store {
                 confirmed.insert(txid.to_owned());
             }
         }
-        if track_anchors && !confirmed.is_empty() {
+        if anchors.is_some() && !confirmed.is_empty() {
             let mut markers = self.confirmation_anchors()?;
             for txid in confirmed {
-                // Keep the first observed confirmation until a verified reorg
-                // explicitly invalidates it; replay cannot move finality ahead.
-                markers.entry(txid).or_insert_with(|| cursor.to_owned());
+                let fifty: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fifty_receipts WHERE txid=?1) OR EXISTS(SELECT 1 FROM fifty_admissions WHERE txid=?1)",
+                    [&txid], |row| row.get(0),
+                )?;
+                if fifty {
+                    let matching: Vec<_> = events
+                        .iter()
+                        .filter(|event| event["txid"] == txid)
+                        .collect();
+                    ensure!(
+                        matching.len() == 1,
+                        "Fifty confirmation requires exact accepted event"
+                    );
+                    let event = matching[0];
+                    let anchor = field(event, "accepting_block")?;
+                    ensure!(
+                        anchors.is_some_and(|anchors| anchors.iter().any(|a| a == anchor)),
+                        "Fifty confirmation anchor outside accepted scan"
+                    );
+                    let native: kaspa_consensus_core::tx::Transaction =
+                        crate::chain::rpc::to_native_transaction(&event["transaction"])?
+                            .try_into()?;
+                    ensure!(
+                        native.id().to_string() == txid,
+                        "Fifty accepted transaction identity differs"
+                    );
+                    // A batch may end after the block which actually accepted
+                    // this transaction. Only its actual origin survives an
+                    // unrelated reorganization of that later batch suffix.
+                    markers.insert(txid, anchor.to_owned());
+                } else {
+                    // Preserve the compatible ordinary-operator scan boundary.
+                    markers.entry(txid).or_insert_with(|| cursor.to_owned());
+                }
             }
             self.set_confirmation_anchors(&markers)?;
         }

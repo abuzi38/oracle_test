@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Verify the unchanged StakeV5/Fifty2 source, compiler pins and built artifacts."""
+"""Verify the pinned StakeV5 and both Fifty job profiles."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import sys
 
-PINNED_FILES = {'contracts/stake-v5/SHA256SUMS': 'd0748f8e40469503597f3df2cfcdb3ae53b76c4a59cde7750a413277cb08f7e1',
+PINNED_FILES = {'contracts/fifty-v3/SHA256SUMS': '37ee4de7e90fcc1ac7300a0cef4f33649b4c086e3651e328731fe8042c125260',
+ 'contracts/fifty-v3/provenance.json': 'a4519388ccbfbed0dfc3cf7f9f56cf8731a7b68237f2bf58459c06ab8f500ab7',
+ 'contracts/stake-v5/SHA256SUMS': 'd0748f8e40469503597f3df2cfcdb3ae53b76c4a59cde7750a413277cb08f7e1',
  'contracts/stake-v5/provenance.json': '97bafa38be86e81f71b70e7e932518a20f452290f1bf2b4880bba352e584ca7c',
  'contracts/fifty-v2/SHA256SUMS': '8930db04d7a9ea8e159df7314175e0ff4a19eab919b258fe8671f13a953aa60f',
  'contracts/fifty-v2/provenance.json': '1e7386c3e28004224e433840b31f3f2e2410a288aa670574f4f63305c1e9b5d3',
@@ -17,7 +19,7 @@ COMPILER = {
     "kaspa": "a41a333b08848f41bf737b72592e463a6011b8ac",
     "argent_lock_sha256": "613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6",
 }
-PROFILES = {"stake-v5": "oracle-stake-v5/1", "fifty-v2": "oracle-fifty-atomic/2"}
+PROFILES = {"stake-v5": "oracle-stake-v5/1", "fifty-v2": "oracle-fifty-atomic/2", "fifty-v3": "oracle-fifty-atomic/3"}
 
 
 def digest(path):
@@ -57,12 +59,13 @@ def verify(root):
         expected_files = set(inventory) | {"SHA256SUMS", "provenance.json"}
         if actual != expected_files:
             raise ValueError(f"Unpinned or missing contract files: {directory}")
-    if count != 45:
+    if count != 84:
         raise ValueError(f"Contract inventory count differs: {count}")
     stake = root / "contracts/stake-v5/attested_stake.ag"
-    imported = root / "contracts/fifty-v2/vendor/attested_stake.ag"
-    if stake.read_bytes() != imported.read_bytes():
-        raise ValueError("Fifty2 imports a different StakeV5 source")
+    for profile in ["fifty-v2", "fifty-v3"]:
+        imported = root / "contracts" / profile / "vendor/attested_stake.ag"
+        if stake.read_bytes() != imported.read_bytes():
+            raise ValueError(f"{profile} imports a different StakeV5 source")
     return count
 
 
@@ -75,7 +78,7 @@ def main():
     except (OSError, ValueError, KeyError) as error:
         print(f"Contract verification failed: {error}", file=sys.stderr)
         return 1
-    print(f"Verified {count} StakeV5/Fifty2 source and artifact hashes, compiler provenance and KCC artifact.")
+    print(f"Verified {count} StakeV5/Fifty2/Fifty3 source and artifact hashes, compiler provenance and KCC artifact.")
     return 0
 
 

@@ -1,12 +1,13 @@
 //! Official pinned Rust Kaspa gRPC client. JSON is an internal compatibility boundary.
 #[path = "notifications.rs"]
 mod notifications;
+#[path = "rpc_session.rs"]
+mod session;
 use anyhow::{Context, Result, bail, ensure};
-use kaspa_grpc_client::GrpcClient;
 use kaspa_rpc_core::{RpcTransaction, api::rpc::RpcApi};
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 /// A definite response from this RPC peer, not proof of global invalidity.
@@ -34,8 +35,8 @@ pub trait Rpc: Send + Sync {
     }
 }
 pub struct DirectRpc {
-    runtime: tokio::runtime::Runtime,
-    client: Mutex<Option<GrpcClient>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    sessions: session::Sessions,
     server: String,
     max_response_bytes: usize,
     events: Arc<notifications::Events>,
@@ -54,11 +55,13 @@ impl DirectRpc {
             "RPC server must be host:port"
         );
         Ok(Self {
-            runtime: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?,
-            client: Mutex::new(None),
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?,
+            ),
+            sessions: session::Sessions::default(),
             server: server.into(),
             max_response_bytes,
             events: Arc::new(notifications::Events::default()),
@@ -75,33 +78,12 @@ impl Rpc for DirectRpc {
     }
     fn call(&self, method: &str, p: &Value) -> Result<Value> {
         let started = Instant::now();
-        // Clone the multiplexed SDK client under a short lock. Holding this
-        // mutex across a slow submission would stall independent discovery RPC.
-        let cached = self
-            .client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("RPC client lock poisoned"))?
-            .clone();
-        let client = match cached {
-            Some(client) => client,
-            None => {
-                let connected = self.runtime.block_on(async {
-                    Ok::<_, anyhow::Error>(
-                        tokio::time::timeout(
-                            Duration::from_secs(30),
-                            GrpcClient::connect(format!("grpc://{}", self.server)),
-                        )
-                        .await
-                        .context("RPC connection timed out")??,
-                    )
-                })?;
-                let mut slot = self
-                    .client
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("RPC client lock poisoned"))?;
-                slot.get_or_insert(connected).clone()
-            }
-        };
+        let session = self.sessions.acquire(
+            &self.runtime,
+            &self.server,
+            started + Duration::from_secs(30),
+        )?;
+        let client = &session.client;
         let outcome = self.runtime.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(30).saturating_sub(started.elapsed()),
@@ -182,18 +164,17 @@ impl Rpc for DirectRpc {
                 },
             )
             .await
-            .context("RPC operation timed out")?
         });
-        // A failed connection must not poison all later ticks. Never retry a
-        // submission here: the durable outbox owns ambiguous send reconciliation.
-        if outcome
-            .as_ref()
-            .is_err_and(|error| !expected_mempool_miss(method, p, error))
-        {
-            self.client
-                .lock()
-                .map_err(|_| anyhow::anyhow!("RPC client lock poisoned"))?
-                .take();
+        let timed_out = outcome.is_err();
+        let outcome = outcome
+            .context("RPC operation timed out")
+            .and_then(|result| result);
+        // RpcApi flattens SDK and application errors into the same General
+        // variant. Error text cannot establish transport loss. A healthy peer's
+        // rejection or local validation failure must keep the multiplexed stream.
+        // Never retry a submission here; the durable outbox owns reconciliation.
+        if timed_out || !client.is_connected() {
+            self.sessions.retire(&session)?;
         }
         outcome
     }
@@ -220,10 +201,10 @@ fn classify_submission_error(expected: &str, error: kaspa_rpc_core::RpcError) ->
     }
 }
 
-// A normal lookup miss does not indicate a broken multiplexed connection. This
-// classification affects connection reuse only: callers still receive the error
-// and cannot treat it as proof that an attempt or its inputs are free.
-fn expected_mempool_miss(method: &str, request: &Value, error: &anyhow::Error) -> bool {
+// Identify only an exact lookup miss reported by this peer. This is not proof
+// that an attempt or its inputs are free; callers must preserve reconciliation
+// of accepted-chain observations and durable financial uncertainty.
+pub(crate) fn expected_mempool_miss(method: &str, request: &Value, error: &anyhow::Error) -> bool {
     if method != "getMempoolEntry" {
         return false;
     }

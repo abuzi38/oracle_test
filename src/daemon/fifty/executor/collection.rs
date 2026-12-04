@@ -198,7 +198,7 @@ impl Executor {
                     }
                     Err(error) => {
                         self.cooldown.insert(
-                            id.clone(),
+                            format!("collection:{id}"),
                             Instant::now()
                                 + Duration::from_secs(self.config.poll_seconds.clamp(5, 60)),
                         );

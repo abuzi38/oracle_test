@@ -104,48 +104,65 @@ impl FiftyWorker {
                     .name("oracle-fifty".into())
                     .spawn(move || {
                         let mut retry_after = Instant::now();
+                        let mut immediate = false;
                         while !token.is_cancelled() {
-                            let retry = worker.collections_commit_pending();
-                            let timeout = if retry {
-                                // Failed durable commits must not spin on frequent chain pulses.
-                                thread::sleep(retry_after.saturating_duration_since(Instant::now()));
-                                Duration::ZERO
-                            } else {
-                                Duration::from_secs(1)
-                            };
-                            match receiver.recv_timeout(timeout) {
-                                Ok(()) => worker_wake.begin(),
-                                Err(mpsc::RecvTimeoutError::Timeout) if retry => {
-                                    // No wake was consumed: do not acknowledge a concurrent pulse.
-                                    worker_wake.processing.store(true, Ordering::Release);
+                            if !immediate {
+                                let commit_retry = worker.collections_commit_pending();
+                                if commit_retry {
+                                    // Preserve the existing failed-commit backoff even
+                                    // when fresh scan pulses are arriving frequently.
+                                    thread::sleep(retry_after.saturating_duration_since(Instant::now()));
                                 }
-                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(_) => break,
+                                let deadline = match (worker.next_retry_deadline(), commit_retry) {
+                                    (Some(deadline), true) => Some(deadline.min(retry_after)),
+                                    (None, true) => Some(retry_after),
+                                    (deadline, false) => deadline,
+                                };
+                                let message = match deadline {
+                                    Some(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                                    None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                                };
+                                match message {
+                                    Ok(()) => worker_wake.begin(),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        // A timer consumed no pulse. A concurrently
+                                        // queued notification must remain pending.
+                                        worker_wake.processing.store(true, Ordering::Release);
+                                    }
+                                    Err(_) => break,
+                                }
                             }
                             if token.is_cancelled() {
-                                worker_wake.finish();
                                 break;
                             }
-                            if let Err(error) = worker.step() {
-                                if let Some(quote) = error.downcast_ref::<crate::wallet::FeeCeilingExceeded>() {
-                                    // This typed error carries only public sompi amounts.
-                                    crate::logging::event(&format!(
-                                        "fifty_fee_ceiling_exceeded required_fee_sompi={} max_fee_sompi={}",
-                                        quote.required, quote.ceiling
-                                    ));
-                                } else {
-                                    // Never expose arbitrary API bodies or sensitive input hints.
-                                    crate::logging::event("fifty_executor_deferred");
+                            immediate = match worker.step() {
+                                Ok(progress) => progress,
+                                Err(error) => {
+                                    if let Some(quote) = error.downcast_ref::<crate::wallet::FeeCeilingExceeded>() {
+                                        // This typed error carries only public sompi amounts.
+                                        crate::logging::event(&format!(
+                                            "fifty_fee_ceiling_exceeded required_fee_sompi={} max_fee_sompi={}",
+                                            quote.required, quote.ceiling
+                                        ));
+                                    } else {
+                                        // Never expose arbitrary API bodies or sensitive input hints.
+                                        crate::logging::event("fifty_executor_deferred");
+                                    }
+                                    false
                                 }
-                            }
-                            // A pending collection must not suppress healthy scan
-                            // pulses; queued work is bounded by the channel.
+                            };
                             active_collections.store(worker.collections_busy(), Ordering::Release);
                             if worker.collections_commit_pending() {
                                 retry_after = Instant::now() + Duration::from_millis(100);
                             }
-                            worker_wake.finish();
+                            // Durable progress is its own continuation. Keep the
+                            // processing flag until that work settles; do not
+                            // acknowledge or erase an external pulse on this path.
+                            if !immediate {
+                                worker_wake.finish();
+                            }
                         }
+                        worker_wake.finish();
                     })?,
             )
         };
@@ -214,3 +231,7 @@ mod tests;
 #[cfg(test)]
 #[path = "fifty_worker_tests.rs"]
 mod worker_tests;
+
+#[cfg(test)]
+#[path = "fifty_scheduler_tests.rs"]
+mod scheduler_tests;

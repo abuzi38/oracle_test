@@ -21,7 +21,7 @@ BINARY="$STAGING/oracle-node-$VERSION-linux-x86_64"
 for ITEM in Cargo.lock vendor/argent-runtime/Cargo.toml vendor/argent-artifact/Cargo.toml docs/CONTRACT-SECURITY.md tools/check-package.sh tests/install-layout.sh; do test -f "$SOURCE/$ITEM"; done
 for ROOT in "$SOURCE" "$BINARY"; do
   test ! -e "$ROOT/contracts/attested" && test ! -e "$ROOT/contracts/fifty" && test ! -e "$ROOT/contracts/templates"
-  for PROFILE in stake-v5 fifty-v2; do
+  for PROFILE in stake-v5 fifty-v2 fifty-v3; do
     test -f "$ROOT/contracts/$PROFILE/provenance.json"
     (cd "$ROOT/contracts/$PROFILE" && sha256sum -c SHA256SUMS)
   done
@@ -39,6 +39,8 @@ cmp "$BINARY/contracts.json" "$STAGING/contracts.json"
 cmp "$BINARY/contracts/stake-v5/build/sil/Stake.sil" "$STAGING/stake-v5.sil"
 "$BINARY/bin/oracle-node" --contract-source fifty-v2-job-argent > "$STAGING/fifty-v2-job.ag"
 cmp "$BINARY/contracts/fifty-v2/contracts/oracle_fifty.ag" "$STAGING/fifty-v2-job.ag"
+"$BINARY/bin/oracle-node" --contract-source fifty-v3-job-argent > "$STAGING/fifty-v3-job.ag"
+cmp "$BINARY/contracts/fifty-v3/contracts/oracle_fifty.ag" "$STAGING/fifty-v3-job.ag"
 sh "$BINARY/tools/verify-compiler.sh"
 cat "$BINARY"/packages/compiler-sources/silverc-build-sources.tar.gz.part* > "$STAGING/silverc-build-sources.tar.gz"
 (cd "$STAGING" && sha256sum -c "$BINARY/packages/compiler-sources/SHA256SUMS")

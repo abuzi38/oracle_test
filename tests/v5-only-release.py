@@ -32,8 +32,8 @@ with tempfile.TemporaryDirectory(prefix='oracle-v5-only-') as name:
         return run('--job-builder', request, ok=ok)
     cap = json.loads(builder({'operation':'fifty-capabilities'}).stdout)
     assert cap['ready'] is True and cap['stake_protocol'] == 5
-    assert cap['profile'] == 'oracle-fifty-atomic/2'
-    assert cap['supported_profiles'] == ['oracle-fifty-atomic/2']
+    assert cap['profile'] == 'oracle-fifty-atomic/3'
+    assert cap['supported_profiles'] == ['oracle-fifty-atomic/2', 'oracle-fifty-atomic/3']
     assert 'fifty-prepare-anchor-reclaim' in cap['operations']
     builder({'operation':'fifty-capabilities','profile':'oracle-fifty-atomic/1'}, ok=False)
     for operation in ('prepare-create', 'prepare-refund', 'attested-deposit', 'attested-withdraw'):

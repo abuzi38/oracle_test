@@ -10,6 +10,47 @@ impl FiftyAdapter {
     pub fn embedded() -> Result<Self> {
         crate::fifty_v2::embedded()
     }
+    /// Classify the exact pinned Job program, never a manifest or state hint.
+    pub fn uses_server_clock(&self) -> bool {
+        static JOB: std::sync::OnceLock<Option<Artifact>> = std::sync::OnceLock::new();
+        JOB.get_or_init(|| {
+            serde_json::from_slice(include_bytes!(
+                "../../contracts/fifty-v3/artifacts/job/artifact.json"
+            ))
+            .ok()
+        })
+        .as_ref()
+        .is_some_and(|job| self.artifacts.first() == Some(job))
+    }
+    pub(crate) fn validate_manifest(&self, manifest: &serde_json::Value) -> Result<()> {
+        if self.uses_server_clock() {
+            crate::fifty_manifest::validate(manifest)?;
+            ensure!(
+                manifest["profile"] == crate::fifty_manifest::PROFILE_V3,
+                "manifest and pinned Job profile differ"
+            );
+        } else if let Some(profile) = manifest.get("profile") {
+            ensure!(
+                profile == crate::fifty_manifest::PROFILE_V2,
+                "manifest and pinned Job profile differ"
+            );
+        }
+        Ok(())
+    }
+    fn validate_manifest_bytes(&self, raw: &[u8]) -> Result<()> {
+        let manifest = serde_json::from_slice::<serde_json::Value>(raw);
+        if self.uses_server_clock() {
+            let manifest = manifest?;
+            self.validate_manifest(&manifest)?;
+            ensure!(
+                crate::protocol::canonical(&manifest)? == raw,
+                "canonical server-clock manifest required"
+            );
+        } else if let Ok(manifest) = manifest {
+            self.validate_manifest(&manifest)?;
+        }
+        Ok(())
+    }
     pub fn from_artifacts(artifacts: Vec<Artifact>) -> Result<Self> {
         ensure!(!artifacts.is_empty(), "contract artifacts required");
         let adapter = Self {
@@ -258,3 +299,6 @@ mod cache_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod server_clock_tests;

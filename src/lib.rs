@@ -20,6 +20,7 @@ pub mod fifty_manifest;
 pub mod fifty;
 
 pub mod fifty_v2;
+pub mod fifty_v3;
 pub mod stake_v5;
 
 pub mod covenant_common;

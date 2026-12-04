@@ -400,7 +400,11 @@ use smt::{NodeTree, record_leaf};
 
 /// Select only an exact pinned script/state match; state hints alone never select a program.
 pub fn adapter_for_cell(cell: &ChainCell) -> Result<FiftyAdapter> {
-    let current = crate::fifty_v2::embedded()?;
-    current.validate_cell(cell)?;
-    Ok(current)
+    let current = crate::fifty_v3::embedded()?;
+    if current.validate_cell(cell).is_ok() {
+        return Ok(current);
+    }
+    let legacy = crate::fifty_v2::embedded()?;
+    legacy.validate_cell(cell)?;
+    Ok(legacy)
 }

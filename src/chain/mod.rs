@@ -2,6 +2,9 @@
 mod authorization;
 mod confirmation;
 mod fifty;
+mod finality;
+#[cfg(test)]
+mod finality_tests;
 mod limits;
 pub use limits::ScanLimits;
 pub mod contracts;

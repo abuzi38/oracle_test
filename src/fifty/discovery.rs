@@ -11,7 +11,9 @@ impl FiftyAdapter {
         tx: &Transaction,
         daa: u64,
     ) -> Result<Vec<(ChainCell, Origin)>> {
-        if crate::fifty_manifest::validate(manifest).is_err() {
+        if crate::fifty_manifest::validate(manifest).is_err()
+            || self.validate_manifest(manifest).is_err()
+        {
             return Ok(vec![]);
         }
         let raw = crate::protocol::canonical(manifest)?;

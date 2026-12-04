@@ -2,6 +2,7 @@ use super::*;
 
 impl FiftyAdapter {
     pub fn prepare_activation(&self, r: &ActivationRequest) -> Result<PreparedTransaction> {
+        self.validate_manifest_bytes(&r.manifest)?;
         self.validate_job_origin(&r.job, &r.job_origin)?;
         let view = self.validate_job(&r.job)?;
         ensure!(view.phase == 0, "job already activated");
@@ -122,7 +123,11 @@ impl FiftyAdapter {
                 change(&r.funding, 0)?,
             )
             .payload(r.manifest.clone())
-            .lock_time(u64::try_from(int(&r.job.state, "queryAt")?)?);
+            .lock_time(if self.uses_server_clock() {
+                0
+            } else {
+                u64::try_from(int(&r.job.state, "queryAt")?)?
+            });
         self.finish(ctx, entries, states, slots, funding)
     }
 }

@@ -7,13 +7,18 @@ pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction
         .as_str()
         .context("manifest profile required")?;
     ensure!(
-        profile == crate::fifty_manifest::PROFILE,
-        "unsupported Fifty profile; only Fifty2 is available"
+        crate::fifty_manifest::is_supported(&r["manifest"]["profile"]),
+        "unsupported Fifty profile"
     );
-    let adapter = crate::fifty_v2::embedded()?;
+    let server_clock = profile == crate::fifty_manifest::PROFILE_V3;
+    let adapter = if server_clock {
+        crate::fifty_v3::embedded()?
+    } else {
+        crate::fifty_v2::embedded()?
+    };
     if let Some(selected) = r.get("contract_profile").and_then(Value::as_str) {
         ensure!(
-            selected == "fifty-v2",
+            selected == if server_clock { "fifty-v3" } else { "fifty-v2" },
             "manifest and selected pinned contract differ"
         );
     }
@@ -153,10 +158,6 @@ pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction
         ))
     } else if operation == "fifty-prepare-anchor-reclaim" {
         let (funding, extra_funding) = select_funding(10_000)?;
-        ensure!(
-            profile == crate::fifty_manifest::PROFILE_V2,
-            "old immutable job anchors cannot be reclaimed"
-        );
         let head = &r["head"];
         let job: ChainCell = serde_json::from_value(head["native_cells"]["job"].clone())?;
         ensure!(

@@ -46,7 +46,7 @@ impl Executor {
         &self,
         job: &ChainCell,
     ) -> Result<(ChainCell, ChainCell, TransactionOutpoint)> {
-        crate::fifty_v2::embedded()?.validate_job(job)?;
+        crate::fifty::adapter_for_cell(job)?.validate_job(job)?;
         let mut rows = crate::wallet::stake::live_v5_stakes(
             &self.chain,
             &self.config,

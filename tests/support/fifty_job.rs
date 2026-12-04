@@ -18,7 +18,7 @@ pub fn job(time: u64, n: u8) -> Result<(Value, String)> {
     };
     let adapter = oracle_node::fifty_v2::embedded()?;
     let manifest = oracle_node::fifty_manifest::make_manifest(
-        &json!({"name":"Fifty2 discovery fixture","query_at":time,"sources":[{"url":"https://api.example.com/value","select":{"kind":"pointer","path":"/value"},"as":"json","stamp":null}]}),
+        &json!({"profile":"oracle-fifty-atomic/2","name":"Fifty2 discovery fixture","query_at":time,"sources":[{"url":"https://api.example.com/value","select":{"kind":"pointer","path":"/value"},"as":"json","stamp":null}]}),
         &hex::encode(key),
         &hex::encode([n; 32]),
     )?;

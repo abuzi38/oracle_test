@@ -104,12 +104,12 @@ fn submission_jobs(store: &Store, prepared: &Value) -> Result<std::collections::
     if !has_job_output && !fields.iter().any(|field| prepared[*field].is_object()) {
         return Ok(jobs);
     }
-    let adapter = crate::fifty_v2::embedded()?;
     for field in fields {
         if prepared[field].is_object() {
             let job: crate::fifty::ChainCell =
                 serde_json::from_value(prepared[field]["job"].clone())?;
             let origin = serde_json::from_value(prepared[field]["job_origin"].clone())?;
+            let adapter = crate::fifty::adapter_for_cell(&job)?;
             adapter.validate_job_origin(&job, &origin)?;
             jobs.insert(job.id()?.to_string());
         }
@@ -121,6 +121,7 @@ fn submission_jobs(store: &Store, prepared: &Value) -> Result<std::collections::
             let (index, actor, state): (u32, String, crate::fifty::State) =
                 serde_json::from_value(state.clone())?;
             let job = crate::fifty::ChainCell::from_tx(&tx, index, 0, actor, state)?;
+            let adapter = crate::fifty::adapter_for_cell(&job)?;
             let view = adapter.validate_job(&job)?;
             // Phase zero is creation; phases three/four are owner closure/refund.
             if view.phase == 1 || view.phase == 2 {

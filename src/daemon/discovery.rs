@@ -2,10 +2,12 @@
 use super::*;
 impl Daemon {
     pub fn discover(&mut self, time: u64) -> Result<usize> {
-        self.discovery_healthy = false;
         self.discovery_more = false;
         let result = self.ingest(time);
         if let Err(error) = &result {
+            // Revoke authorization before discarding provisional state or
+            // returning a moving-view hint. Startup/failed views stay paused.
+            self.set_discovery_health(false);
             // Authorization/reward/wallet checks may reject a body after the
             // chain scan succeeded. No rejected candidate may poison retries.
             self.chain.discard_scan_cache();
@@ -29,6 +31,9 @@ impl Daemon {
             Err(error) => {
                 if let Some(reorg) = error.downcast_ref::<Reorganization>() {
                     let reorg = reorg.clone();
+                    // No recovery reads or journal rewind may overlap newly
+                    // authorized financial work from the invalidated view.
+                    self.set_discovery_health(false);
                     self.cancel_round_work();
                     self.recover_reorg(&reorg)
                         .context("discovery phase: reorganization")?;
@@ -91,7 +96,7 @@ impl Daemon {
             self.scan_activity = "advance";
         }
         self.discovery_more = scan.more;
-        self.discovery_healthy = true;
+        self.set_discovery_health(true);
         Ok(after.saturating_sub(before) as usize)
     }
     pub fn recover_reorg(&self, r: &Reorganization) -> Result<()> {

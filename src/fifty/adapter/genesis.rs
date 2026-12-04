@@ -10,6 +10,21 @@ impl FiftyAdapter {
         r: &GenesisRequest,
         extra_tokens: &[ChainCell],
     ) -> Result<PreparedTransaction> {
+        self.validate_manifest_bytes(&r.manifest)?;
+        if self.uses_server_clock() {
+            let manifest: serde_json::Value = serde_json::from_slice(&r.manifest)?;
+            ensure!(
+                manifest["query_at"]
+                    .as_i64()
+                    .and_then(|v| v.checked_mul(1000))
+                    == Some(r.query_at)
+                    && manifest["sources"].as_array().map(|v| v.len() as i64)
+                        == Some(r.source_count)
+                    && manifest["owner"].as_str() == Some(hex::encode(r.wallet_owner).as_str())
+                    && r.network == crate::governance::network_id("kaspa-mainnet"),
+                "genesis manifest metadata differs"
+            );
+        }
         ensure!(
             extra_tokens.len() <= 2,
             "KCC permits at most three token inputs"

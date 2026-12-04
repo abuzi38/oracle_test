@@ -1,5 +1,7 @@
 //! Durable compatible SQLite state and immutable transaction outboxes.
 //! Network submission must always follow the durable submitted transition.
+mod ancestry;
+mod ancestry_provenance;
 mod evidence;
 mod fifty;
 mod fifty_archive;
@@ -358,3 +360,6 @@ mod reliability_tests;
 
 #[cfg(test)]
 mod idle_tests;
+
+#[cfg(test)]
+mod ancestry_tests;

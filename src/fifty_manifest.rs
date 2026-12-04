@@ -4,8 +4,15 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, str::FromStr};
-pub const PROFILE: &str = "oracle-fifty-atomic/2";
-pub const PROFILE_V2: &str = PROFILE;
+pub const PROFILE_V2: &str = "oracle-fifty-atomic/2";
+pub const PROFILE_V3: &str = "oracle-fifty-atomic/3";
+pub const PROFILE: &str = PROFILE_V3;
+pub fn is_supported(profile: &Value) -> bool {
+    matches!(profile.as_str(), Some(PROFILE_V2 | PROFILE_V3))
+}
+pub fn uses_server_clock(profile: &Value) -> bool {
+    profile == PROFILE_V3
+}
 pub const SOURCE_POLICY: &str = "random-successful-source";
 pub fn validate(manifest: &Value) -> Result<()> {
     protocol::fields(
@@ -23,7 +30,7 @@ pub fn validate(manifest: &Value) -> Result<()> {
         &[],
     )?;
     ensure!(
-        manifest["profile"] == PROFILE && manifest["network"] == "kaspa-mainnet",
+        is_supported(&manifest["profile"]) && manifest["network"] == "kaspa-mainnet",
         "unsupported fifty profile/network"
     );
     ensure!(

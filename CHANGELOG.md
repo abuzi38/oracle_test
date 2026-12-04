@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.5
+
+- Add Fifty3 jobs with trusted server-clock scheduling and unchanged requested timestamps.
+- Process independent jobs and source collections without shared retry waits.
+- Reuse managed RPC sessions with bounded connection and request cleanup.
+- Check frozen transaction finality against fresh chain state before retrying; retain strict signer time checks.
+- Reconcile accepted transaction ancestors from trusted chain provenance without changing frozen transactions or financial journals.
+- Preserve existing Fifty2 contracts, StakeV5 deposits, funding rules and wallet identity.
+
+
 ## 1.0.4
 
 - Reconcile absent and null covenant IDs in wallet scans without changing retained proofs.

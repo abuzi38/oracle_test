@@ -31,7 +31,7 @@
 Do not create another wallet or delete journals during an update. Historical
 `oracle-node2` paths and `attested-v4.sqlite3` / `signer-attested-v4.sqlite3`
 filenames preserve existing StakeV5 state; they are not legacy contract support.
-This release supports only StakeV5 and `oracle-fifty-atomic/2` and does not migrate
+This release supports StakeV5, `oracle-fifty-atomic/2` and `oracle-fifty-atomic/3` and does not migrate
 on-chain funds or contracts.
 
 Keep worker and protected signer RPC endpoints and fee ceilings consistent.
@@ -55,3 +55,7 @@ chain discovery to continue if the signer stops. Signing still requires the
 protected signer. `--software-only` preserves existing service files; an explicit
 normal `sudo sh install.sh` updates an exact known previous worker unit without
 starting the worker. Custom units require operator review.
+
+New jobs default to Fifty3 and trusted server-clock scheduling. Existing Fifty2
+jobs retain their median-time rule and remain supported through closure and
+refund. Updating binaries does not rewrite deployed contracts or wallet state.

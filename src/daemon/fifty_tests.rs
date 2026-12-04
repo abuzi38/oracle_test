@@ -40,6 +40,7 @@ struct Ledger {
     order: Vec<String>,
     sent: Vec<Value>,
     ambiguous: bool,
+    median: Option<u64>,
 }
 struct Node {
     db: PathBuf,
@@ -70,7 +71,7 @@ impl Node {
                 ),
             ));
         }
-        let anchor = hash(20 + ledger.order.len() as u8);
+        let anchor = format!("{:064x}", 20 + ledger.order.len());
         let previous = ledger.order.last().cloned().unwrap_or(hash(19));
         let mut wire = crate::wallet::native::rpc(tx);
         wire["verboseData"] = json!({"transactionId":tx.id().to_string(),"hash":tx.id().to_string(),"computeMass":0,"blockHash":anchor,"blockTime":now()*1000});
@@ -114,7 +115,7 @@ impl Rpc for Node {
         Ok(match method {
             "getInfo" => json!({"isSynced":true,"isUtxoIndexed":true}),
             "getBlockDagInfo" => {
-                json!({"networkName":"kaspa-mainnet","pastMedianTime":now()*1000,"virtualDaaScore":"2000000"})
+                json!({"networkName":"kaspa-mainnet","pastMedianTime":ledger.median.unwrap_or_else(|| now()*1000),"virtualDaaScore":"2000000"})
             }
             "getBlock" => {
                 json!({"block":ledger.blocks.get(text(&p["hash"])?) .context("unknown block")?})
@@ -157,7 +158,13 @@ impl Rpc for Node {
                 ].as_str().unwrap_or("")).ok().and_then(|s|address(&s).ok()).is_some_and(|a|wanted.iter().any(|v|v==&a))).cloned().collect::<Vec<_>>()
                 })
             }
-            "getMempoolEntry" => anyhow::bail!("fixture unknown mempool disposition"),
+            "getMempoolEntry" => {
+                return Err(anyhow::Error::new(
+                    kaspa_rpc_core::RpcError::TransactionNotFound(
+                        text(&p["transactionId"])?.parse()?,
+                    ),
+                ));
+            }
             "getFeeEstimate" => json!({"estimate":{"priorityBucket":{"feerate":1}}}),
             "submitTransaction" => {
                 let tx: Transaction =
@@ -267,6 +274,40 @@ fn executor_profile() -> Result<()> {
 type PreparedHook =
     fn(&mut Executor, &Arc<Node>, &Arc<Api>, &crate::fifty::GenesisRequest) -> Result<()>;
 fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
+    executor_profile_hooks(None, hook)
+}
+fn prepare_activation(e: &mut Executor) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if e.store.fifty_pending_transactions()?.iter().any(|row| {
+            row["status"] == "prepared" && row["payload"]["fifty_activation_request"].is_object()
+        }) {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "fixture activation preparation stalled"
+        );
+        e.step()?;
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+type BeforeHook = fn(&mut Executor, &Arc<Node>, u64) -> Result<()>;
+fn executor_profile_hooks(before: Option<BeforeHook>, hook: Option<PreparedHook>) -> Result<()> {
+    executor_profile_for("oracle-fifty-atomic/2", None, before, hook)
+}
+fn executor_profile_v3_hooks(before: Option<BeforeHook>, hook: Option<PreparedHook>) -> Result<()> {
+    executor_profile_for("oracle-fifty-atomic/3", None, before, hook)
+}
+fn executor_profile_v3_query(query: u64, before: BeforeHook) -> Result<()> {
+    executor_profile_for("oracle-fifty-atomic/3", Some(query), Some(before), None)
+}
+fn executor_profile_for(
+    profile: &str,
+    query: Option<u64>,
+    before: Option<BeforeHook>,
+    hook: Option<PreparedHook>,
+) -> Result<()> {
     let registration = "stake-v5-register";
     let tmp = tempfile::tempdir()?;
     let wallet = Wallet::new(&tmp.path().join("wallet.json"));
@@ -353,10 +394,15 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
             order: vec![hash(19)],
             sent: vec![],
             ambiguous: false,
+            median: None,
         }),
     });
-    let adapter = crate::fifty_v2::embedded()?;
-    let query_at = now() - 60;
+    let adapter = if profile == "oracle-fifty-atomic/3" {
+        crate::fifty_v3::embedded()?
+    } else {
+        crate::fifty_v2::embedded()?
+    };
+    let query_at = query.unwrap_or_else(|| now() - 60);
     let mut manifest = crate::fifty_manifest::make_manifest(
         &json!({
         "name":"Runtime price",
@@ -378,7 +424,7 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
         key,
         &hash(21),
     )?;
-    manifest["profile"] = json!(crate::fifty_manifest::PROFILE_V2);
+    manifest["profile"] = json!(profile);
     let ts = state! {amount:crate::fifty::PLEDGE_ATOMS,owner:hex::decode(key)?,owner_scheme:0u8,borrow_scheme:0u8,borrow_guard:vec![0u8;32],extension_commitment:vec![0u8;32]};
     let token = ChainCell {
         actor: TOKEN_ACTOR.into(),
@@ -425,7 +471,10 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
         .as_str()
         .unwrap()
         .to_owned();
-    e.step().context("activation preparation")?;
+    if let Some(before) = before {
+        return before(&mut e, &node, query_at * 1000);
+    }
+    prepare_activation(&mut e).context("activation preparation")?;
     assert_eq!(e.store.fifty_transactions()?[0]["status"], "prepared");
     assert!(node.ledger.lock().unwrap().sent.is_empty());
     if let Some(hook) = hook {
@@ -452,6 +501,7 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
             row["utxoEntry"]["blockDaaScore"] = json!("1000000");
         }
     }
+    e.cooldown.clear(); // Advance the retry interval after changing consensus input proofs.
     e.step()
         .context("activation exact original DAA restoration")?;
     assert_eq!(
@@ -464,6 +514,7 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
             row["utxoEntry"]["blockDaaScore"] = json!("1000010");
         }
     }
+    e.cooldown.clear(); // Advance the retry interval after changing consensus input proofs.
     e.step()
         .context("activation exact repaired DAA restoration")?;
     assert_eq!(
@@ -504,8 +555,15 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
         thread::sleep(Duration::from_millis(5));
         e.flush_collections()?;
     }
-    e.step()
-        .context("receipt preparation from frozen collection")?;
+    if !e
+        .store
+        .fifty_pending_transactions()?
+        .iter()
+        .any(|row| row["payload"]["fifty_receipt_request"].is_object())
+    {
+        e.step()
+            .context("receipt preparation from frozen collection")?;
+    }
     assert_eq!(*api.0.lock().unwrap(), 1);
     let choice = e.store.fifty_observation(&id, key)?.unwrap();
     drop(e);
@@ -531,6 +589,7 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
             row["utxoEntry"]["blockDaaScore"] = json!("101");
         }
     }
+    e.cooldown.clear(); // Advance the retry interval after changing consensus input proofs.
     e.step().context("first-birth receipt repair")?;
     let repaired = node.ledger.lock().unwrap().sent.last().unwrap().clone();
     assert_ne!(repaired, frozen);
@@ -545,6 +604,7 @@ fn executor_profile_with(hook: Option<PreparedHook>) -> Result<()> {
             row["utxoEntry"]["blockDaaScore"] = json!("100");
         }
     }
+    e.cooldown.clear(); // Advance the retry interval after changing consensus input proofs.
     e.step()
         .context("first-birth receipt old-DAA restoration")?;
     assert_eq!(node.ledger.lock().unwrap().sent.last().unwrap(), &frozen);
@@ -853,3 +913,15 @@ fn sdk_null_wire_executor_lifecycle() -> Result<()> {
     assert!(SDK_SOME_UTXOS.load(Ordering::SeqCst) > 0);
     Ok(())
 }
+
+#[path = "fifty_retry_tests.rs"]
+mod retry_tests;
+
+#[path = "fifty_flow_tests.rs"]
+mod flow_tests;
+
+#[path = "fifty_scheduler_progress_tests.rs"]
+mod scheduler_progress_tests;
+
+#[path = "fifty_server_clock_tests.rs"]
+mod server_clock_tests;

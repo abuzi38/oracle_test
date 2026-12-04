@@ -16,7 +16,7 @@ impl Store {
              OR EXISTS(SELECT 1 FROM fifty_admissions a WHERE a.txid=w.txid)))) \
              OR EXISTS(SELECT 1 FROM fifty_heads h WHERE h.status='ready' \
              AND NOT EXISTS(SELECT 1 FROM fifty_job_rejections r WHERE r.job_id=h.job_id) \
-             AND json_extract(h.record,'$.manifest.profile')=?1 \
+             AND json_extract(h.record,'$.manifest.profile') IN (?1,'oracle-fifty-atomic/3') \
              AND json_type(h.record,'$.manifest.query_at')='integer' \
              AND json_extract(h.record,'$.manifest.query_at')>=0 \
              AND json_extract(h.record,'$.manifest.query_at')<=?2) \
@@ -56,7 +56,7 @@ impl Store {
         self.rows(
             "SELECT job_id,record,status,anchor FROM fifty_heads \
              WHERE status='ready' AND NOT EXISTS(SELECT 1 FROM fifty_job_rejections r WHERE r.job_id=fifty_heads.job_id) \
-             AND json_extract(record,'$.manifest.profile')=?1 \
+             AND json_extract(record,'$.manifest.profile') IN (?1,'oracle-fifty-atomic/3') \
              AND json_type(record,'$.manifest.query_at')='integer' \
              AND json_extract(record,'$.manifest.query_at')>=0 \
              AND json_extract(record,'$.manifest.query_at')<=?2 AND job_id>?3 \
@@ -74,7 +74,7 @@ impl Store {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM fifty_heads \
              WHERE status='ready' AND NOT EXISTS(SELECT 1 FROM fifty_job_rejections r WHERE r.job_id=fifty_heads.job_id) \
-             AND json_extract(record,'$.manifest.profile')=?1 \
+             AND json_extract(record,'$.manifest.profile') IN (?1,'oracle-fifty-atomic/3') \
              AND json_type(record,'$.manifest.query_at')='integer' \
              AND json_extract(record,'$.manifest.query_at')>=0 \
              AND json_extract(record,'$.manifest.query_at')<=?2)",
@@ -86,7 +86,7 @@ impl Store {
         let value: Option<i64> = self.db.query_row(
             "SELECT min(json_extract(record,'$.manifest.query_at')) FROM fifty_heads \
              WHERE status='ready' AND NOT EXISTS(SELECT 1 FROM fifty_job_rejections r WHERE r.job_id=fifty_heads.job_id) \
-             AND json_extract(record,'$.manifest.profile')=?1 \
+             AND json_extract(record,'$.manifest.profile') IN (?1,'oracle-fifty-atomic/3') \
              AND json_type(record,'$.manifest.query_at')='integer' \
              AND json_extract(record,'$.manifest.query_at')>=0 \
              AND json_extract(record,'$.manifest.query_at')>?2",

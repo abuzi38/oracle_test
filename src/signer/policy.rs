@@ -1,6 +1,15 @@
 use crate::{chain::Chain, config::uint, wallet::operator};
 use anyhow::{Result, ensure};
 use serde_json::Value;
+
+#[cfg(test)]
+#[path = "policy_time_tests.rs"]
+mod time_tests;
+
+#[cfg(test)]
+#[path = "policy_server_clock_tests.rs"]
+mod server_clock_tests;
+
 pub(super) fn authorize(uid: u32, worker: u32, operation: &str) -> Result<()> {
     let automatic = matches!(
         operation,
@@ -52,9 +61,24 @@ pub(super) fn request(
             _ => anyhow::bail!("fifty query time missing"),
         };
         ensure!(
-            query_at >= 500_000_000_000 && query_at <= uint(&consensus["pastMedianTime"])?,
-            "fifty query is not due"
+            query_at >= 500_000_000_000,
+            "fifty query time is outside the timestamp domain"
         );
+        let adapter = crate::fifty::adapter_for_cell(&job)?;
+        if adapter.uses_server_clock() {
+            let current = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis();
+            ensure!(
+                current >= u128::from(query_at),
+                "fifty query time has not reached server time"
+            );
+        } else {
+            ensure!(
+                uint(&consensus["pastMedianTime"])? > query_at,
+                "fifty query time has not passed consensus time"
+            );
+        }
         if operation == "fifty-admit" {
             let admission: crate::fifty::AdmissionRequest =
                 serde_json::from_value(request["admission"].clone())?;

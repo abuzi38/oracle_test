@@ -26,7 +26,7 @@ fn funding(tag: u8) -> FundingInput {
 fn genesis(adapter: &FiftyAdapter) -> Result<(Value, PreparedTransaction)> {
     let owner = public(&key(7));
     let manifest = oracle_node::fifty_manifest::make_manifest(
-        &json!({"name":"origin security", "query_at":1_800_000_000,
+        &json!({"profile":"oracle-fifty-atomic/2","name":"origin security", "query_at":1_800_000_000,
             "sources":[{"url":"https://api.example.com/value", "as":"json",
                 "select":{"kind":"pointer", "path":"/value"}, "stamp":null}]}),
         &hex::encode(&owner),

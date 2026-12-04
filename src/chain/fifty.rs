@@ -44,12 +44,16 @@ impl Chain {
         Ok(found)
     }
     pub(crate) fn fifty_updates(&self, store: &Store, events: &[Value]) -> Result<Vec<Value>> {
-        let current = crate::fifty_v2::embedded()?;
-        let profiles = [(crate::fifty_manifest::PROFILE_V2, &current)];
+        let legacy = crate::fifty_v2::embedded()?;
+        let current = crate::fifty_v3::embedded()?;
+        let profiles = [
+            (crate::fifty_manifest::PROFILE_V2, &legacy),
+            (crate::fifty_manifest::PROFILE_V3, &current),
+        ];
         let mut heads: BTreeMap<String, Value> = store
             .fifty_heads_for_events(events)?
             .into_iter()
-            .filter(|r| r["record"]["manifest"]["profile"] == crate::fifty_manifest::PROFILE_V2)
+            .filter(|r| crate::fifty_manifest::is_supported(&r["record"]["manifest"]["profile"]))
             .map(|r| Ok((text(&r["job_id"])?.to_owned(), r["record"].clone())))
             .collect::<Result<_>>()?;
         let mut updates = vec![];
@@ -110,7 +114,12 @@ impl Chain {
                 }
                 let adapter = crate::fifty::adapter_for_cell(&previous)?;
                 let previous_view = adapter.validate_job(&previous)?;
-                let profile = crate::fifty_manifest::PROFILE_V2;
+                adapter.validate_manifest(&record["manifest"])?;
+                let profile = if adapter.uses_server_clock() {
+                    crate::fifty_manifest::PROFILE_V3
+                } else {
+                    crate::fifty_manifest::PROFILE_V2
+                };
                 record["profile"] = json!(profile);
                 let mut next = adapter
                     .derive_job_successor(&previous, &tx, daa)
@@ -155,14 +164,13 @@ impl Chain {
                         .context("Fifty record object required")?
                         .remove("anchor_spent");
                     if view.phase >= 3 { "closed" } else { "ready" }
-                } else if profile == crate::fifty_manifest::PROFILE_V2
-                    && previous_view.phase >= 3
+                } else if previous_view.phase >= 3
                     && !tx.outputs.iter().any(|o| {
                         o.covenant
                             .is_some_and(|c| Some(c.covenant_id) == previous.utxo.covenant_id)
                     })
                 {
-                    // The pinned Fifty2 terminal program permits an authorized
+                    // Both pinned Fifty terminal programs permit an authorized
                     // no-successor anchor redemption. Keep the final result and
                     // journal its spent evidence so a reorg can restore the UTXO.
                     record["anchor_spent"] = json!({"txid":tx.id().to_string(),"anchor":event["accepting_block"],"outpoint":previous.outpoint});

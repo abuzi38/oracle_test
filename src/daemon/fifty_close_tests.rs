@@ -7,7 +7,7 @@ mod five_fix_runtime_tests;
 #[path = "five_fix_submission_tests.rs"]
 mod five_fix_submission_tests;
 
-fn close_transaction(e: &Executor, node: &Node) -> Result<Transaction> {
+pub(super) fn close_transaction(e: &Executor, node: &Node) -> Result<Transaction> {
     let row = e
         .store
         .fifty_jobs()?
@@ -46,7 +46,7 @@ fn close_transaction(e: &Executor, node: &Node) -> Result<Transaction> {
     )
 }
 
-fn accept_close(node: &Arc<Node>, config: &Config, close: &Transaction) -> Result<()> {
+pub(super) fn accept_close(node: &Arc<Node>, config: &Config, close: &Transaction) -> Result<()> {
     node.accept(close, 1_000_020)?;
     let store = Store::open(&config.database, None)?;
     let mut chain = Chain::new(node.clone(), &config.compiler);
@@ -65,7 +65,6 @@ fn collect(e: &mut Executor, node: &Node) -> Result<String> {
         .as_str()
         .unwrap()
         .to_owned();
-    e.step()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while e
         .store
@@ -122,7 +121,7 @@ fn accepted_close_stops_prepared_activation_without_sending_or_erasing_its_bytes
         assert_eq!(retained["payload"], frozen["payload"]);
         assert_eq!(retained["status"], "expired");
         assert!(node.ledger.lock().unwrap().sent.is_empty());
-        assert_eq!(*api.0.lock().unwrap(), 0);
+        assert_eq!(*api.0.lock().unwrap(), 1);
         Ok(())
     }))
 }

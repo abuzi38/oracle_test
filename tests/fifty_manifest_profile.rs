@@ -38,7 +38,7 @@ fn unsafe_sources_unknown_controls_and_duplicates_fail() -> anyhow::Result<()> {
 #[test]
 fn legacy_fifty1_is_not_a_supported_manifest() -> anyhow::Result<()> {
     let manifest = make_manifest(&settings(), KEY, &"22".repeat(32))?;
-    assert_eq!(manifest["profile"], "oracle-fifty-atomic/2");
+    assert_eq!(manifest["profile"], "oracle-fifty-atomic/3");
     let mut legacy = manifest.clone();
     legacy["profile"] = json!("oracle-fifty-atomic/1");
     assert!(validate(&legacy).is_err());

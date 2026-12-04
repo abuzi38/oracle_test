@@ -1,5 +1,6 @@
 use super::*;
 pub(super) mod collection;
+mod due_collection;
 mod inputs;
 mod outbox;
 mod retry;
@@ -19,9 +20,23 @@ pub(super) struct Executor {
     pub(super) cooldown: BTreeMap<String, Instant>,
 }
 impl Executor {
-    pub(super) fn step(&mut self) -> Result<()> {
+    pub(super) fn step(&mut self) -> Result<bool> {
         self.attempting = None;
         self.cooldown.retain(|_, until| *until > Instant::now());
+        let pending_keys: Vec<_> = self
+            .cooldown
+            .keys()
+            .filter_map(|key| key.strip_prefix("pending:").map(str::to_owned))
+            .collect();
+        for id in pending_keys {
+            if !self
+                .store
+                .wallet_transaction(&id)?
+                .is_some_and(|row| matches!(row["status"].as_str(), Some("prepared" | "submitted")))
+            {
+                self.cooldown.remove(&format!("pending:{id}"));
+            }
+        }
         let result = self.advance();
         if result.as_ref().is_err_and(|error| {
             !error.is::<inputs::ScanHealthPaused>() && !error.is::<inputs::JobStopped>()
@@ -31,22 +46,42 @@ impl Executor {
                 id.clone(),
                 Instant::now() + Duration::from_secs(self.config.poll_seconds.clamp(5, 60)),
             );
+        } else if result.as_ref().is_err_and(|error| {
+            !error.is::<inputs::ScanHealthPaused>() && !error.is::<inputs::JobStopped>()
+        }) && self.attempting.is_none()
+        {
+            // Failures before a job is selected are infrastructure failures.
+            // Completion commits still run while chain RPC work is deferred.
+            self.cooldown.insert(
+                "executor-rpc".into(),
+                Instant::now() + Duration::from_secs(self.config.poll_seconds.clamp(5, 60)),
+            );
         }
         match result {
-            Err(error) if error.is::<inputs::JobStopped>() => Ok(()),
+            Err(error) if error.is::<inputs::JobStopped>() => Ok(false),
             result => result,
         }
     }
-    fn advance(&mut self) -> Result<()> {
+    pub(super) fn next_retry_deadline(&self) -> Option<Instant> {
+        self.cooldown.values().copied().min()
+    }
+    fn advance(&mut self) -> Result<bool> {
         self.flush_collections()?;
         if !self.chain_healthy.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
-        if !self.store.has_executor_work(now())? {
-            return Ok(());
+        let jobs = self
+            .store
+            .fifty_ready_jobs(self.after.as_deref(), 64, now())?;
+        // Read-only API work uses the committed accepted snapshot. It must not
+        // wait behind chain RPC, activation, or a stale financial reservation.
+        self.start_due_collections(&jobs)?;
+        if self.cooldown.contains_key("executor-rpc") || !self.store.has_executor_work(now())? {
+            return Ok(false);
         }
+        let mut progressed = self.store.reconcile_fifty_ancestors()? > 0;
         wallet_reconcile::reconcile(&self.store, &self.chain)?;
-        self.chain.state()?;
+        let chain_state = self.chain.state()?;
         let pending = self
             .store
             .fifty_pending_page(self.pending_after.as_deref(), 1)?;
@@ -56,27 +91,23 @@ impl Executor {
         for row in &pending {
             self.pending_after = Some(text(&row["txid"])?.to_owned());
             if self.token.is_cancelled() {
-                return Ok(());
+                return Ok(progressed);
             }
-            if let Err(error) = self.retry_pending(row) {
-                if error.is::<inputs::JobStopped>() {
-                    continue;
-                }
-                crate::logging::event(&format!(
+            match self.retry_pending(row) {
+                Ok(changed) => progressed |= changed,
+                Err(error) if error.is::<inputs::JobStopped>() => continue,
+                Err(error) => crate::logging::event(&format!(
                     "fifty_submission_deferred_inputs_retained {}",
                     crate::logging::discovery_failure(&error)
-                ));
+                )),
             }
         }
-        let jobs = self
-            .store
-            .fifty_ready_jobs(self.after.as_deref(), 64, now())?;
         for row in jobs {
             self.attempting = None;
             if self.token.is_cancelled() {
-                return Ok(());
+                return Ok(progressed);
             }
-            if row["record"]["manifest"]["profile"] != crate::fifty_manifest::PROFILE_V2 {
+            if !crate::fifty_manifest::is_supported(&row["record"]["manifest"]["profile"]) {
                 continue;
             }
             self.after = Some(text(&row["job_id"])?.to_owned());
@@ -102,13 +133,37 @@ impl Executor {
             self.attempting = Some(text(&row["job_id"])?.to_owned());
             let record = &row["record"];
             let manifest = &record["manifest"];
-            if now() < uint(&manifest["query_at"])? {
-                continue;
-            }
+            let query_at = uint(&manifest["query_at"])?;
             let job: ChainCell = serde_json::from_value(record["job"].clone())?;
             let adapter = crate::fifty::adapter_for_cell(&job)?;
             let view = adapter.validate_job(&job)?;
+            validate_job_manifest(&adapter, &job, &view, manifest)?;
+            if now() < query_at
+                || (!adapter.uses_server_clock()
+                    && uint(&chain_state["pastMedianTime"])?
+                        <= query_at
+                            .checked_mul(1000)
+                            .context("Fifty query time overflow")?)
+            {
+                continue;
+            }
+            // Frozen API results must be usable before any financial preparation.
+            let Some(observation) = self
+                .store
+                .fifty_observation(text(&row["job_id"])?, &self.identity.node_key)?
+            else {
+                continue;
+            };
+            if adapter.uses_server_clock() {
+                ensure!(
+                    uint(&observation["collected_at"])? >= query_at
+                        && uint(&observation["query_at"])? == query_at
+                        && observation["manifest_hash"] == crate::fifty_manifest::hash(manifest)?,
+                    "Fifty frozen observation precedes query or differs from accepted manifest"
+                );
+            }
             if view.phase == 0 {
+                // Failed sources retire the job without reserving activation funds.
                 // Keep unresolved activations bounded independently of discovery.
                 // The same worker setting controls operator-selected concurrency.
                 if activation_count >= self.config.workers {
@@ -181,13 +236,13 @@ impl Executor {
                 crate::wallet::operator::validate_prepared(&prepared)?;
                 crate::wallet::operator::validate_inputs(&self.chain, &prepared)?;
                 self.ensure_current(&row)?;
-                self.store.prepare_fifty_activation(
+                let committed = self.store.prepare_fifty_activation(
                     text(&row["job_id"])?,
                     &self.identity.node_key,
                     &record["job"]["outpoint"],
                     &prepared,
                 )?;
-                return Ok(());
+                return Ok(committed || progressed);
             }
             if view.phase != 1
                 || view
@@ -223,17 +278,6 @@ impl Executor {
             {
                 continue;
             }
-            let Some(observation) = self.store.fifty_observation(id, &self.identity.node_key)?
-            else {
-                // Independent jobs can fetch while the shared stake is reserved.
-                // Neither these threads nor their completion queue can sign.
-                self.ensure_current(&row)?;
-                self.collections
-                    .start(id, manifest, &self.http, &self.token, || {
-                        self.store.fifty_job_execution_state(id)
-                    })?;
-                continue;
-            };
             if stake_pending {
                 continue;
             }
@@ -291,24 +335,56 @@ impl Executor {
             crate::wallet::operator::validate_prepared(&prepared)?;
             crate::wallet::operator::validate_inputs(&self.chain, &prepared)?;
             self.ensure_current(&row)?;
-            if operation == "fifty-admit" {
+            let committed = if operation == "fifty-admit" {
                 self.store.prepare_fifty_admission(
                     id,
                     &self.identity.node_key,
                     &serde_json::to_value(job.outpoint)?,
                     &prepared,
-                )?;
+                )?
             } else {
                 self.store.prepare_fifty_receipt(
                     id,
                     &self.identity.node_key,
                     &record["job"]["outpoint"],
                     &prepared,
-                )?;
-            }
-            // Sending happens on the following pulse, after the immutable commit.
-            return Ok(());
+                )?
+            };
+            // Durable commit is complete. The worker immediately schedules the
+            // next turn to broadcast, without waiting for another scan pulse.
+            return Ok(committed || progressed);
         }
-        Ok(())
+        Ok(progressed)
     }
+}
+
+// Bind scheduling to the authenticated accepted script and immutable job metadata.
+fn validate_job_manifest(
+    adapter: &crate::fifty::FiftyAdapter,
+    job: &ChainCell,
+    view: &crate::fifty::JobView,
+    manifest: &Value,
+) -> Result<()> {
+    adapter.validate_manifest(manifest)?;
+    if adapter.uses_server_clock() {
+        let millis = uint(&manifest["query_at"])?
+            .checked_mul(1000)
+            .context("Fifty query time overflow")?;
+        ensure!(
+            job.state.get("queryAt") == Some(&ArtifactValue::Int(i64::try_from(millis)?))
+                && hex::encode(view.manifest_hash) == crate::fifty_manifest::hash(manifest)?,
+            "Fifty accepted manifest binding differs"
+        );
+    }
+    Ok(())
+}
+fn server_clock_due(job: &ChainCell) -> Result<bool> {
+    let query_at = match job.state.get("queryAt") {
+        Some(ArtifactValue::Int(value)) => u64::try_from(*value)?,
+        _ => anyhow::bail!("Fifty query time missing"),
+    };
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        >= u128::from(query_at))
 }

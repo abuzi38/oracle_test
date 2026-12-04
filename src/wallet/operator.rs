@@ -236,7 +236,7 @@ pub fn ensure_v5_only(config: &crate::config::Config, store: &crate::storage::St
     }
     Ok(())
 }
-pub const LEGACY_RECOVERY: &str = "unsupported stake/job profile; only V5 stake and Fifty2 jobs are supported; existing keys, journals and reservations are retained";
+pub const LEGACY_RECOVERY: &str = "unsupported stake/job profile; only V5 stake and Fifty2/Fifty3 jobs are supported; existing keys, journals and reservations are retained";
 pub fn legacy_financial_payload(payload: &Value) -> bool {
     let unsupported_operation = |value: &Value| {
         value.as_str().is_some_and(|op| {
@@ -246,7 +246,7 @@ pub fn legacy_financial_payload(payload: &Value) -> bool {
     let old_profile = |value: &Value| {
         value
             .as_str()
-            .is_some_and(|profile| profile != "oracle-fifty-atomic/2")
+            .is_some_and(|_| !crate::fifty_manifest::is_supported(value))
     };
     let has_fifty = payload["fifty_activation_request"].is_object()
         || payload["fifty_receipt_request"].is_object()
@@ -272,7 +272,44 @@ pub fn legacy_financial_payload(payload: &Value) -> bool {
 /// Labels alone cannot authorize an old signed covenant transaction for replay.
 pub fn fifty_payload_supported(payload: &Value) -> bool {
     let validate = || -> Result<()> {
-        let adapter = crate::fifty_v2::embedded()?;
+        let tx: kaspa_consensus_core::tx::Transaction =
+            crate::chain::rpc::to_native_transaction(&payload["transaction"])?.try_into()?;
+        let states: Vec<(u32, String, crate::covenant_common::State)> =
+            serde_json::from_value(payload["next_states"].clone())?;
+        let mut source_job = None;
+        for field in ["fifty_activation_request", "fifty_receipt_request"] {
+            if payload[field].is_object() {
+                source_job = Some(serde_json::from_value::<crate::fifty::ChainCell>(
+                    payload[field]["job"].clone(),
+                )?);
+                break;
+            }
+        }
+        let source_job = match source_job {
+            Some(job) => job,
+            None => {
+                let (index, actor, state) = states
+                    .iter()
+                    .find(|(_, actor, _)| actor == crate::fifty::JOB)
+                    .context("Fifty job state proof missing")?;
+                crate::fifty::ChainCell::from_tx(&tx, *index, 0, actor.clone(), state.clone())?
+            }
+        };
+        let adapter = crate::fifty::adapter_for_cell(&source_job)?;
+        let profile = if adapter.uses_server_clock() {
+            crate::fifty_manifest::PROFILE_V3
+        } else {
+            crate::fifty_manifest::PROFILE_V2
+        };
+        for label in [
+            &payload["profile"],
+            &payload["manifest"]["profile"],
+            &payload["internal_state"]["manifest"]["profile"],
+        ] {
+            if label.is_string() {
+                ensure!(label == profile, "Fifty profile label differs from script");
+            }
+        }
         let mut job_proved = false;
         for field in ["fifty_activation_request", "fifty_receipt_request"] {
             if !payload[field].is_null() {
@@ -282,10 +319,6 @@ pub fn fifty_payload_supported(payload: &Value) -> bool {
                 job_proved = true;
             }
         }
-        let tx: kaspa_consensus_core::tx::Transaction =
-            crate::chain::rpc::to_native_transaction(&payload["transaction"])?.try_into()?;
-        let states: Vec<(u32, String, crate::covenant_common::State)> =
-            serde_json::from_value(payload["next_states"].clone())?;
         ensure!(!states.is_empty(), "Fifty output state proof missing");
         if payload["fifty_activation_request"].is_object() {
             let request: crate::fifty::ActivationRequest =

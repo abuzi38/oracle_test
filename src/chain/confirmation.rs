@@ -22,9 +22,14 @@ impl Chain {
     /// Absence or RPC failure must not release inputs or replace signed bytes.
     pub fn is_in_mempool(&self, prepared: &Value) -> Result<bool> {
         let expected = hex32(&prepared["txid"])?;
-        let response = self
-            .rpc
-            .call("getMempoolEntry", &json!({"transactionId":expected}))?;
+        let request = json!({"transactionId":expected});
+        let response = match self.rpc.call("getMempoolEntry", &request) {
+            Ok(response) => response,
+            Err(error) if rpc::expected_mempool_miss("getMempoolEntry", &request, &error) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let transaction = &response["mempoolEntry"]["transaction"];
         let native: kaspa_consensus_core::tx::Transaction =
             rpc::to_native_transaction(transaction)?.try_into()?;

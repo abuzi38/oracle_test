@@ -71,12 +71,13 @@ pub(super) fn head_from_row(row: &Value, chain: &crate::chain::Chain) -> Result<
             .context("job head changed; wait for accepted-chain rescan")?
     };
     let adapter = crate::fifty::adapter_for_cell(&job)?;
+    adapter.validate_manifest(manifest)?;
     adapter.validate_job_origin(&job, &serde_json::from_value(record["job_origin"].clone())?)?;
     let view = adapter.validate_job(&job)?;
     if reclaimed {
         ensure!(
-            view.phase >= 3 && crate::fifty_v2::embedded()?.validate_job(&job).is_ok(),
-            "only a closed pinned Fifty2 anchor may be reclaimed"
+            view.phase >= 3,
+            "only a closed pinned Fifty anchor may be reclaimed"
         );
     }
     ensure!(
@@ -153,7 +154,7 @@ pub(super) fn capabilities(r: &Value) -> Result<Value> {
         .transpose()?
         .unwrap_or(crate::fifty_manifest::PROFILE);
     ensure!(
-        profile == crate::fifty_manifest::PROFILE,
+        crate::fifty_manifest::is_supported(&json!(profile)),
         "unsupported pinned profile"
     );
     let mut operations = vec![
@@ -163,11 +164,9 @@ pub(super) fn capabilities(r: &Value) -> Result<Value> {
         "fifty-finalize",
         "fifty-head",
     ];
-    if profile == crate::fifty_manifest::PROFILE_V2 {
-        operations.push("fifty-prepare-anchor-reclaim");
-    }
+    operations.push("fifty-prepare-anchor-reclaim");
     let mut output = json!({"profile":profile,
-"supported_profiles":[crate::fifty_manifest::PROFILE],
+"supported_profiles":[crate::fifty_manifest::PROFILE_V2,crate::fifty_manifest::PROFILE_V3],
 "stake_protocol":5,
 "ready":true,
 "operations":operations,

@@ -43,9 +43,21 @@ fn manual_receipt_with_unknown_head_waits_without_sending() -> Result<()> {
         let row = e.store.fifty_job(&id)?.unwrap();
         let anchor = hash(242);
         let origin = &row["record"]["job"]["outpoint"]["transactionId"];
+        let transaction = node
+            .ledger
+            .lock()
+            .unwrap()
+            .blocks
+            .values()
+            .filter_map(|block| block["transactions"].as_array())
+            .flatten()
+            .find(|transaction| transaction["verboseData"]["transactionId"] == *origin)
+            .cloned()
+            .context("accepted job-origin transaction missing from fixture")?;
         e.store.apply_scan(&json!({
             "cursor":anchor,"now":now(),
             "scan_anchors":[anchor],"accepted_txids":[origin],
+            "fifty_events":[{"txid":origin,"accepting_block":anchor,"transaction":transaction}],
             "fifty_updates":[{"job_id":id,"anchor":anchor,"txid":origin,
                 "status":"unknown","record":row["record"]}]
         }))?;

@@ -246,7 +246,7 @@ fn wallet_bridge_finalizes_unactivated_job_atomically() -> Result<()> {
     let close: Transaction =
         crate::chain::rpc::to_native_transaction(&result["transaction"])?.try_into()?;
     assert!(close.outputs[1].covenant.is_none());
-    let adapter = FiftyAdapter::embedded()?;
+    let adapter = crate::fifty::adapter_for_cell(&cells[0])?;
     let derived = adapter
         .derive_job_successor(&cells[0], &close, 500000010)?
         .context("public scanner lost unactivated job close")?;
@@ -443,12 +443,12 @@ fn wallet_bridge_carrier_shortfall_selects_next_cash_input() -> Result<()> {
 }
 
 #[test]
-fn only_pinned_fifty2_is_available() -> Result<()> {
+fn both_pinned_job_profiles_are_available() -> Result<()> {
     let capabilities = run(&json!({"operation":"fifty-capabilities"}))?;
     assert_eq!(capabilities["profile"], crate::fifty_manifest::PROFILE);
     assert_eq!(
         capabilities["supported_profiles"],
-        json!(["oracle-fifty-atomic/2"])
+        json!(["oracle-fifty-atomic/2", "oracle-fifty-atomic/3"])
     );
     assert_eq!(capabilities["stake_protocol"], 5);
     assert!(

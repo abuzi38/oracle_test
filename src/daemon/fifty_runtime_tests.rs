@@ -22,6 +22,32 @@ pub(super) fn independent_genesis(
         .context("second genesis missing")
 }
 
+fn advance_until(
+    e: &mut Executor,
+    description: &str,
+    ready: impl Fn(&Executor) -> Result<bool>,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready(e)? {
+        ensure!(Instant::now() < deadline, "{description}");
+        // Follow durable progress immediately. Give asynchronous source workers
+        // a turn only when the executor has no further immediate work.
+        if !e.step()? {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+fn prepare_job_activation(e: &mut Executor, id: &str) -> Result<()> {
+    advance_until(e, "independent activation preparation stalled", |e| {
+        Ok(e.store.fifty_transactions()?.iter().any(|row| {
+            row["job_id"] == id
+                && row["status"] == "prepared"
+                && row["payload"]["fifty_activation_request"].is_object()
+        }))
+    })
+}
+
 #[test]
 fn ambiguous_activation_does_not_block_independent_job_or_release_its_inputs() -> Result<()> {
     executor_profile_with(Some(|e, node, api, genesis| {
@@ -30,7 +56,7 @@ fn ambiguous_activation_does_not_block_independent_job_or_release_its_inputs() -
         let second = independent_genesis(e, node, genesis)?;
         // The first submission reaches RPC but times out before a disposition.
         node.ledger.lock().unwrap().ambiguous = true;
-        e.step()?;
+        prepare_job_activation(e, &second)?;
         let attempts = e.store.fifty_transactions()?;
         assert_eq!(attempts.len(), 2);
         assert!(
@@ -49,7 +75,9 @@ fn ambiguous_activation_does_not_block_independent_job_or_release_its_inputs() -
                 .iter()
                 .all(|input| e.store.reserved_inputs().unwrap().contains(input))
         );
-        assert_eq!(*api.0.lock().unwrap(), 0);
+        // Each accepted due job freezes its own API draw before activation;
+        // the first uncertain send does not suppress the independent draw.
+        assert_eq!(*api.0.lock().unwrap(), 2);
         assert_eq!(node.ledger.lock().unwrap().sent.len(), 1);
         Ok(())
     }))
@@ -59,18 +87,23 @@ fn ambiguous_activation_does_not_block_independent_job_or_release_its_inputs() -
 fn pending_job_batch_cursor_advances_past_all_owned_activations() -> Result<()> {
     executor_profile_with(Some(|e, node, _api, genesis| {
         let second = independent_genesis(e, node, genesis)?;
-        e.step()?;
-        assert!(
-            e.store
-                .fifty_transactions()?
-                .iter()
-                .any(|row| row["job_id"] == second)
-        );
-        // Both jobs now own durable activations. Repeated turns skip both,
-        // advance the keyset cursor and keep the same two financial intents.
-        e.step()?;
-        assert!(e.after.is_some());
+        prepare_job_activation(e, &second)?;
+        let attempts = e.store.fifty_transactions()?;
+        let expected = attempts
+            .iter()
+            .map(|row| text(&row["txid"]).map(str::to_owned))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        assert_eq!(expected.len(), 2);
+        // Visit both owned intents, including the newly prepared second one.
+        // Subsequent turns respect their retry windows without dropping either.
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            e.step()?;
+            visited.insert(e.pending_after.clone().context("pending cursor missing")?);
+        }
+        assert_eq!(visited, expected);
         assert_eq!(e.store.fifty_transactions()?.len(), 2);
+        assert_eq!(node.ledger.lock().unwrap().sent.len(), 2);
         Ok(())
     }))
 }
@@ -80,10 +113,14 @@ fn activation_window_honors_worker_setting_without_dropping_discovered_jobs() ->
     executor_profile_with(Some(|e, node, api, genesis| {
         let second = independent_genesis(e, node, genesis)?;
         e.config.workers = 1;
-        e.step()?;
+        advance_until(e, "window-blocked job did not freeze its API result", |e| {
+            Ok(e.store
+                .fifty_observation(&second, &e.identity.node_key)?
+                .is_some())
+        })?;
         assert_eq!(e.store.fifty_transactions()?.len(), 1);
         assert!(e.store.fifty_job(&second)?.is_some());
-        assert_eq!(*api.0.lock().unwrap(), 0);
+        assert_eq!(*api.0.lock().unwrap(), 2);
         assert_eq!(node.ledger.lock().unwrap().sent.len(), 1);
         Ok(())
     }))

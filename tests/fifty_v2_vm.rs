@@ -34,51 +34,10 @@ fn cell(actor: &str, state: State, output: &CovenantOutput) -> ChainCell {
         utxo: output.utxo.clone(),
     }
 }
-type SignedFixture = (Transaction, Vec<UtxoEntry>, Vec<(u32, String, State)>);
+#[path = "fifty_v2_support/transaction.rs"]
+mod transaction;
+use transaction::{SignedFixture, signed};
 
-fn signed(mut p: PreparedTransaction, node: Option<&secp256k1::Keypair>) -> Result<SignedFixture> {
-    p.prepare_for_signing()?;
-    let mut sigs = std::collections::BTreeMap::new();
-    let owner = key(7);
-    for &i in &p.signature_slots {
-        let k = if i + 1 == p.entries.len() {
-            &owner
-        } else {
-            node.unwrap_or(&owner)
-        };
-        sigs.insert(i, signature(&p.transaction, &p.entries, i, k));
-    }
-    let tx = p.complete_signatures(&sigs)?;
-    let mut measured = tx.clone();
-    argent_runtime::execute_transaction_with_covenants(&mut measured, p.entries.clone())?;
-    for (frozen, m) in tx.inputs.iter().zip(&measured.inputs) {
-        assert!(
-            frozen.compute_commit.compute_budget().unwrap_or_default()
-                >= m.compute_commit.compute_budget().unwrap_or_default(),
-            "frozen budget {:?} < measured {:?}",
-            frozen.compute_commit,
-            m.compute_commit
-        );
-    }
-    if std::env::var_os("ORACLE_STAKE_FEE_PROFILE").is_some()
-        && p.next_states.iter().any(|(_, a, _)| a == STAKE)
-    {
-        eprintln!(
-            "V5_BUDGET frozen={:?} measured={:?} admission={}",
-            tx.inputs
-                .iter()
-                .map(|i| i.compute_commit.compute_budget().unwrap_or_default())
-                .collect::<Vec<_>>(),
-            measured
-                .inputs
-                .iter()
-                .map(|i| i.compute_commit.compute_budget().unwrap_or_default())
-                .collect::<Vec<_>>(),
-            p.next_states.iter().any(|(i, a, _)| *i == 3 && a == STAKE)
-        );
-    }
-    Ok((tx, p.entries, p.next_states))
-}
 fn outputs(
     tx: &Transaction,
     states: Vec<(u32, String, State)>,
@@ -124,7 +83,20 @@ fn public_activation_with_unbound_consumer_owner_finalize() -> Result<()> {
     lifecycle(0, true)
 }
 fn lifecycle(answer_count: u16, contract: bool) -> Result<()> {
-    let adapter = oracle_node::fifty_v2::embedded()?;
+    for (profile, adapter) in [
+        ("oracle-fifty-atomic/2", oracle_node::fifty_v2::embedded()?),
+        ("oracle-fifty-atomic/3", oracle_node::fifty_v3::embedded()?),
+    ] {
+        lifecycle_profile(adapter, profile, answer_count, contract)?;
+    }
+    Ok(())
+}
+fn lifecycle_profile(
+    adapter: FiftyAdapter,
+    profile: &str,
+    answer_count: u16,
+    contract: bool,
+) -> Result<()> {
     let lab = lab::Lab::new()?;
     let network = oracle_node::governance::network_id("kaspa-mainnet");
     let mut stakes = Vec::new();
@@ -156,7 +128,7 @@ fn lifecycle(answer_count: u16, contract: bool) -> Result<()> {
         )?,
     };
     let manifest_value = oracle_node::fifty_manifest::make_manifest(
-        &serde_json::json!({"name":"Native fifty fixture","query_at":1800000000,"sources":[{"url":"https://api.example.com/value","select":{"kind":"pointer","path":"/value"},"as":"json","stamp":null}]}),
+        &serde_json::json!({"profile":profile,"name":"Native fifty fixture","query_at":1800000000,"sources":[{"url":"https://api.example.com/value","select":{"kind":"pointer","path":"/value"},"as":"json","stamp":null}]}),
         &hex::encode(public(&key(7))),
         &"22".repeat(32),
     )?;

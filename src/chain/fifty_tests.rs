@@ -15,6 +15,7 @@ fn invalid_public_job_companions_do_not_hold_the_cursor() -> Result<()> {
     let owner = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     let manifest = crate::fifty_manifest::make_manifest(
         &json!({
+        "profile":"oracle-fifty-atomic/2",
         "name":"price",
         "query_at":1_900_000_000,
         "sources":[
