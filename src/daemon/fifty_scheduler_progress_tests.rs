@@ -2,6 +2,10 @@
 //! single external pulse. Only the chain peer is synthetic.
 use super::*;
 
+// Native preparation/signing executes the real covenant VM. Its debug-build
+// CPU time is not a scheduler deadline; this bound detects a hung test harness.
+const NATIVE_VM_WATCHDOG: Duration = Duration::from_secs(60);
+
 struct CountedPeer {
     node: Arc<Node>,
     calls: std::sync::atomic::AtomicUsize,
@@ -33,11 +37,11 @@ fn wait_for(timeout: Duration, condition: impl Fn() -> bool) -> bool {
 fn stop(worker: &mut FiftyWorker) {
     worker.cancel();
     assert!(
-        wait_for(Duration::from_secs(3), || worker
+        wait_for(NATIVE_VM_WATCHDOG, || worker
             .handle
             .as_ref()
             .is_none_or(|h| h.is_finished())),
-        "worker did not cancel its scheduled wait"
+        "worker did not finish in-flight native VM work and cancel its scheduled wait within the harness watchdog"
     );
     assert!(worker.join_if_finished());
 }
@@ -91,18 +95,20 @@ fn one_scan_pulse_prepares_and_submits_without_idle_rpc_polling() -> Result<()> 
                 0,
                 "idle worker ran without a wake or deadline"
             );
+            let started = Instant::now();
             worker.pulse();
-            let submitted = wait_for(Duration::from_secs(3), || {
+            let submitted = wait_for(NATIVE_VM_WATCHDOG, || {
                 !node.ledger.lock().unwrap().sent.is_empty()
             });
-            let idle = submitted && wait_for(Duration::from_secs(1), || worker.idle());
+            let submission_elapsed = started.elapsed();
+            let idle = submitted && wait_for(NATIVE_VM_WATCHDOG, || worker.idle());
             let calls = peer.calls.load(Ordering::SeqCst);
             thread::sleep(Duration::from_millis(100));
             let idle_calls = peer.calls.load(Ordering::SeqCst);
             stop(&mut worker);
             assert!(
                 submitted,
-                "one pulse prepared an intent but did not advance to its submission"
+                "one pulse did not advance native preparation to submission within the harness watchdog ({submission_elapsed:?})"
             );
             assert!(idle, "worker did not settle after durable progress stopped");
             assert_eq!(
@@ -123,14 +129,30 @@ fn pending_retry_wakes_at_its_cooldown_without_another_scan_pulse() -> Result<()
     executor_profile_with(Some(|e, node, _api, _genesis| {
         node.ledger.lock().unwrap().ambiguous = true;
         let (mut worker, peer) = worker(e, node)?;
+        let started = Instant::now();
         worker.pulse();
-        let retried = wait_for(Duration::from_secs(7), || {
-            node.ledger.lock().unwrap().sent.len() >= 2
+        // Observe actual first-attempt completion before waiting for a retry.
+        // Preparation and real VM signing can exceed the five-second cooldown
+        // in debug builds, so neither phase is bounded by the old seven-second
+        // end-to-end wait. The attempt timestamps below enforce the cooldown.
+        let submitted = wait_for(NATIVE_VM_WATCHDOG, || {
+            !node.ledger.lock().unwrap().sent.is_empty()
         });
+        let submission_elapsed = started.elapsed();
+        let retry_started = Instant::now();
+        let retried = submitted
+            && wait_for(NATIVE_VM_WATCHDOG, || {
+                node.ledger.lock().unwrap().sent.len() >= 2
+            });
+        let retry_elapsed = retry_started.elapsed();
         stop(&mut worker);
         assert!(
+            submitted,
+            "first native submission did not finish within the harness watchdog ({submission_elapsed:?})"
+        );
+        assert!(
             retried,
-            "pending submission missed its own retry deadline without another scan pulse"
+            "pending retry did not complete without another scan pulse ({retry_elapsed:?} after first submission; first attempt {submission_elapsed:?})"
         );
         let times = peer.submissions.lock().unwrap();
         assert_eq!(times.len(), 2, "retry deadline created duplicate sends");

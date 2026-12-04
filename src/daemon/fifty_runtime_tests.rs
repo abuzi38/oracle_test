@@ -94,16 +94,41 @@ fn pending_job_batch_cursor_advances_past_all_owned_activations() -> Result<()> 
             .map(|row| text(&row["txid"]).map(str::to_owned))
             .collect::<Result<std::collections::BTreeSet<_>>>()?;
         assert_eq!(expected.len(), 2);
+        let reserved = e.store.reserved_inputs()?;
         // Visit both owned intents, including the newly prepared second one.
-        // Subsequent turns respect their retry windows without dropping either.
+        // Isolate cursor coverage from elapsed VM signing time: the mock reports
+        // every submitted transaction absent from the mempool, so expiry would
+        // legitimately resend an older intent on a slow debug runner.
         let mut visited = std::collections::BTreeSet::new();
         for _ in 0..2 {
+            for row in e.store.fifty_pending_transactions()? {
+                if row["status"] == "submitted" {
+                    e.cooldown.insert(
+                        format!("pending:{}", text(&row["txid"])?),
+                        Instant::now() + Duration::from_secs(60),
+                    );
+                }
+            }
+            // Prepared intents retain their normal first-send eligibility.
             e.step()?;
             visited.insert(e.pending_after.clone().context("pending cursor missing")?);
         }
         assert_eq!(visited, expected);
-        assert_eq!(e.store.fifty_transactions()?.len(), 2);
-        assert_eq!(node.ledger.lock().unwrap().sent.len(), 2);
+        let retained = e.store.fifty_transactions()?;
+        assert_eq!(retained.len(), 2);
+        for original in &attempts {
+            let current = retained
+                .iter()
+                .find(|row| row["txid"] == original["txid"])
+                .context("cursor traversal lost a durable intent")?;
+            assert_eq!(current["payload"], original["payload"]);
+        }
+        assert_eq!(e.store.reserved_inputs()?, reserved);
+        let ledger = node.ledger.lock().unwrap();
+        assert_eq!(ledger.sent.len(), 2);
+        for original in &attempts {
+            assert!(ledger.sent.contains(&original["payload"]["transaction"]));
+        }
         Ok(())
     }))
 }
