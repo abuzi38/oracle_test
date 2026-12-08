@@ -1,0 +1,166 @@
+//! Standalone read-only observer. It owns no wallet and submits no transactions.
+use anyhow::{Context, Result, bail};
+use oracle_job_indexer::{
+    chain::Source, config::Config, engine, protocol::Recognizer, store::Store,
+};
+use oracle_node::chain::rpc::{DirectRpc, Rpc};
+use serde_json::json;
+use std::{
+    fs::{File, OpenOptions},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("oracle-job-indexer: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut config_path = PathBuf::from("config.json");
+    let mut command = "run";
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => {
+                config_path = PathBuf::from(args.next().context("--config needs a file")?)
+            }
+            "run" => command = "run",
+            "once" => command = "once",
+            "list" => command = "list",
+            "status" => command = "status",
+            "check" => command = "check",
+            "compact" => command = "compact",
+            "--help" | "-h" => {
+                println!(
+                    "Usage: oracle-job-indexer [--config FILE] [run|once|list|status|check|compact]\n\nrun      Observe accepted mainnet transactions continuously.\nonce     Capture one bounded batch and print status.\nlist     Print active jobs as JSON from the local database.\nstatus   Print saved cursor and job count.\ncheck    Check RPC synchronization without changing the database.\ncompact  Reclaim SQLite space while the observer is stopped."
+                );
+                return Ok(());
+            }
+            "--version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => bail!("unknown argument {arg}; see --help"),
+        }
+    }
+    let config = Config::load(&config_path)?;
+    if command == "list" || command == "status" {
+        anyhow::ensure!(config.database.exists(), "database does not exist");
+        let store = Store::open(&config.database)?;
+        let value = if command == "list" {
+            json!(store.current_jobs()?)
+        } else {
+            json!({"cursor":store.cursor()?, "active_jobs":store.current_jobs()?.len()})
+        };
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+    if command == "compact" {
+        anyhow::ensure!(config.database.exists(), "database does not exist");
+        let _lock = lock_database(&config.database)?;
+        let mut store = Store::open(&config.database)?;
+        store.compact_offline()?;
+        println!("{}", json!({"cursor":store.cursor()?, "compacted":true}));
+        return Ok(());
+    }
+    let rpc: Arc<dyn Rpc> = Arc::new(DirectRpc::new(&config.rpc_endpoint)?);
+    let mut source = Source::new(rpc.clone());
+    if command == "check" {
+        println!(
+            "{}",
+            json!({"network":"kaspa-mainnet", "selected_tip":source.tip()?})
+        );
+        return Ok(());
+    }
+    if let Some(parent) = config.database.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _lock = lock_database(&config.database)?;
+    let mut store = Store::open(&config.database)?;
+    let recognizer = Recognizer::new()?;
+    unsafe {
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            break;
+        }
+        let observed = rpc.chain_event_cursor();
+        let result = capture(&mut source, &mut store, &recognizer);
+        match result {
+            Ok((anchors, changes, more)) => {
+                if command == "once" {
+                    println!(
+                        "{}",
+                        json!({"cursor":store.cursor()?,"anchors":anchors,"changes":changes,"more":more,"active_jobs":store.current_jobs()?.len()})
+                    );
+                    break;
+                }
+                if anchors > 0 {
+                    continue;
+                }
+                if let Some(cursor) = observed {
+                    rpc.wait_for_chain_change(cursor, Duration::from_millis(config.poll_ms));
+                } else {
+                    thread::sleep(Duration::from_millis(config.poll_ms));
+                }
+            }
+            Err(error) => {
+                if command == "once" {
+                    return Err(error);
+                }
+                eprintln!("capture deferred; cursor retained: {error:#}");
+                thread::sleep(Duration::from_millis(config.poll_ms));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture(
+    source: &mut Source,
+    store: &mut Store,
+    recognizer: &Recognizer,
+) -> Result<(usize, usize, bool)> {
+    if store.cursor()?.is_none() {
+        let tip = source.tip()?;
+        store.initialize(&tip)?;
+        eprintln!("Observation starts at selected tip {tip}");
+    }
+    let cursor = store.cursor()?.context("capture cursor missing")?;
+    let batch = source.poll(&cursor)?;
+    store.rewind(&batch.removed, &batch.ancestor)?;
+    let mut changes = 0;
+    for anchor in &batch.anchors {
+        changes += engine::apply_anchor(store, recognizer, anchor)?;
+    }
+    Ok((batch.anchors.len(), changes, batch.more))
+}
+
+fn lock_database(path: &Path) -> Result<File> {
+    let lock_path = path.with_extension("sqlite3.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)?;
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    anyhow::ensure!(result == 0, "another capture process owns this database");
+    Ok(file)
+}

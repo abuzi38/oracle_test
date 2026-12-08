@@ -1,4 +1,0 @@
-Generated source-notice excerpts; original lines and relative source paths.
-
-Cargo.toml
-37: license = "MIT OR Apache-2.0"

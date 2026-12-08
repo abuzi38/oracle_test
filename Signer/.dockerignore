@@ -1,0 +1,5 @@
+**
+!docker/
+!docker/Dockerfile
+!dist/
+!dist/oracle-wallet-signer

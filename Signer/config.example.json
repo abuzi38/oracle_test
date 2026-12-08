@@ -1,0 +1,11 @@
+{
+  "socket_path": "/run/oracle-wallet/signer.sock",
+  "rpc_address": "127.0.0.1:16110",
+  "credential_path": "/run/secrets/oracle-wallet",
+  "expected_public_key_hex": "REPLACE_WITH_EXISTING_WALLET_X_ONLY_PUBLIC_KEY_HEX",
+  "worker_uid": 10001,
+  "admin_uid": 0,
+  "request_timeout_ms": 120000,
+  "max_request_bytes": 4194304,
+  "max_fee_sompi": 1000000
+}

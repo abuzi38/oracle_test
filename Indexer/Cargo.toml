@@ -1,0 +1,22 @@
+[package]
+name = "oracle-job-indexer"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.94.0"
+publish = false
+
+[dependencies]
+oracle-node = { path = "../Signer/pinned-oracle" }
+argent-runtime = { path = "../Signer/pinned-oracle/vendor/argent-runtime" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+hex = "0.4"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[workspace]

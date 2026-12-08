@@ -1,0 +1,341 @@
+//! Official pinned Rust Kaspa gRPC client. JSON is an internal compatibility boundary.
+#[path = "notifications.rs"]
+mod notifications;
+#[path = "rpc_session.rs"]
+mod session;
+use anyhow::{Context, Result, bail, ensure};
+use kaspa_rpc_core::{RpcTransaction, api::rpc::RpcApi};
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+/// A definite response from this RPC peer, not proof of global invalidity.
+#[derive(Debug, Clone)]
+pub struct SubmissionRejected {
+    pub txid: String,
+    pub reason: String,
+}
+impl std::fmt::Display for SubmissionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC rejected transaction {}: {}", self.txid, self.reason)
+    }
+}
+impl std::error::Error for SubmissionRejected {}
+
+pub trait Rpc: Send + Sync {
+    fn call(&self, method: &str, request: &Value) -> Result<Value>;
+    /// Capture before scanning. Events are hints and never advance a SQL cursor.
+    fn chain_event_cursor(&self) -> Option<u64> {
+        None
+    }
+    fn wait_for_chain_change(&self, _observed: u64, timeout: Duration) -> bool {
+        std::thread::sleep(timeout);
+        false
+    }
+}
+pub struct DirectRpc {
+    runtime: Arc<tokio::runtime::Runtime>,
+    sessions: session::Sessions,
+    server: String,
+    max_response_bytes: usize,
+    events: Arc<notifications::Events>,
+}
+impl DirectRpc {
+    pub fn new(server: &str) -> Result<Self> {
+        Self::with_response_limit(server, 8 * 1024 * 1024)
+    }
+    pub fn with_response_limit(server: &str, max_response_bytes: usize) -> Result<Self> {
+        ensure!(
+            max_response_bytes > 0 && max_response_bytes <= isize::MAX as usize,
+            "invalid RPC response budget"
+        );
+        ensure!(
+            !server.contains('/') && !server.contains('@'),
+            "RPC server must be host:port"
+        );
+        Ok(Self {
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?,
+            ),
+            sessions: session::Sessions::default(),
+            server: server.into(),
+            max_response_bytes,
+            events: Arc::new(notifications::Events::default()),
+        })
+    }
+}
+impl Rpc for DirectRpc {
+    fn chain_event_cursor(&self) -> Option<u64> {
+        self.events.start(&self.runtime, &self.server);
+        Some(self.events.cursor())
+    }
+    fn wait_for_chain_change(&self, observed: u64, timeout: Duration) -> bool {
+        self.events.wait(observed, timeout)
+    }
+    fn call(&self, method: &str, p: &Value) -> Result<Value> {
+        let started = Instant::now();
+        let session = self.sessions.acquire(
+            &self.runtime,
+            &self.server,
+            started + Duration::from_secs(30),
+        )?;
+        let client = &session.client;
+        let outcome = self.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(30).saturating_sub(started.elapsed()),
+                async {
+                    let mut response = match method {
+                        "getInfo" => serde_json::to_value(client.get_info().await?)?,
+                        "getBlockDagInfo" => {
+                            let dag = client.get_block_dag_info().await?;
+                            let mut response = serde_json::to_value(&dag)?;
+                            response["networkName"] = format!("kaspa-{}", dag.network).into();
+                            response
+                        }
+                        "getSelectedTipHash" => {
+                            json!({"selectedTipHash": client.get_sink().await?.sink})
+                        }
+                        "getVirtualChainFromBlock" => serde_json::to_value(
+                            client
+                                .get_virtual_chain_from_block(
+                                    p["startHash"]
+                                        .as_str()
+                                        .context("start hash required")?
+                                        .parse()?,
+                                    p["includeAcceptedTransactionIds"].as_bool().unwrap_or(true),
+                                    None,
+                                )
+                                .await?,
+                        )?,
+                        "getBlock" => json!({"block": client.get_block(
+                        p["hash"].as_str().context("block hash required")?.parse()?,
+                        p["includeTransactions"].as_bool().unwrap_or(true),
+                    ).await?}),
+                        "getUtxosByAddresses" => {
+                            let addresses = p["addresses"]
+                                .as_array()
+                                .context("address list required")?
+                                .iter()
+                                .map(|value| {
+                                    value
+                                        .as_str()
+                                        .context("address required")?
+                                        .try_into()
+                                        .map_err(anyhow::Error::from)
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            json!({"entries": client.get_utxos_by_addresses(addresses).await?})
+                        }
+                        "getFeeEstimate" => json!({"estimate": client.get_fee_estimate().await?}),
+                        "getMempoolEntry" => {
+                            // Presence is only a delivery hint. The gRPC wire flattens
+                            // not-found and transport failures into errors; neither
+                            // proves an input is free or an attempt can be replaced.
+                            let transaction_id =
+                                crate::config::hex32(&p["transactionId"])?.parse()?;
+                            let entry = client
+                                .get_mempool_entry(transaction_id, true, false)
+                                .await?;
+                            mempool_response(entry)
+                        }
+                        "submitTransaction" => {
+                            let transaction = to_native_transaction(&p["transaction"])?;
+                            let native: kaspa_consensus_core::tx::Transaction =
+                                transaction.clone().try_into()?;
+                            let expected = native.id().to_string();
+                            let id = client
+                                .submit_transaction(transaction, false)
+                                .await
+                                .map_err(|error| classify_submission_error(&expected, error))?;
+                            json!({"transactionId":id})
+                        }
+                        _ => bail!("unsupported RPC method"),
+                    };
+                    normalize(&mut response)?;
+                    ensure!(
+                        serde_json::to_vec(&response)?.len() <= self.max_response_bytes,
+                        "RPC response exceeds bound"
+                    );
+                    Ok::<_, anyhow::Error>(response)
+                },
+            )
+            .await
+        });
+        let timed_out = outcome.is_err();
+        let outcome = outcome
+            .context("RPC operation timed out")
+            .and_then(|result| result);
+        // RpcApi flattens SDK and application errors into the same General
+        // variant. Error text cannot establish transport loss. A healthy peer's
+        // rejection or local validation failure must keep the multiplexed stream.
+        // Never retry a submission here; the durable outbox owns reconciliation.
+        if timed_out || !client.is_connected() {
+            self.sessions.retire(&session)?;
+        }
+        outcome
+    }
+}
+
+fn classify_submission_error(expected: &str, error: kaspa_rpc_core::RpcError) -> anyhow::Error {
+    let reason = match &error {
+        kaspa_rpc_core::RpcError::RejectedTransaction(id, reason) if id.to_string() == expected => {
+            Some(reason.clone())
+        }
+        kaspa_rpc_core::RpcError::General(message) => message
+            .strip_prefix(&format!("Rejected transaction {expected}: "))
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    match reason {
+        Some(reason) => SubmissionRejected {
+            txid: expected.to_owned(),
+            reason: reason.chars().take(4096).collect(),
+        }
+        .into(),
+        None => error.into(),
+    }
+}
+
+// Identify only an exact lookup miss reported by this peer. This is not proof
+// that an attempt or its inputs are free; callers must preserve reconciliation
+// of accepted-chain observations and durable financial uncertainty.
+pub(crate) fn expected_mempool_miss(method: &str, request: &Value, error: &anyhow::Error) -> bool {
+    if method != "getMempoolEntry" {
+        return false;
+    }
+    let Ok(id) = crate::config::hex32(&request["transactionId"]).and_then(|text| Ok(text.parse()?))
+    else {
+        return false;
+    };
+    let expected = kaspa_rpc_core::RpcError::TransactionNotFound(id).to_string();
+    // The pinned gRPC conversion transports remote RpcError as its exact display
+    // string; do not generalize this to substring matching or timeouts.
+    error
+        .downcast_ref::<kaspa_rpc_core::RpcError>()
+        .is_some_and(|error| error.to_string() == expected)
+}
+fn mempool_response(entry: kaspa_rpc_core::RpcMempoolEntry) -> Value {
+    json!({"mempoolEntry": {
+        "fee": entry.fee.to_string(),
+        "transaction": entry.transaction,
+        "isOrphan": entry.is_orphan
+    }})
+}
+pub fn shared(server: &str) -> Result<Arc<dyn Rpc>> {
+    Ok(Arc::new(DirectRpc::new(server)?))
+}
+pub fn shared_with_response_limit(server: &str, max_response_bytes: usize) -> Result<Arc<dyn Rpc>> {
+    Ok(Arc::new(DirectRpc::with_response_limit(
+        server,
+        max_response_bytes,
+    )?))
+}
+fn normalize(v: &mut Value) -> Result<()> {
+    match v {
+        Value::Object(o) => {
+            // The official Rust SDK calls transaction output amount `value`;
+            // keep the existing durable/native-wallet JSON representation.
+            if o.contains_key("scriptPublicKey") && o.contains_key("value") {
+                let value = o.remove("value").unwrap();
+                o.insert(
+                    "amount".into(),
+                    crate::config::uint(&value)?.to_string().into(),
+                );
+            }
+            for (k, v) in o.iter_mut() {
+                if k == "scriptPublicKey" && v.is_string() {
+                    let bytes = hex::decode(v.as_str().unwrap())?;
+                    ensure!(bytes.len() >= 2, "invalid script key");
+                    *v = json!({"version":u16::from_be_bytes([bytes[0],bytes[1]]),"scriptPublicKey":hex::encode(&bytes[2..])});
+                } else if [
+                    "amount",
+                    "blockDaaScore",
+                    "sequence",
+                    "lockTime",
+                    "gas",
+                    "mass",
+                ]
+                .contains(&k.as_str())
+                    && v.is_number()
+                {
+                    *v = v.to_string().into();
+                } else {
+                    normalize(v)?;
+                }
+            }
+        }
+        Value::Array(a) => {
+            for v in a {
+                normalize(v)?
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+pub fn to_native_transaction(v: &Value) -> Result<RpcTransaction> {
+    let mut v = v.clone();
+    for output in v["outputs"]
+        .as_array_mut()
+        .context("transaction outputs required")?
+    {
+        let object = output
+            .as_object_mut()
+            .context("transaction output required")?;
+        let amount = object
+            .remove("amount")
+            .context("transaction output amount required")?;
+        object.insert("value".into(), crate::config::uint(&amount)?.into());
+    }
+    fn convert(v: &mut Value) -> Result<()> {
+        match v {
+            Value::Object(o) => {
+                for (k, v) in o.iter_mut() {
+                    if k == "scriptPublicKey" && v.is_object() {
+                        let version = v["version"].as_u64().context("script version required")?;
+                        ensure!(version <= u16::MAX as u64, "script version too large");
+                        *v = format!(
+                            "{}{}",
+                            hex::encode((version as u16).to_be_bytes()),
+                            v["scriptPublicKey"]
+                                .as_str()
+                                .context("script bytes required")?
+                        )
+                        .into();
+                    } else if [
+                        "amount",
+                        "blockDaaScore",
+                        "sequence",
+                        "lockTime",
+                        "gas",
+                        "mass",
+                    ]
+                    .contains(&k.as_str())
+                        && v.is_string()
+                    {
+                        *v = crate::config::uint(v)?.into();
+                    } else {
+                        convert(v)?;
+                    }
+                }
+            }
+            Value::Array(a) => {
+                for v in a {
+                    convert(v)?
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    convert(&mut v)?;
+    Ok(serde_json::from_value(v)?)
+}
+
+// Regression support: exercise SDK serialization through the production
+// normalization boundary without creating an RPC client or contacting a node.

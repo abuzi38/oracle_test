@@ -1,0 +1,20 @@
+name: oracle-wallet-signer
+services:
+  signer:
+    image: ${ORAKEL_SIGNER_IMAGE:?}
+    network_mode: host
+    user: "10002:10003"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - ${ORAKEL_SIGNER_CONFIG:?}:/etc/oracle-wallet-signer/config.json:ro
+      - /run/oracle-wallet-signer/oracle-wallet:/run/secrets/oracle-wallet:ro
+      - /run/oracle-wallet:/run/oracle-wallet
+    restart: "no"
+    stop_grace_period: 150s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}

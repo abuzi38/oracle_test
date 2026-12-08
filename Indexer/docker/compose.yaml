@@ -1,0 +1,28 @@
+name: oracle-job-indexer
+
+services:
+  indexer:
+    image: oracle-job-indexer:0.1.1
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    network_mode: host
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    volumes:
+      - type: bind
+        source: ../../../persistent/oracle-job-indexer
+        target: /data
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

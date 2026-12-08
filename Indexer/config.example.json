@@ -1,0 +1,5 @@
+{
+  "rpc_endpoint": "127.0.0.1:16110",
+  "database": "data/jobs.sqlite3",
+  "poll_ms": 1000
+}

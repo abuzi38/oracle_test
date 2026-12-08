@@ -1,0 +1,39 @@
+name: oracle-main
+
+services:
+  main:
+    image: oracle-main:0.1.0
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    network_mode: host
+    user: "10001:10003"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    volumes:
+      - type: bind
+        source: ../../../persistent/oracle-job-indexer
+        target: /indexer
+        read_only: true
+      - type: bind
+        source: ../../../persistent/oracle-main
+        target: /data
+      - type: bind
+        source: ../../../persistent/oracle-main/config.json
+        target: /etc/oracle-main/config.json
+        read_only: true
+      - type: bind
+        source: /run/oracle-wallet
+        target: /run/oracle-wallet
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,23 @@
+{
+  "indexer_db": "/indexer/jobs.sqlite3",
+  "journal_db": "/data/main.sqlite",
+  "signer_socket": "/run/oracle-wallet/signer.sock",
+  "rpc_address": "127.0.0.1:16110",
+  "node_key": "REPLACE_WITH_EXISTING_WALLET_X_ONLY_PUBLIC_KEY_HEX",
+  "stake_descriptor": {
+    "protocol": 5,
+    "network_id": "REPLACE_WITH_MAINNET_NETWORK_ID_HEX",
+    "node_key": "REPLACE_WITH_EXISTING_WALLET_X_ONLY_PUBLIC_KEY_HEX",
+    "amount_raw": "REPLACE_WITH_LIVE_STAKE_ATOMS",
+    "birth_daa": "REPLACE_WITH_LIVE_STAKE_BIRTH_DAA",
+    "original_birth_daa": "REPLACE_WITH_ACCEPTED_ORIGINAL_BIRTH_DAA_IF_BIRTH_IS_ZERO",
+    "genesis_atoms": "REPLACE_WITH_ORIGINAL_STAKE_ATOMS",
+    "genesis_author": {
+      "transactionId": "REPLACE_WITH_STAKE_GENESIS_AUTHOR_TXID",
+      "index": 0
+    }
+  },
+  "source_credentials_path": null,
+  "max_fee_sompi": 1000000,
+  "poll_interval_ms": 3000
+}

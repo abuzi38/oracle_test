@@ -1,0 +1,36 @@
+name: oracle-wallet-signer
+
+services:
+  signer:
+    image: oracle-wallet-signer:0.1.0
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    network_mode: host
+    user: "10002:10003"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - type: bind
+        source: ${ORACLE_WALLET_CONFIG_FILE:?Set ORACLE_WALLET_CONFIG_FILE to a protected operational configuration}
+        target: /etc/oracle-wallet-signer/config.json
+        read_only: true
+      - type: bind
+        source: ${ORACLE_WALLET_DECRYPTED_CREDENTIAL_FILE:?Set ORACLE_WALLET_DECRYPTED_CREDENTIAL_FILE to a protected temporary credential}
+        target: /run/secrets/oracle-wallet
+        read_only: true
+      - type: bind
+        source: ${ORACLE_WALLET_SOCKET_DIR:?Set ORACLE_WALLET_SOCKET_DIR}
+        target: /run/oracle-wallet
+    restart: "no"
+    stop_grace_period: 150s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

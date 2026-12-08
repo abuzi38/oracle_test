@@ -1,193 +1,109 @@
-name: Node4 checks and explicit release
+name: Orakel Final release candidate
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish this checked main commit as a Node4 prerelease
+        description: Publish the verified archive at the selected tag
         required: true
-        default: false
         type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: oracle-node-${{ github.workflow }}-${{ github.ref }}
+  group: orakel-final-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  checks:
+  package:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
+      PROTOC: /usr/bin/protoc
       CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 2
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Build tools
-        run: sudo apt-get update && sudo apt-get install -y build-essential protobuf-compiler pkg-config
-      - name: Pinned Rust toolchain
-        run: rustup toolchain install 1.94.0 --profile minimal --component rustfmt --component clippy
-      - name: Format and compiler provenance
+      - name: Require a version tag
         run: |
-          cargo +1.94.0 fmt --package oracle-node --check
-          sh tools/verify-compiler.sh
-      - name: Node4 version and pinned contract sources
-        shell: python
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: Install build tools
         run: |
-          import hashlib, json, pathlib, tomllib
-          root = pathlib.Path('.')
-          package = tomllib.loads((root / 'Cargo.toml').read_text())['package']
-          assert package['version'].startswith('4.'), 'Only Node4 may use this release pipeline'
-          assert package['rust-version'] == '1.94.0'
-      - name: Additive stake and Fifty2 pinned artifacts
-        shell: python
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config protobuf-compiler libssl-dev
+          rustup toolchain install 1.94.0 --profile minimal --component rustfmt
+      - name: Fetch locked dependencies
         run: |
-          import hashlib, json, pathlib
-          root = pathlib.Path('.')
-          expected_compiler = {
-              'argent': '9a9f4b107116d0b259fae629f200fa3b663e7e9d',
-              'silverscript': '3ed973335b59269293564805cc2c58a14595ec03',
-              'kaspa': 'a41a333b08848f41bf737b72592e463a6011b8ac',
-              'argent_lock_sha256': '613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6',
-          }
-          for directory, profile in [('stake-v5', 'oracle-stake-v5/1'), ('fifty-v2', 'oracle-fifty-atomic/2')]:
-              base = root / 'contracts' / directory
-              proof = json.loads((base / 'provenance.json').read_text())
-              assert proof['profile'] == profile
-              assert proof['compiler'] == expected_compiler
-              assert proof['transaction_version'] == 1
-              assert proof['maturity_policy'] == 'entire stake age resets after every increase or partial withdrawal'
-              inventory = dict((line.split('  ', 1)[1], line.split('  ', 1)[0]) for line in (base / 'SHA256SUMS').read_text().splitlines())
-              assert inventory == proof['files'], f'{directory}: provenance/checksum inventory differs'
-              actual = {str(p.relative_to(base)) for p in base.rglob('*') if p.is_file()} - {'provenance.json', 'SHA256SUMS'}
-              assert actual == set(inventory), f'{directory}: unpinned or missing artifact'
-              for name, digest in inventory.items():
-                  path = pathlib.PurePosixPath(name)
-                  assert not path.is_absolute() and '..' not in path.parts
-                  assert hashlib.sha256((base / name).read_bytes()).hexdigest() == digest, f'{directory}/{name}'
-          stake = root / 'contracts/stake-v5'
-          fifty = root / 'contracts/fifty-v2'
-          assert (stake / 'attested_stake.ag').read_bytes() == (fifty / 'vendor/attested_stake.ag').read_bytes()
-          for role in ('job', 'consumer', 'reader'):
-              assert (stake / 'build/sil/Stake.sil').read_bytes() == (fifty / f'artifacts/{role}/apps/AttestedStake/sil/Stake.sil').read_bytes()
-      - name: Signer update compatibility guards in disposable fixtures
-        run: python3 tests/manage-signer-upgrade.py
-      - name: Lint
-        run: cargo +1.94.0 clippy --locked --all-targets --no-deps -- -D warnings
-      - name: Full regression suite
-        run: cargo +1.94.0 test --locked --no-fail-fast
-      - name: Privileged operator file ownership proof
-        run: |
-          cargo +1.94.0 test --locked --test operator_runtime --no-run --message-format=json > "$RUNNER_TEMP/operator-test-build.jsonl"
-          executable=$(python3 -c 'import json,sys; print(next(x["executable"] for x in map(json.loads,open(sys.argv[1])) if x.get("reason")=="compiler-artifact" and x.get("target",{}).get("name")=="operator_runtime" and x.get("executable")))' "$RUNNER_TEMP/operator-test-build.jsonl")
-          # The child worker must traverse the executable path; runner homes can be private.
-          proof_dir=$(mktemp -d /tmp/oracle-operator-proof.XXXXXX)
-          trap 'rm -rf "$proof_dir"' EXIT
-          chmod 755 "$proof_dir"
-          install -m 755 "$executable" "$proof_dir/operator-runtime"
-          sudo "$proof_dir/operator-runtime" --test-threads=1
-      - name: Kaspa setup paths
-        run: sudo sh tests/setup-kaspa.sh
-      - name: Repeat scheduling and failure isolation
-        run: |
-          for iteration in 1 2 3; do
-            cargo +1.94.0 test --locked --test daemon_scan_events
-            cargo +1.94.0 test --locked --lib http::
+          set -euo pipefail
+          for service in Indexer Signer Main; do
+            (cd "$service" && cargo +1.94.0 fetch --locked)
           done
-      - name: Release executable and packages
+      - name: Validate published production source
         run: |
-          cargo +1.94.0 build --locked --release --bins
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
-          python3 tests/v5-only-release.py target/release/oracle-node
-          sh tools/package.sh "$RUNNER_TEMP/oracle-release"
-          sh tools/check-package.sh "$RUNNER_TEMP/oracle-release"
-      - name: Privileged installer paths in isolated fixtures
+          set -euo pipefail
+          for service in Indexer Signer Main; do
+            (cd "$service" && cargo +1.94.0 check --locked --offline)
+          done
+      - name: Restore protected release signing key
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ secrets.RELEASE_SIGNING_KEY_PEM }}
         run: |
-          version=$(target/release/oracle-node --version)
-          mkdir -p "$RUNNER_TEMP/oracle-installer-check"
-          tar -xzf "$RUNNER_TEMP/oracle-release/oracle-node-$version-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/oracle-installer-check"
-          sudo sh tests/install-layout.sh "$RUNNER_TEMP/oracle-installer-check/oracle-node-$version-linux-x86_64"
-      - name: Encrypted wallet provisioning with the real signer
+          set -euo pipefail
+          test -n "$RELEASE_SIGNING_KEY_PEM"
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY_PEM" > "$RUNNER_TEMP/release-signing.pem"
+          openssl pkey -in "$RUNNER_TEMP/release-signing.pem" -noout
+          openssl pkey -in "$RUNNER_TEMP/release-signing.pem" -pubout \
+            -out "$RUNNER_TEMP/release-derived-public-key.pem"
+          cmp "$RUNNER_TEMP/release-derived-public-key.pem" release/release-public-key.pem
+      - name: Build and verify signed archive
         run: |
-          version=$(target/release/oracle-node --version)
-          fixture="$RUNNER_TEMP/oracle-installer-check/oracle-node-$version-linux-x86_64"
-          docker build -t oracle-signer-provision-check -f "$fixture/docker/Dockerfile" "$fixture"
-          docker run --rm --network none --entrypoint python3 \
-            -e ORACLE_DISPOSABLE_SIGNER_TEST=1 \
-            -e ORACLE_REAL_SIGNER_BINARY=/test/oracle-signer \
-            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/source,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/target/release/oracle-signer,target=/test/oracle-signer,readonly" \
-            oracle-signer-provision-check /source/tests/signer-provision.py
-      - name: Signer restart and container recovery in isolation
-        run: |
-          python3 tests/signer-service.py --image oracle-signer-provision-check --source "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/signer-service-result.json"
+          set -euo pipefail
+          python3 release/build-release.py --version "$RELEASE_VERSION" \
+            --output "$RUNNER_TEMP/release" --protoc "$PROTOC" \
+            --signing-key "$RUNNER_TEMP/release-signing.pem"
+          python3 release/verify-release.py --archive \
+            "$RUNNER_TEMP/release/orakel-final-2.0-v${RELEASE_VERSION}-linux-x86_64.tar.gz" \
+            --public-key release/release-public-key.pem
+          python3 release/audit_release.py --archive \
+            "$RUNNER_TEMP/release/orakel-final-2.0-v${RELEASE_VERSION}-linux-x86_64.tar.gz"
+          cp release/release-public-key.pem "$RUNNER_TEMP/release/release-public-key.pem"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: oracle-node4-release
-          path: ${{ runner.temp }}/oracle-release/*
+          name: orakel-final-${{ github.ref_name }}
+          path: ${{ runner.temp }}/release/*
           if-no-files-found: error
           retention-days: 14
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main'
-    needs: checks
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    needs: package
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: oracle-node4-release
-          path: release
-      - name: Validate release identity and current release notes
-        shell: python
-        run: |
-          import pathlib, re, tomllib
-          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
-          assert re.fullmatch(r'4\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version), 'Expected a Node4 version'
-          expected = {
-              f'oracle-node-{version}-source.tar.gz',
-              f'oracle-node-{version}-linux-x86_64.tar.gz',
-              'SHA256SUMS',
-          }
-          assert {p.name for p in pathlib.Path('release').iterdir()} == expected
-          changelog = pathlib.Path('CHANGELOG.md').read_text()
-          section = re.search(r'^## ' + re.escape(version) + r'[^\n]*\n(.*?)(?=^## |\Z)', changelog, re.M | re.S)
-          assert section and section.group(1).strip(), 'Current Node4 release notes are required'
-          pathlib.Path('release-notes.md').write_text(section.group(1).strip() + '\n')
-      - name: Publish the explicitly requested verified prerelease
+          name: orakel-final-${{ github.ref_name }}
+          path: ${{ runner.temp }}/release
+      - name: Publish only once at the selected tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          tag="v$version"
-          (cd release && sha256sum -c SHA256SUMS)
-          # Never replace assets or reuse an existing tag from another history.
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $tag already exists; refusing to overwrite it." >&2
+          test "${GITHUB_REF_TYPE}" = tag
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to overwrite it.' >&2
             exit 1
           fi
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-            echo "Tag $tag already exists; refusing to reuse it." >&2
-            exit 1
-          fi
-          actual_main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          if [ "$actual_main_sha" != "$GITHUB_SHA" ]; then
-            echo "Main changed since this run; refusing to publish an outdated commit." >&2
-            exit 1
-          fi
-          gh release create "$tag" release/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "Oracle Node $version" \
-            --notes-file release-notes.md --prerelease
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/release"/*.tar.gz \
+            "$RUNNER_TEMP/release/release-public-key.pem" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Orakel Final ${GITHUB_REF_NAME}" --notes 'Signed, versioned three-service release.'

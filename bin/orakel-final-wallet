@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Root-only, one-time Oracle wallet adoption or provisioning.
+
+The service credential remains encrypted with this host's systemd key. This
+utility never accepts a private key in an argument or environment variable.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+CREDENTIAL = "var/lib/oracle-node2-credentials/oracle-wallet.credential"
+CONFIG = "etc/oracle-wallet-signer/config.json"
+PUBLIC = "var/lib/oracle-node2-credentials/wallet-public.json"
+MAX_CREDENTIAL = 4096
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def rooted(root, relative):
+    return os.path.join(root, relative)
+
+
+def regular(path, maximum, protected=False):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+            fail("wallet file is not a bounded regular file")
+        if protected and (info.st_mode & 0o077):
+            fail("wallet credential permissions are too broad")
+        raw = os.read(descriptor, maximum + 1)
+        if len(raw) > maximum:
+            fail("wallet file exceeds size limit")
+        return raw
+    finally:
+        os.close(descriptor)
+
+
+def signer(args, operation, input_bytes=None):
+    if args.signer_binary:
+        command = [args.signer_binary, "wallet", operation]
+    else:
+        command = [
+            "docker", "run", "--rm", "-i", "--network", "none", "--read-only",
+            "--entrypoint", "/usr/local/bin/oracle-wallet-signer",
+            args.image, "wallet", operation,
+        ]
+    result = subprocess.run(command, input=input_bytes, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        fail("signer wallet validation failed: " + result.stderr.decode(errors="replace").strip())
+    return result.stdout.strip()
+
+
+def inspect(args, raw):
+    value = json.loads(signer(args, "inspect", raw))
+    if (value.get("network") != "kaspa-mainnet"
+            or not re.fullmatch(r"[0-9a-f]{64}", value.get("public_key_hex", ""))
+            or not value.get("address", "").startswith("kaspa:")):
+        fail("signer returned invalid wallet identity")
+    return value
+
+
+def systemd_decrypt(path):
+    result = subprocess.run(["systemd-creds", "--name=oracle-wallet", "decrypt", path, "-"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode or len(result.stdout) > MAX_CREDENTIAL:
+        fail("existing wallet credential cannot be decrypted on this host")
+    return result.stdout
+
+
+def make_config(identity):
+    return {
+        "socket_path": "/run/oracle-wallet/signer.sock",
+        "rpc_address": "127.0.0.1:16110",
+        "credential_path": "/run/secrets/oracle-wallet",
+        "expected_public_key_hex": identity["public_key_hex"],
+        "worker_uid": 10001,
+        "admin_uid": 0,
+        "request_timeout_ms": 120000,
+        "max_request_bytes": 4194304,
+        "max_fee_sompi": 100000000,
+    }
+
+
+def write_exclusive(path, content, mode):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(descriptor, "wb", closefd=False) as target:
+            target.write(content)
+            target.flush()
+            os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def ensure_config(root, identity, create=True):
+    path = rooted(root, CONFIG)
+    if create:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.chown(os.path.dirname(path), 10002, 10003)
+        os.chmod(os.path.dirname(path), 0o700)
+    if os.path.lexists(path):
+        existing = json.loads(regular(path, 4096))
+        expected = make_config(identity)
+        for field in ("expected_public_key_hex", "socket_path", "credential_path",
+                      "worker_uid", "admin_uid"):
+            if existing.get(field) != expected[field]:
+                fail("existing signer configuration differs from wallet or access policy")
+    else:
+        if not create:
+            fail("signer configuration is missing")
+        write_exclusive(path, json.dumps(make_config(identity), indent=2).encode() + b"\n", 0o400)
+        os.chown(path, 10002, 10003)
+
+
+def ensure_public(root, identity, create=True):
+    path = rooted(root, PUBLIC)
+    public = {"network": "kaspa-mainnet", "node_key": identity["public_key_hex"],
+              "address": identity["address"]}
+    if os.path.lexists(path):
+        existing = json.loads(regular(path, 4096))
+        if existing.get("node_key") != public["node_key"] or existing.get("network") != "kaspa-mainnet":
+            fail("existing public wallet identity differs")
+    else:
+        if not create:
+            fail("public wallet identity is missing")
+        write_exclusive(path, json.dumps(public, indent=2).encode() + b"\n", 0o600)
+
+
+def imported_document(fd):
+    raw = os.read(fd, MAX_CREDENTIAL + 1).strip()
+    if len(raw) > MAX_CREDENTIAL:
+        fail("imported key exceeds size limit")
+    if re.fullmatch(rb"[0-9a-fA-F]{64}", raw):
+        return json.dumps({"network": "kaspa-mainnet", "private_key": raw.decode()}).encode()
+    return raw
+
+
+def confirm_backup(raw):
+    document = json.loads(raw)
+    with open("/dev/tty", "r", encoding="utf-8") as terminal_input:
+        with open("/dev/tty", "w", encoding="utf-8") as terminal_output:
+            terminal_output.write("New Oracle wallet recovery key (save it offline now):\n")
+            terminal_output.write(document["private_key"] + "\n")
+            terminal_output.write("Type BACKED UP to confirm your offline backup: ")
+            terminal_output.flush()
+            if terminal_input.readline().strip() != "BACKED UP":
+                fail("wallet backup was not confirmed; no credential was installed")
+
+
+def provision(args):
+    credential = rooted(args.root, CREDENTIAL)
+    os.makedirs(os.path.dirname(credential), mode=0o700, exist_ok=True)
+    lock_path = rooted(args.root, "var/lib/oracle-node2-credentials/.provision.lock")
+    with open(lock_path, "a+b") as lock:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(credential):
+            regular(credential, 16384, protected=True)
+            identity = inspect(args, systemd_decrypt(credential))
+            ensure_config(args.root, identity)
+            ensure_public(args.root, identity)
+            print(json.dumps({"source": "existing", **identity}))
+            return
+        if os.path.lexists(rooted(args.root, CONFIG)):
+            fail("signer configuration exists without wallet credential; refusing identity change")
+        if not args.signer_binary:
+            setup = subprocess.run(["systemd-creds", "setup"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, check=False)
+            if setup.returncode:
+                fail("systemd host credential key setup failed: "
+                     + setup.stderr.decode(errors="replace").strip())
+        if args.import_fd is not None:
+            raw = imported_document(args.import_fd)
+            source = "imported"
+        else:
+            if args.mode != "auto":
+                fail("unsupported wallet mode")
+            # A terminal is required before generating a secret so a recovery
+            # backup can be confirmed without passing it through logs.
+            with open("/dev/tty", "r", encoding="utf-8"):
+                pass
+            raw = json.dumps({"network": "kaspa-mainnet",
+                              "private_key": secrets.token_hex(32)}).encode()
+            source = "new"
+        identity = inspect(args, raw)
+        if source == "new":
+            confirm_backup(raw)
+        descriptor, staged = tempfile.mkstemp(prefix=".wallet-", dir=os.path.dirname(credential))
+        os.close(descriptor)
+        try:
+            result = subprocess.run([
+                "systemd-creds", "--with-key=host", "--name=oracle-wallet",
+                "encrypt", "-", staged,
+            ], input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            if result.returncode:
+                fail("systemd wallet encryption failed: " + result.stderr.decode(errors="replace").strip())
+            os.chmod(staged, 0o600)
+            # An exclusive hard link prevents replacement if another installer
+            # created a credential while this one was preparing it.
+            os.link(staged, credential, follow_symlinks=False)
+        finally:
+            os.unlink(staged)
+        ensure_config(args.root, identity)
+        ensure_public(args.root, identity)
+        print(json.dumps({"source": source, **identity}))
+
+
+def identity(args):
+    credential = rooted(args.root, CREDENTIAL)
+    regular(credential, 16384, protected=True)
+    found = inspect(args, systemd_decrypt(credential))
+    ensure_config(args.root, found, create=False)
+    ensure_public(args.root, found, create=False)
+    print(json.dumps(found))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("provision", "identity"))
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--mode", choices=("auto",), default="auto")
+    parser.add_argument("--import-fd", type=int)
+    parser.add_argument("--image")
+    parser.add_argument("--signer-binary", help="local signer binary for disposable tests")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        fail("root is required")
+    if not os.path.isdir(args.root) or os.path.islink(args.root):
+        fail("root must be an existing real directory")
+    if not args.signer_binary and not args.image:
+        fail("--image is required unless --signer-binary is supplied")
+    if args.command == "identity" and args.import_fd is not None:
+        fail("--import-fd applies only to provision")
+    {"provision": provision, "identity": identity}[args.command](args)
+
+
+if __name__ == "__main__":
+    main()

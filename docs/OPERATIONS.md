@@ -1,0 +1,123 @@
+# Install and update Orakel Final 2.0
+
+Use a trusted copy of `bin/orakel-final` and a release public key obtained
+independently of the archive being installed. The release manager verifies the
+archive and its Ed25519 signature before loading images or changing services.
+Run the commands as root on Linux x86-64 with systemd, Docker Compose, OpenSSL,
+and a synchronized local Kaspa mainnet node at `127.0.0.1:16110`.
+
+The examples use a downloaded GitHub Release archive. A public HTTPS URL for
+the archive can also be passed directly. For a private release, download the
+asset separately with `gh` and pass its local path to the installer; the
+installer does not forward an access token across redirects. Never place a
+wallet key in an argument, environment variable, release archive, or shell
+history.
+
+## First installation on a new server
+
+```sh
+sudo ./bin/orakel-final install \
+  --release /path/to/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz \
+  --public-key /path/to/trusted-release-key.pem
+sudo ./bin/orakel-final status
+```
+
+If the existing Oracle wallet's encrypted credential is already present and
+decrypts on this host, installation adopts it without changing its identity.
+On a new host, import the existing wallet from an inherited file descriptor:
+
+```sh
+./bin/orakel-final install \
+  --release /path/to/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz \
+  --public-key /path/to/trusted-release-key.pem \
+  --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
+```
+
+Run the import example from a root shell. The input may be the protected wallet
+JSON or its 64-character private key. The installer hands the descriptor to
+the Signer wallet helper, encrypts the credential for the host, and pins its
+public identity. If no credential or import is present, it creates a new wallet
+and displays the recovery key once in the terminal. Type `BACKED UP` only
+after securing an offline copy. Installing or updating never replaces an
+existing wallet.
+
+The Indexer and Signer start after setup. Main starts only after a funded,
+accepted StakeV5 descriptor has been supplied as raw descriptor JSON. The
+Signer resolves that descriptor against the live accepted chain and checks its
+wallet identity before Main starts:
+
+```sh
+sudo ./bin/orakel-final activate --descriptor /root/accepted-stake-v5.json
+sudo ./bin/orakel-final status
+```
+
+Stake funding and creation are explicit wallet operations; the installer does
+not spend funds on its own. Keep the accepted descriptor and public wallet
+identity with operational records, never in the release archive.
+
+## Explicit wallet operations
+
+For an administrative operation, prepare a JSON request using the Signer's
+documented local IPC format, then submit it from the live host as root:
+
+```sh
+sudo ./bin/orakel-final wallet-call --request /root/wallet-operation.json
+```
+
+This command sends the request to the local Signer Unix socket and prints its
+response. Supported administrative operations include receiving addresses,
+balances, KAS and token sends, and StakeV5 deposit, top-up, withdrawal, and
+reclaim. The Signer checks inputs and submits a prepared transaction once;
+its success response includes accepted BlockDAG evidence. If communication
+fails after submission, keep the transaction ID and reconcile its outcome
+before considering a separate new operation. The release manager does not
+repeat the request automatically. `wallet-call` is unavailable with a
+disposable `--root` fixture. It refuses the worker-only `submit_oracle`
+operation; Main alone prepares Oracle job transactions for that path.
+
+## Adopt the current three-service installation
+
+Use `adopt` on the existing Oracle host. It checks the current encrypted
+credential and Main wallet identity, then stops the old Oracle Indexer, Signer,
+and Main deployment and starts their release-managed equivalents. It preserves
+the Indexer SQLite state and Main journal, including open `send_started`
+intents. The Casvio website indexer is a separate service and is not part of
+this operation.
+
+```sh
+sudo ./bin/orakel-final adopt \
+  --release /path/to/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz \
+  --public-key /path/to/trusted-release-key.pem
+sudo ./bin/orakel-final status
+```
+
+Review service state and the last logs after adoption:
+
+```sh
+systemctl status orakel-final-indexer.service orakel-final-signer.service orakel-final-main.service
+journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u orakel-final-main.service -n 100 --no-pager
+```
+
+## Manual update and rollback
+
+```sh
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz
+sudo ./bin/orakel-final status
+```
+
+The trusted public key is pinned during first installation. An update checks
+the signature, image IDs, platform, and declared database schemas before
+switching services. It keeps wallet credentials, configuration, databases,
+SQLite WAL/SHM files, and logs outside the versioned release directory. It
+does not retry a `send_started` transaction; Main reconciles the recorded
+transaction with the accepted DAG after restart.
+
+For a compatible previous version, use `rollback --release` with its original
+archive. Rollback switches code and images while retaining the current durable
+state. Do not copy an old financial journal over the current one. A release
+that changes the Indexer or Main database schema requires a separately reviewed
+migration before installation.
+
+This repository contains installation tooling and disposable tests. No live
+adoption, funded transaction, or release publication is performed by building
+or testing it.

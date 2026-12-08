@@ -1,0 +1,36 @@
+{
+  "app": "ClosedReader",
+  "root": "contracts/fifty-v3/contracts/closed_reader.ag",
+  "modules": [
+    "contracts/fifty-v3/contracts/closed_reader.ag",
+    "contracts/fifty-v3/contracts/oracle_fifty.ag",
+    "contracts/fifty-v3/vendor/attested_stake.ag",
+    "contracts/fifty-v3/contracts/job_pledge.ag"
+  ],
+  "templates": [
+    { "actor": "Reader", "symbol": "gen__reader_template", "hash": null }
+  ],
+  "actors": [
+    {
+      "name": "Reader",
+      "state": "ClosedReadState",
+      "sil": "sil/Reader.sil",
+      "entries": [
+        {
+          "name": "read",
+          "kind": "leader",
+          "emits": { "kind": "outputs", "outputs": [{ "name": "next", "auth_index": 0, "actors": ["Reader"] }] },
+          "consumes": [],
+          "routes": [{ "output": "next", "successor": { "kind": "constructed", "actor": "Reader", "state": "updated" } }]
+        },
+        {
+          "name": "reclaim",
+          "kind": "leader",
+          "emits": { "kind": "none" },
+          "consumes": [],
+          "routes": []
+        }
+      ]
+    }
+  ]
+}

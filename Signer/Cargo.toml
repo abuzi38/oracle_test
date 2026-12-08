@@ -1,0 +1,45 @@
+[package]
+name = "oracle-wallet-signer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.0"
+publish = false
+
+[lib]
+name = "oracle_wallet_signer"
+path = "src/lib.rs"
+
+[dependencies]
+oracle-node = { path = "pinned-oracle" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+secp256k1 = { version = "0.29", features = ["global-context"] }
+kaspa-consensus-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+kaspa-consensus-client = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+kaspa-rpc-core = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+kaspa-addresses = { git = "https://github.com/kaspanet/rusty-kaspa", rev = "a41a333b08848f41bf737b72592e463a6011b8ac" }
+argent-runtime = { path = "pinned-oracle/vendor/argent-runtime" }
+hex = "0.4"
+zeroize = "1"
+
+[workspace]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.0"
+license = "ISC"
+authors = ["Argent-lang developers"]
+repository = "https://github.com/argent-lang/argent"
+
+[workspace.dependencies]
+blake2b_simd = "1.0.2"
+blake3 = "1.8.5"
+faster-hex = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+silverscript-abi = { git = "https://github.com/kaspanet/silverscript", rev = "3ed973335b59269293564805cc2c58a14595ec03", package = "silverscript-abi" }
+thiserror = "2"

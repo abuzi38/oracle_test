@@ -1,0 +1,67 @@
+{
+  "profile": "oracle-fifty-atomic/3",
+  "compiler": {
+    "argent": "9a9f4b107116d0b259fae629f200fa3b663e7e9d",
+    "silverscript": "3ed973335b59269293564805cc2c58a14595ec03",
+    "kaspa": "a41a333b08848f41bf737b72592e463a6011b8ac",
+    "argent_lock_sha256": "613540ed07332b2343b65ad6892851b14213b33227eb5f7c21b8166f7ae74af6"
+  },
+  "transaction_version": 1,
+  "maturity_policy": "entire stake age resets after every increase or partial withdrawal",
+  "files": {
+    "README.md": "083f37e6e539a9b2fbe011e1830c90390459583c2bb7963580293308116de034",
+    "artifacts/consumer/apps/AttestedStake/artifact.json": "0ae28fc14a218437584a88232c4a044d032ef01b8795f1b68c8d269b15571592",
+    "artifacts/consumer/apps/AttestedStake/manifest.json": "5ae6a1d8c484e935ec27e18bff9c6c7e34c9d333ca5f18931e3e68606459c97b",
+    "artifacts/consumer/apps/AttestedStake/sil/Stake.sil": "99b0de91f3e375a4e6a027031005e6983b9c9672c60db09b8ab64f7c6e2a04d7",
+    "artifacts/consumer/apps/JobPledge/artifact.json": "b36512f16e65ddc24c42610c87a29aa4da87f3247501de7016a866962fd12bf2",
+    "artifacts/consumer/apps/JobPledge/manifest.json": "6d40166db8f89f0e724754677b1702002bd7d0320666b61dde23f942dbecc6c9",
+    "artifacts/consumer/apps/JobPledge/sil/Pledge.sil": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+    "artifacts/consumer/apps/OracleFifty/artifact.json": "21cf52d4cb0d3e968854b9cfedefdeb96d04b3531a28c03ffcf9cd570ba37d0c",
+    "artifacts/consumer/apps/OracleFifty/manifest.json": "2ba0f2b74f2a6500a2ea4407c7b0c3cf145bb2855f1cb3710785672650dca69f",
+    "artifacts/consumer/apps/OracleFifty/sil/Job.sil": "5708e8ccd65a6321656a6d7971feb635d0b211d7ed7412b21d13b3197a249b2f",
+    "artifacts/consumer/artifact.json": "7842384925174a224e9d13c8245cb21e045e7d68b78251b563496dda72efe1f5",
+    "artifacts/consumer/manifest.json": "295f55675842d18eaf80a88922abe408732dc7cc3cb4ed962f4832f7adb015f3",
+    "artifacts/consumer/sil/Consumer.sil": "d047e58565e12b18c5b85e66c13bffc113f7b2f5cbb6198d54989127398b5d57",
+    "artifacts/job/apps/AttestedStake/artifact.json": "0ae28fc14a218437584a88232c4a044d032ef01b8795f1b68c8d269b15571592",
+    "artifacts/job/apps/AttestedStake/manifest.json": "5ae6a1d8c484e935ec27e18bff9c6c7e34c9d333ca5f18931e3e68606459c97b",
+    "artifacts/job/apps/AttestedStake/sil/Stake.sil": "99b0de91f3e375a4e6a027031005e6983b9c9672c60db09b8ab64f7c6e2a04d7",
+    "artifacts/job/apps/JobPledge/artifact.json": "b36512f16e65ddc24c42610c87a29aa4da87f3247501de7016a866962fd12bf2",
+    "artifacts/job/apps/JobPledge/manifest.json": "6d40166db8f89f0e724754677b1702002bd7d0320666b61dde23f942dbecc6c9",
+    "artifacts/job/apps/JobPledge/sil/Pledge.sil": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+    "artifacts/job/artifact.json": "21cf52d4cb0d3e968854b9cfedefdeb96d04b3531a28c03ffcf9cd570ba37d0c",
+    "artifacts/job/manifest.json": "2ba0f2b74f2a6500a2ea4407c7b0c3cf145bb2855f1cb3710785672650dca69f",
+    "artifacts/job/sil/Job.sil": "5708e8ccd65a6321656a6d7971feb635d0b211d7ed7412b21d13b3197a249b2f",
+    "artifacts/reader/apps/AttestedStake/artifact.json": "0ae28fc14a218437584a88232c4a044d032ef01b8795f1b68c8d269b15571592",
+    "artifacts/reader/apps/AttestedStake/manifest.json": "5ae6a1d8c484e935ec27e18bff9c6c7e34c9d333ca5f18931e3e68606459c97b",
+    "artifacts/reader/apps/AttestedStake/sil/Stake.sil": "99b0de91f3e375a4e6a027031005e6983b9c9672c60db09b8ab64f7c6e2a04d7",
+    "artifacts/reader/apps/JobPledge/artifact.json": "b36512f16e65ddc24c42610c87a29aa4da87f3247501de7016a866962fd12bf2",
+    "artifacts/reader/apps/JobPledge/manifest.json": "6d40166db8f89f0e724754677b1702002bd7d0320666b61dde23f942dbecc6c9",
+    "artifacts/reader/apps/JobPledge/sil/Pledge.sil": "99f9470e1b9cf2b87fce2cc8fea81bf12af05eedeceb0d988fa8299b1fee9d2b",
+    "artifacts/reader/apps/OracleFifty/artifact.json": "21cf52d4cb0d3e968854b9cfedefdeb96d04b3531a28c03ffcf9cd570ba37d0c",
+    "artifacts/reader/apps/OracleFifty/manifest.json": "2ba0f2b74f2a6500a2ea4407c7b0c3cf145bb2855f1cb3710785672650dca69f",
+    "artifacts/reader/apps/OracleFifty/sil/Job.sil": "5708e8ccd65a6321656a6d7971feb635d0b211d7ed7412b21d13b3197a249b2f",
+    "artifacts/reader/artifact.json": "2fac45667ced6bff21dfc3ef1fa60913ca32bd34477ec1cd70603ed523acc0dc",
+    "artifacts/reader/manifest.json": "997df992cdfe1543669135bbebf4a60d2a05071a4fb95b66f493f4ed018783c6",
+    "artifacts/reader/sil/Reader.sil": "f1178cfc4a8e49b7ea8c1b538a597730b9add8e9142d1de9f8b853dea57e2228",
+    "contracts/closed_reader.ag": "c6856e5d4f738df9cf700899daaf88569be2d67b03e9999e1a4a1d80e81137ee",
+    "contracts/fifty_consumer.ag": "a43cda45fe3df607890c8d9b9d22b09e59b6b49d4613648a6882c8a2263785f5",
+    "contracts/job_pledge.ag": "10544af5413a0bbc27aeabe92a8ab2cf79536342ef8bba41784222b4476dde62",
+    "contracts/oracle_fifty.ag": "900a7c4f9f495369e89eb6cdb144c3643686e4124b722609487dceb6a768f3d0",
+    "vendor/attested_stake.ag": "e787c0fb3af8f05690feda18554dc33d34a549401173b11b7f6f5f80e92519d5"
+  },
+  "timing_policy": {
+    "query_at": "Requested Unix timestamp preserved as temporal metadata and manifest seconds; no DAA conversion.",
+    "activation_lock_time": 0,
+    "trust": "Worker and protected signer enforce server clock. Blockchain does not attest wall-clock scheduling; other nodes can bypass local policy.",
+    "source_delta": "Remove only require(tx.time >= queryAt) from Job.activate; preserve timestamp-domain metadata check and all other security rules.",
+    "compatibility": "Additive profile; existing Fifty2 contracts and deployed job semantics remain unchanged."
+  },
+  "build_commands": [
+    "argentc build contracts/fifty-v3/contracts/oracle_fifty.ag --app OracleFifty --out contracts/fifty-v3/artifacts/job",
+    "argentc build contracts/fifty-v3/contracts/fifty_consumer.ag --app FiftyConsumer --out contracts/fifty-v3/artifacts/consumer",
+    "argentc build contracts/fifty-v3/contracts/closed_reader.ag --app ClosedReader --out contracts/fifty-v3/artifacts/reader"
+  ],
+  "compiler_executable_sha256": {
+    "argentc": "9ceb5ae7ac69820468a02db23a91616625fd33f8a88dfff39c3885227e90fe18"
+  }
+}

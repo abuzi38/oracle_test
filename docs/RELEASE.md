@@ -1,43 +1,38 @@
-# Oracle Node 4 — 4.1.0-preview.2
+# Build a signed release
 
-This release supports only the pinned `oracle-fifty-atomic/2` job profile and
-StakeV5. V4 stake, Fifty1 and old paid-job execution are removed. Wallet stake
-operations default to V5; new manifests default to profile `/2`. Updating software
-does not migrate or refund existing funds. Existing V5 wallet identity, signature history and reservations remain intact.
+Build from the reviewed source inventory with Rust 1.94.0, Docker Compose,
+`protoc`, and a protected Ed25519 release signing key. Keep the release signing
+key separate from the Oracle wallet key. Build and verify from the project root:
 
-StakeV5 accepts any positive token amount and supports top-ups and partial or
-full withdrawal. Every amount change restarts maturity for the entire remaining
-stake. Each complete 7,000 SOLUNI504E grants one vote. Admission still requires
-at least one tier, stake predating job genesis and strictly more than 864,000
-DAA steps of maturity. Fifty2 computes the weighted lower median, admits at most
-50 distinct nodes and pays exactly 2 KAS atomically for each accepted answer.
-The applicant pledge remains exactly 210 SOLUNI504E.
+```sh
+for service in Indexer Signer Main; do
+  (cd "$service" && cargo +1.94.0 check --locked --offline)
+done
+python3 release/build-release.py \
+  --version 2.0.1 \
+  --output dist \
+  --protoc /path/to/protoc \
+  --signing-key /protected/release-ed25519.pem
+python3 release/verify-release.py \
+  --archive dist/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz \
+  --public-key /trusted/release.pub
+python3 release/audit_release.py \
+  --archive dist/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz
+```
 
-Fifty2 allows the owner or authorized caller to reclaim its complete terminal
-1-KAS anchor with separate fee funding. `--receipt-balance` and
-`--receipt-reclaim TXID:INDEX` expose the authenticated 0.5-KAS receipt carrier,
-including after stake withdrawal. It is refundable value, not a fee or reward.
-Older immutable job contracts cannot gain a missing reclaim entry through an
-update. New builders accept multiple ordinary KAS inputs and up to three token
-inputs; a V5 top-up's existing locked token input counts toward that limit.
+The archive contains three immutable OCI images, the release manager, wallet
+helper, deployment templates, manifest, SHA256 checksums, and a detached
+signature. Build inputs may contain pinned contract source; the release must
+not contain wallet credentials, databases, logs, test wallets, or build caches.
+Publish only after a disposable fresh installation and update test and a
+review of the exact signed archive. Building the archive does not publish it
+or change the live installation.
 
-Closed jobs leave the active scanner set after the reorg window and outstanding
-financial reservations. Indexed compressed history and durable evidence remain
-available for public results and recovery. Confirmed descendants preserve
-recovery of spent ancestors. The worker keeps bounded HTTPS/DNS/SSRF checks,
-randomly freezes one successful representable source value before signing,
-and retains independent input checks and durable isolated-signer journals.
-
-New example worker/signer fee ceilings are 0.5 KAS per transaction. Existing
-explicit limits remain unchanged and require deliberate coordinated updates.
-A locally measured three-cash-input V5 admission used 0.251896 KAS; the ceiling
-is not the amount charged. Wallet keys, encrypted credentials, host key,
-machine-id and complete journals remain required recovery data. Stop writers
-and preserve a consistent backup before updating; do not initialize a new wallet.
-
-See [build and installation](BUILD.md), [upgrade instructions](UPGRADE.md),
-[wallet protection](SIGNER.md), [all rules](../GRENZEN-UND-ABLAEUFE.md) and
-[executed validation](../PRUEFERGEBNIS.md). Native VM, synthetic RPC and isolated
-installer tests do not establish funded public-network confirmation or recovery
-with production credentials. This release preparation does not install software
-on an operator's machine or broadcast transactions.
+This branch contains reviewed production sources. Keep private validation files,
+runtime configuration, credentials, databases, and logs out of public commits.
+Prepare each future source update through the same reviewed public export process.
+The workflow reads the release signing key from the protected
+`RELEASE_SIGNING_KEY_PEM` repository secret, checks that its derived public key
+matches `release/release-public-key.pem`, and publishes the signed archive and
+that public key only on an explicit manual dispatch at a version tag. Operators
+must obtain and pin the trusted public key independently of the archive.

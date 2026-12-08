@@ -1,0 +1,311 @@
+//! Accepted-chain and live-input gates before Oracle signing.
+use crate::indexer::JobRecord;
+use anyhow::{Context, Result, ensure};
+use oracle_node::{
+    chain::{contracts::address, rpc::Rpc},
+    fifty::{self, ChainCell},
+};
+use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc};
+
+const MAX_CURSOR_LAG: usize = 4096;
+const MAX_UTXOS_PER_ADDRESS: usize = 10_000;
+
+#[derive(Debug, Clone)]
+pub struct ChainHealth {
+    pub tip: String,
+    pub lag: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainDelta {
+    pub tip: String,
+    pub lag: usize,
+    pub removed: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChainPage {
+    pub cursor: String,
+    pub tip: String,
+    pub removed: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveJob {
+    pub job: ChainCell,
+    pub pledge: Option<ChainCell>,
+    pub token: Option<ChainCell>,
+}
+
+pub struct ChainVerifier {
+    rpc: Arc<dyn Rpc>,
+}
+
+impl ChainVerifier {
+    pub fn new(rpc: Arc<dyn Rpc>) -> Self {
+        Self { rpc }
+    }
+
+    /// A cursor may lag the tip, but it must remain on the selected chain.
+    pub fn cursor_health(&self, cursor: &str) -> Result<ChainHealth> {
+        let delta = self.selected_chain_delta(cursor)?;
+        ensure!(
+            delta.removed.is_empty(),
+            "Indexer cursor left selected chain"
+        );
+        Ok(ChainHealth {
+            tip: delta.tip,
+            lag: delta.lag,
+        })
+    }
+
+    /// One bounded RPC page for a durable recovery cursor. Callers commit each
+    /// page before asking for the next, so downtime has no total block limit.
+    pub fn selected_chain_page(&self, cursor: &str) -> Result<ChainPage> {
+        ensure!(hex32(cursor), "invalid recovery cursor");
+        let info = self.rpc.call("getInfo", &json!({}))?;
+        let dag = self.rpc.call("getBlockDagInfo", &json!({}))?;
+        ensure!(
+            info["isSynced"] == true
+                && info["isUtxoIndexed"] == true
+                && dag["networkName"] == "kaspa-mainnet",
+            "synchronized indexed Kaspa mainnet node required"
+        );
+        let tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+            .as_str()
+            .context("selected tip missing")?
+            .to_owned();
+        ensure!(hex32(&tip), "invalid selected tip");
+        if cursor == tip {
+            return Ok(ChainPage {
+                cursor: tip.clone(),
+                tip,
+                removed: Default::default(),
+            });
+        }
+        let chain = self.rpc.call(
+            "getVirtualChainFromBlock",
+            &json!({"startHash":cursor,"includeAcceptedTransactionIds":false}),
+        )?;
+        ensure!(
+            serde_json::to_vec(&chain)?.len() <= 8 * 1024 * 1024,
+            "selected chain recovery page exceeds size bound"
+        );
+        let added = chain["addedChainBlockHashes"]
+            .as_array()
+            .context("selected chain page missing")?;
+        ensure!(
+            !added.is_empty() && added.len() <= MAX_CURSOR_LAG,
+            "invalid selected chain recovery page"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for value in added {
+            let hash = value.as_str().context("added block hash missing")?;
+            ensure!(
+                hex32(hash) && seen.insert(hash),
+                "invalid or duplicate added block hash"
+            );
+        }
+        let next = added
+            .last()
+            .and_then(Value::as_str)
+            .context("selected chain page tail missing")?
+            .to_owned();
+        ensure!(next != cursor, "selected chain recovery did not advance");
+        let mut removed = std::collections::BTreeSet::new();
+        let removed_page = chain["removedChainBlockHashes"]
+            .as_array()
+            .context("removed chain page missing")?;
+        ensure!(
+            removed_page.len() <= MAX_CURSOR_LAG,
+            "removed chain page exceeds bound"
+        );
+        for value in removed_page {
+            let hash = value.as_str().context("removed block hash missing")?;
+            ensure!(hex32(hash), "invalid removed block hash");
+            removed.insert(hash.to_owned());
+        }
+        Ok(ChainPage {
+            cursor: next,
+            tip,
+            removed,
+        })
+    }
+
+    /// Resolve every page up to a stable selected tip. The RPC truncates long
+    /// responses without a continuation flag, so the final hash must equal tip.
+    pub fn selected_chain_delta(&self, cursor: &str) -> Result<ChainDelta> {
+        ensure!(hex32(cursor), "invalid Indexer cursor");
+        let info = self.rpc.call("getInfo", &json!({}))?;
+        let dag = self.rpc.call("getBlockDagInfo", &json!({}))?;
+        ensure!(
+            info["isSynced"] == true
+                && info["isUtxoIndexed"] == true
+                && dag["networkName"] == "kaspa-mainnet",
+            "synchronized indexed Kaspa mainnet node required"
+        );
+        let tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+            .as_str()
+            .context("selected tip missing")?
+            .to_owned();
+        ensure!(hex32(&tip), "invalid selected tip");
+        let mut current = cursor.to_owned();
+        let mut removed = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut lag: usize = 0;
+        for _ in 0..MAX_CURSOR_LAG {
+            if current == tip {
+                break;
+            }
+            let chain = self.rpc.call(
+                "getVirtualChainFromBlock",
+                &json!({"startHash":current,"includeAcceptedTransactionIds":false}),
+            )?;
+            let removed_page = chain["removedChainBlockHashes"]
+                .as_array()
+                .context("removed chain path missing")?;
+            for block in removed_page {
+                let hash = block.as_str().context("removed block hash missing")?;
+                ensure!(hex32(hash), "invalid removed block hash");
+                removed.insert(hash.to_owned());
+            }
+            let added = chain["addedChainBlockHashes"]
+                .as_array()
+                .context("added chain path missing")?;
+            ensure!(!added.is_empty(), "selected chain did not advance to tip");
+            for block in added {
+                let hash = block.as_str().context("added block hash missing")?;
+                ensure!(
+                    hex32(hash) && seen.insert(hash.to_owned()),
+                    "invalid or duplicate selected block hash"
+                );
+            }
+            lag = lag
+                .checked_add(added.len())
+                .context("selected branch overflow")?;
+            ensure!(lag <= MAX_CURSOR_LAG, "Indexer cursor is too far behind");
+            current = added
+                .last()
+                .and_then(Value::as_str)
+                .context("selected chain page has no tail")?
+                .to_owned();
+        }
+        ensure!(current == tip, "selected chain scan did not reach tip");
+        let latest = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+            .as_str()
+            .context("selected tip missing after scan")?
+            .to_owned();
+        ensure!(latest == tip, "selected tip changed during chain scan");
+        Ok(ChainDelta { tip, lag, removed })
+    }
+
+    /// Revalidate the authenticated Indexer record against unspent Kaspa cells.
+    pub fn refresh_job(&self, record: &JobRecord) -> Result<LiveJob> {
+        let adapter = fifty::adapter_for_cell(&record.cell)?;
+        let view = adapter.validate_job(&record.cell)?;
+        ensure!(
+            view.phase == record.phase,
+            "Indexer phase differs from covenant"
+        );
+        ensure!(
+            hex::encode(view.manifest_hash) == oracle_node::fifty_manifest::hash(&record.manifest)?,
+            "Indexer manifest differs from covenant"
+        );
+        adapter.validate_job_origin(&record.cell, &record.origin)?;
+        let job = self
+            .live_cell(&record.cell)?
+            .context("job head is no longer live")?;
+        if record.phase == 0 {
+            let pledge = self
+                .live_cell(&record.pledge)?
+                .context("job pledge is no longer live")?;
+            let token = self
+                .live_cell(&record.token)?
+                .context("job token is no longer live")?;
+            Ok(LiveJob {
+                job,
+                pledge: Some(pledge),
+                token: Some(token),
+            })
+        } else {
+            Ok(LiveJob {
+                job,
+                pledge: None,
+                token: None,
+            })
+        }
+    }
+
+    /// Every input to a prepared transaction must still match its exact live UTXO.
+    pub fn validate_inputs(&self, inputs: &[ChainCell]) -> Result<()> {
+        ensure!(!inputs.is_empty(), "prepared transaction has no inputs");
+        let mut seen = HashSet::new();
+        for input in inputs {
+            ensure!(seen.insert(input.outpoint), "duplicate prepared input");
+            ensure!(
+                self.live_cell(input)?.is_some(),
+                "prepared input was spent or changed"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_before_submit(&self, cursor: &str, inputs: &[ChainCell]) -> Result<()> {
+        self.cursor_health(cursor)?;
+        self.validate_inputs(inputs)
+    }
+
+    fn live_cell(&self, expected: &ChainCell) -> Result<Option<ChainCell>> {
+        let addr = address(expected.utxo.script_public_key.script())?;
+        let response = self
+            .rpc
+            .call("getUtxosByAddresses", &json!({"addresses":[addr]}))?;
+        let entries = response["entries"]
+            .as_array()
+            .context("live UTXO list missing")?;
+        ensure!(
+            entries.len() <= MAX_UTXOS_PER_ADDRESS,
+            "live UTXO list exceeds capacity"
+        );
+        let mut found = None;
+        for row in entries {
+            if row["outpoint"]["transactionId"] != expected.outpoint.transaction_id.to_string()
+                || row["outpoint"]["index"] != expected.outpoint.index
+            {
+                continue;
+            }
+            ensure!(found.is_none(), "duplicate live UTXO proof");
+            ensure!(same_utxo(row, expected), "live UTXO identity changed");
+            found = Some(expected.clone());
+        }
+        Ok(found)
+    }
+}
+
+fn same_utxo(row: &Value, expected: &ChainCell) -> bool {
+    let utxo = &row["utxoEntry"];
+    let cid = expected.utxo.covenant_id.map(|id| id.to_string());
+    utxo["amount"]
+        .as_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| utxo["amount"].as_u64())
+        == Some(expected.utxo.amount)
+        && utxo["scriptPublicKey"]["version"] == 0
+        && utxo["scriptPublicKey"]["scriptPublicKey"]
+            == hex::encode(expected.utxo.script_public_key.script())
+        && utxo["blockDaaScore"]
+            .as_str()
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| utxo["blockDaaScore"].as_u64())
+            == Some(expected.utxo.block_daa_score)
+        && utxo["isCoinbase"] == false
+        && match cid {
+            Some(id) => utxo["covenantId"] == id,
+            None => utxo["covenantId"].is_null(),
+        }
+}
+
+fn hex32(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}

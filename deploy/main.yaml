@@ -1,0 +1,21 @@
+name: oracle-main
+services:
+  main:
+    image: ${ORAKEL_MAIN_IMAGE:?}
+    network_mode: host
+    user: "10001:10003"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    volumes:
+      - ${ORAKEL_INDEXER_DATA:?}:/indexer:ro
+      - ${ORAKEL_MAIN_DATA:?}:/data
+      - ${ORAKEL_MAIN_CONFIG:?}:/etc/oracle-main/config.json:ro
+      - /run/oracle-wallet:/run/oracle-wallet
+    restart: "no"
+    stop_grace_period: 60s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}

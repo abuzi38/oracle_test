@@ -1,0 +1,19 @@
+name: oracle-job-indexer
+services:
+  indexer:
+    image: ${ORAKEL_INDEXER_IMAGE:?}
+    network_mode: host
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    volumes:
+      - ${ORAKEL_INDEXER_DATA:?}:/data
+      - ${ORAKEL_INDEXER_CONFIG:?}:/etc/oracle-job-indexer/config.json:ro
+    restart: "no"
+    stop_grace_period: 60s
+    logging:
+      driver: local
+      options: {max-size: "10m", max-file: "3"}

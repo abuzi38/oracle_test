@@ -1,0 +1,8 @@
+# Only the compiled observer and its container files enter the build context.
+**
+!target/
+!target/release/
+!target/release/oracle-job-indexer
+!docker/
+!docker/Dockerfile
+!docker/config.json
