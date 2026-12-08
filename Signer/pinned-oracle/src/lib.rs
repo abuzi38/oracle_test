@@ -4,11 +4,11 @@ pub mod delivery;
 pub mod jobs;
 pub mod kaspa;
 pub mod operations;
+pub mod signer_bridge;
 pub mod sources;
 pub mod storage;
 pub mod transactions;
 pub mod wallet;
-pub mod signer_bridge;
 
 // Keep existing library paths stable while implementations acquire domain ownership.
 pub use jobs::{daemon, fifty_manifest, governance, protocol};

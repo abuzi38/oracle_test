@@ -37,7 +37,6 @@ impl Store {
         })
     }
 
-
     pub(crate) fn begin_fifty_submission_changed(
         &self,
         job: &str,

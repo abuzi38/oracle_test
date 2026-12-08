@@ -33,7 +33,10 @@ impl LaneLimits {
             (1..=8).contains(&self.api),
             "API concurrency exceeds HTTP capacity"
         );
-        ensure!((1..=32).contains(&self.rpc), "invalid RPC concurrency");
+        ensure!(
+            (2..=32).contains(&self.rpc),
+            "RPC concurrency must reserve a live-job slot"
+        );
         ensure!(
             (1..=16).contains(&self.signer),
             "Signer concurrency exceeds connection capacity"
@@ -149,6 +152,8 @@ mod lane_tests {
         assert!(lanes.validate().is_err());
         lanes.signer = 16;
         lanes.rpc = 0;
+        assert!(lanes.validate().is_err());
+        lanes.rpc = 1;
         assert!(lanes.validate().is_err());
     }
 }

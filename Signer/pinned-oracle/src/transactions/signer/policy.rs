@@ -2,8 +2,6 @@ use crate::{chain::Chain, config::uint, wallet::operator};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
-
-
 pub(super) fn authorize(uid: u32, worker: u32, operation: &str) -> Result<()> {
     let automatic = matches!(
         operation,

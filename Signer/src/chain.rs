@@ -223,3 +223,61 @@ fn hashes(value: &Value) -> Result<Vec<String>, ChainError> {
 fn technical(error: impl fmt::Display) -> ChainError {
     ChainError::Technical(error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Result, bail};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RemovedAnchorRpc {
+        scans: AtomicUsize,
+        submits: AtomicUsize,
+    }
+
+    impl Rpc for RemovedAnchorRpc {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let old = "aa".repeat(32);
+            let replacement = "bb".repeat(32);
+            let txid = "cc".repeat(32);
+            match method {
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash": old})),
+                "submitTransaction" => {
+                    assert_eq!(request["allowOrphan"], false);
+                    self.submits.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"transactionId": txid}))
+                }
+                "getVirtualChainFromBlock" => {
+                    assert_eq!(request["startHash"], old);
+                    assert_eq!(request["includeAcceptedTransactionIds"], true);
+                    let scan = self.scans.fetch_add(1, Ordering::SeqCst);
+                    if scan == 0 {
+                        Ok(
+                            json!({"removedChainBlockHashes":[old],"addedChainBlockHashes":[],"acceptedTransactionIds":[]}),
+                        )
+                    } else {
+                        Ok(
+                            json!({"removedChainBlockHashes":[old],"addedChainBlockHashes":[replacement],"acceptedTransactionIds":[{"acceptingBlockHash":replacement,"acceptedTransactionIds":[txid]}]}),
+                        )
+                    }
+                }
+                _ => bail!("unexpected RPC method: {method}"),
+            }
+        }
+    }
+
+    #[test]
+    fn removed_submit_anchor_with_empty_page_still_observes_replacement_once() {
+        let rpc = Arc::new(RemovedAnchorRpc {
+            scans: AtomicUsize::new(0),
+            submits: AtomicUsize::new(0),
+        });
+        let result = Chain::new(rpc.clone())
+            .submit_and_observe(&json!({}), &"cc".repeat(32), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(result.accepting_block, "bb".repeat(32));
+        assert_eq!(result.txid, "cc".repeat(32));
+        assert_eq!(rpc.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(rpc.scans.load(Ordering::SeqCst), 3);
+    }
+}

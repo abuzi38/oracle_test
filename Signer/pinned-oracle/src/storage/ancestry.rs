@@ -2,7 +2,6 @@
 use super::*;
 use kaspa_consensus_core::tx::Transaction;
 
-
 pub(super) fn native_intent(payload: &Value, id: &str) -> Result<Transaction> {
     ensure!(
         payload["txid"] == id,

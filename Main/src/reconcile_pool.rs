@@ -46,9 +46,12 @@ pub struct ReconcilePool {
 }
 
 impl ReconcilePool {
-    pub fn new(rpc: Arc<dyn Rpc>, workers: usize, capacity: usize) -> Result<Self> {
+    /// Proof workers stay below the shared RPC limit so live job work retains a permit.
+    pub fn new(rpc: Arc<dyn Rpc>, rpc_limit: usize, capacity: usize) -> Result<Self> {
+        ensure!((2..=32).contains(&rpc_limit), "invalid shared RPC capacity");
+        let workers = (rpc_limit - 1).min(16);
         ensure!(
-            workers > 0 && workers <= 16 && capacity >= workers && capacity <= 4096,
+            capacity >= workers && capacity <= 4096,
             "invalid reconciliation capacity"
         );
         let (sender, receiver) = mpsc::sync_channel::<ReconcileRequest>(capacity);
@@ -143,9 +146,10 @@ impl ReconcilePool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc_limit::LimitedRpc;
     use serde_json::{Value, json};
     use std::{
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::{Duration, Instant},
     };
     struct Fast {
@@ -200,5 +204,61 @@ mod tests {
         }
         assert_eq!(received, 300);
         assert!(rpc.peak.load(Ordering::SeqCst) <= 4);
+    }
+
+    struct HeldProof {
+        active: AtomicUsize,
+        release: AtomicBool,
+    }
+
+    impl Rpc for HeldProof {
+        fn call(&self, method: &str, _: &Value) -> Result<Value> {
+            match method {
+                "getVirtualChainFromBlock" => {
+                    self.active.fetch_add(1, Ordering::SeqCst);
+                    while !self.release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
+                }
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":"aa".repeat(32)})),
+                _ => anyhow::bail!("unexpected RPC method: {method}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_proofs_leave_rpc_capacity_for_new_jobs() {
+        let held = Arc::new(HeldProof {
+            active: AtomicUsize::new(0),
+            release: AtomicBool::new(false),
+        });
+        let shared: Arc<dyn Rpc> = Arc::new(LimitedRpc::new(held.clone(), 4).unwrap());
+        let mut pool = ReconcilePool::new(Arc::clone(&shared), 4, 16).unwrap();
+        for i in 0..4 {
+            assert!(pool.submit(ReconcileRequest::Confirmed {
+                txid: format!("{i:064x}"),
+                block: "bb".repeat(32),
+                generation: 1,
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while held.active.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(held.active.load(Ordering::SeqCst) >= 3);
+        // The fourth proof can enter only if the proof pool consumes every shared permit.
+        let fourth_deadline = Instant::now() + Duration::from_millis(100);
+        while held.active.load(Ordering::SeqCst) < 4 && Instant::now() < fourth_deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let coordinator = std::thread::spawn(move || {
+            let _ = sender.send(shared.call("getSelectedTipHash", &json!({})));
+        });
+        let live_result = receiver.recv_timeout(Duration::from_millis(100));
+        held.release.store(true, Ordering::SeqCst);
+        coordinator.join().unwrap();
+        assert!(live_result.is_ok(), "proof scans blocked the live RPC path");
     }
 }

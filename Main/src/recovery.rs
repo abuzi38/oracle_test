@@ -165,15 +165,6 @@ fn scan_with_budget(
                 !removed.iter().any(|hash| hash == required_cursor),
                 "acceptance cursor was removed"
             );
-            if let Some(sampled_tip_at) = added.iter().position(|hash| hash == &tip) {
-                ensure!(
-                    added
-                        .iter()
-                        .position(|hash| hash == required_cursor)
-                        .is_some_and(|cursor_at| cursor_at <= sampled_tip_at),
-                    "acceptance cursor not on sampled selected chain"
-                );
-            }
         }
         if removed.iter().any(|block| found.as_ref() == Some(block)) {
             found = None;
@@ -412,6 +403,69 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(proof.accepting_block, cursor);
+    }
+
+    struct CursorPastSampledTip {
+        tip_reads: AtomicUsize,
+    }
+
+    impl Rpc for CursorPastSampledTip {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let anchor = "aa".repeat(32);
+            let accepting = "bb".repeat(32);
+            let cursor = "cc".repeat(32);
+            match method {
+                "getSelectedTipHash" => {
+                    let tip = if self.tip_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        accepting
+                    } else {
+                        cursor
+                    };
+                    Ok(json!({"selectedTipHash":tip}))
+                }
+                "getVirtualChainFromBlock"
+                    if request["startHash"] == anchor
+                        && request["includeAcceptedTransactionIds"] == true =>
+                {
+                    Ok(json!({
+                        "addedChainBlockHashes":[accepting.clone(),cursor.clone()],
+                        "removedChainBlockHashes":[],
+                        "acceptedTransactionIds":[
+                            {"acceptingBlockHash":accepting,"acceptedTransactionIds":["ee".repeat(32)]},
+                            {"acceptingBlockHash":cursor,"acceptedTransactionIds":[]}
+                        ]
+                    }))
+                }
+                "getVirtualChainFromBlock"
+                    if request["startHash"] == cursor
+                        && request["includeAcceptedTransactionIds"] == false =>
+                {
+                    Ok(json!({"addedChainBlockHashes":[],"removedChainBlockHashes":[]}))
+                }
+                "getBlock" if request["hash"] == accepting => {
+                    Ok(json!({"block":{"header":{"daaScore":"42"}}}))
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_proof_accepts_same_block_when_tip_moves_past_cursor() {
+        let rpc = CursorPastSampledTip {
+            tip_reads: AtomicUsize::new(0),
+        };
+        let proof = find_accepted_through_cursor(
+            &rpc,
+            &"aa".repeat(32),
+            &"ee".repeat(32),
+            &"cc".repeat(32),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(proof.accepting_block, "bb".repeat(32));
+        assert_eq!(proof.acceptance_daa_score, 42);
+        assert_eq!(rpc.tip_reads.load(Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -109,11 +109,16 @@ impl ChainVerifier {
                 "invalid or duplicate added block hash"
             );
         }
-        let next = added
-            .last()
-            .and_then(Value::as_str)
-            .context("selected chain page tail missing")?
-            .to_owned();
+        let reached_sampled_tip = seen.contains(tip.as_str());
+        let next = if reached_sampled_tip {
+            tip.clone()
+        } else {
+            added
+                .last()
+                .and_then(Value::as_str)
+                .context("selected chain page tail missing")?
+                .to_owned()
+        };
         ensure!(next != cursor, "selected chain recovery did not advance");
         let mut removed = std::collections::BTreeSet::new();
         let removed_page = chain["removedChainBlockHashes"]
@@ -128,7 +133,6 @@ impl ChainVerifier {
             ensure!(hex32(hash), "invalid removed block hash");
             removed.insert(hash.to_owned());
         }
-        let reached_sampled_tip = seen.contains(tip.as_str());
         Ok(ChainPage {
             reached_sampled_tip,
             cursor: next,
@@ -331,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_page_recognizes_sampled_tip_when_chain_advances() {
+    fn recovery_page_stops_at_sampled_tip_when_chain_advances() {
         let rpc = Arc::new(TipAdvancesDuringPage {
             tip_reads: AtomicUsize::new(0),
         });
@@ -339,7 +343,7 @@ mod tests {
             .selected_chain_page(&"aa".repeat(32))
             .unwrap();
         assert_eq!(page.tip, "bb".repeat(32));
-        assert_eq!(page.cursor, "cc".repeat(32));
+        assert_eq!(page.cursor, "bb".repeat(32));
         assert!(page.reached_sampled_tip);
     }
 

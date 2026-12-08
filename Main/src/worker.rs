@@ -95,8 +95,8 @@ impl Worker {
         let rpc: Arc<dyn Rpc> = Arc::new(LimitedRpc::new(rpc, config.lanes.rpc)?);
         let indexer = IndexerReader::open(&config.indexer_db)?;
         let store = Store::open(&config.journal_db)?;
-        let proof_workers = config.lanes.rpc.min(16);
-        let proofs = ReconcilePool::new(Arc::clone(&rpc), proof_workers, proof_workers * 4)?;
+        let proof_workers = (config.lanes.rpc - 1).min(16);
+        let proofs = ReconcilePool::new(Arc::clone(&rpc), config.lanes.rpc, proof_workers * 4)?;
         let api_limit = config.lanes.api;
         let rpc_limit = config.lanes.rpc;
         let signer_limit = config.lanes.signer;
