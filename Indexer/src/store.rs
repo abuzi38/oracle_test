@@ -89,6 +89,7 @@ impl Store {
             }
             Some(_) => anyhow::bail!("unsupported indexer database schema"),
         }
+        db.execute("INSERT OR IGNORE INTO meta VALUES('jobs_revision','0')", [])?;
         Ok(Self { db })
     }
 
@@ -124,6 +125,15 @@ impl Store {
                 r.get(0)
             })
             .optional()?)
+    }
+
+    pub fn jobs_revision(&self) -> Result<u64> {
+        let value: String = self.db.query_row(
+            "SELECT value FROM meta WHERE key='jobs_revision'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(value.parse()?)
     }
 
     /// Capture the current selected tip once. Historical jobs are never imported.
@@ -185,6 +195,7 @@ impl Store {
             "INSERT INTO anchors(hash,parent) VALUES(?,?)",
             params![anchor, parent],
         )?;
+        let mut original = std::collections::BTreeMap::new();
         for update in updates {
             let id = match update {
                 JobUpdate::Upsert { id, .. } | JobUpdate::Remove { id } => id,
@@ -195,6 +206,7 @@ impl Store {
                     Ok((row.get(0)?, row.get(1)?))
                 })
                 .optional()?;
+            original.entry(id.clone()).or_insert_with(|| prior.clone());
             tx.execute(
                 "INSERT OR IGNORE INTO undo(anchor,id,prior_phase,prior_value) VALUES(?,?,?,?)",
                 params![
@@ -226,6 +238,18 @@ impl Store {
                     tx.execute("DELETE FROM jobs WHERE id=?", [id])?;
                 }
             }
+        }
+        let mut changed = false;
+        for (id, prior) in original {
+            let current: Option<(i64, String)> = tx
+                .query_row("SELECT phase,value FROM jobs WHERE id=?", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            changed |= current != prior;
+        }
+        if changed {
+            bump_revision(&tx)?;
         }
         tx.execute("UPDATE meta SET value=? WHERE key='cursor'", [anchor])?;
         tx.execute(
@@ -297,6 +321,7 @@ impl Store {
             }
         }
         ensure!(cursor == ancestor, "reorg ancestor does not match journal");
+        let mut original = std::collections::BTreeMap::new();
         for hash in removed {
             if removed_baseline && *hash == baseline {
                 continue;
@@ -314,6 +339,14 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
             for (id, phase, value) in rows {
+                if !original.contains_key(&id) {
+                    let current: Option<(i64, String)> = tx
+                        .query_row("SELECT phase,value FROM jobs WHERE id=?", [&id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .optional()?;
+                    original.insert(id.clone(), current);
+                }
                 match (phase, value) {
                     (Some(phase), Some(value)) => {
                         tx.execute("INSERT INTO jobs(id,phase,value) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET phase=excluded.phase,value=excluded.value",
@@ -327,6 +360,18 @@ impl Store {
             }
             tx.execute("DELETE FROM anchors WHERE hash=?", [hash])?;
         }
+        let mut changed = false;
+        for (id, prior) in original {
+            let current: Option<(i64, String)> = tx
+                .query_row("SELECT phase,value FROM jobs WHERE id=?", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            changed |= current != prior;
+        }
+        if changed {
+            bump_revision(&tx)?;
+        }
         tx.execute("UPDATE meta SET value=? WHERE key='cursor'", [ancestor])?;
         if removed_baseline {
             tx.execute(
@@ -337,4 +382,21 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn bump_revision(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let value: String = tx.query_row(
+        "SELECT value FROM meta WHERE key='jobs_revision'",
+        [],
+        |r| r.get(0),
+    )?;
+    let next = value
+        .parse::<u64>()?
+        .checked_add(1)
+        .context("jobs revision overflow")?;
+    tx.execute(
+        "UPDATE meta SET value=? WHERE key='jobs_revision'",
+        [next.to_string()],
+    )?;
+    Ok(())
 }

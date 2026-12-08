@@ -24,18 +24,29 @@ pub fn run(config: Config) -> Result<()> {
     let rpc = rpc::shared(&config.rpc_address)?;
     let mut worker = Worker::new(config.clone(), rpc)?;
     while !stop.load(Ordering::SeqCst) {
-        match worker.step() {
-            Ok(Progress::Idle) => {}
-            Ok(progress) => eprintln!(
-                "{}",
-                json!({"event":"oracle_main_progress","progress":format!("{progress:?}")})
-            ),
-            Err(error) => eprintln!(
-                "{}",
-                json!({"event":"oracle_main_error","error":error.to_string()})
-            ),
+        let made_progress = match worker.step() {
+            Ok(Progress::Idle | Progress::Unresolved(_)) => false,
+            Ok(progress) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_progress","progress":format!("{progress:?}")})
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_error","error":error.to_string()})
+                );
+                false
+            }
+        };
+        if !made_progress {
+            wait_or_stop(
+                &stop,
+                Duration::from_millis(config.poll_interval_ms.min(250)),
+            );
         }
-        wait_or_stop(&stop, Duration::from_millis(config.poll_interval_ms));
     }
     worker.cancel();
     Ok(())

@@ -1,8 +1,13 @@
+pub mod acceptance;
 pub mod chain;
 pub mod config;
 pub mod indexer;
+pub mod preparation;
+pub mod reconcile_pool;
 pub mod recovery;
+pub mod rpc_limit;
 pub mod runtime;
+pub mod scheduler;
 pub mod signer_ipc;
 pub mod sources;
 pub mod stake;

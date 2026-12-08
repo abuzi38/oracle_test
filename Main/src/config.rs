@@ -8,6 +8,45 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LaneLimits {
+    pub api: usize,
+    pub rpc: usize,
+    pub signer: usize,
+    pub ready: usize,
+}
+
+impl Default for LaneLimits {
+    fn default() -> Self {
+        Self {
+            api: 8,
+            rpc: 4,
+            signer: 8,
+            ready: 512,
+        }
+    }
+}
+
+impl LaneLimits {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=8).contains(&self.api),
+            "API concurrency exceeds HTTP capacity"
+        );
+        ensure!((1..=32).contains(&self.rpc), "invalid RPC concurrency");
+        ensure!(
+            (1..=16).contains(&self.signer),
+            "Signer concurrency exceeds connection capacity"
+        );
+        ensure!(
+            (1..=100_000).contains(&self.ready),
+            "invalid ready queue capacity"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub indexer_db: PathBuf,
@@ -20,6 +59,8 @@ pub struct Config {
     pub source_credentials_path: Option<PathBuf>,
     pub max_fee_sompi: u64,
     pub poll_interval_ms: u64,
+    #[serde(default)]
+    pub lanes: LaneLimits,
 }
 
 impl Config {
@@ -29,6 +70,7 @@ impl Config {
 
     pub fn from_value(value: Value) -> Result<Self> {
         let config: Self = serde_json::from_value(value)?;
+        config.lanes.validate()?;
         for path in [
             &config.indexer_db,
             &config.journal_db,
@@ -90,4 +132,23 @@ impl Config {
 
 fn hex32(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    #[test]
+    fn lane_caps_cannot_exceed_transport_limits() {
+        let mut lanes = LaneLimits::default();
+        assert!(lanes.validate().is_ok());
+        lanes.api = 9;
+        assert!(lanes.validate().is_err());
+        lanes.api = 8;
+        lanes.signer = 17;
+        assert!(lanes.validate().is_err());
+        lanes.signer = 16;
+        lanes.rpc = 0;
+        assert!(lanes.validate().is_err());
+    }
 }

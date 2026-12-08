@@ -10,6 +10,7 @@ use std::{
 };
 
 const MAX_ANCHORS: usize = 32;
+const BLOCK_FETCH_CONCURRENCY: usize = 4;
 const MAX_REMOVED: usize = 256;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MERGE_BLOCKS: usize = 4096;
@@ -159,8 +160,36 @@ impl Source {
             anchors: vec![],
         };
         let mut batch_bytes = 0;
-        for id in added.iter().take(MAX_ANCHORS) {
-            let body = self.block(id, true)?;
+        let mut body_cache = BTreeMap::<String, Value>::new();
+        let mut prefetched = BTreeMap::new();
+        for (position, id) in added.iter().take(MAX_ANCHORS).enumerate() {
+            if prefetched.is_empty() {
+                // Bound concurrent RPCs and retain individual errors until their
+                // anchor is actually needed by the byte-limited batch.
+                let chunk = added
+                    .iter()
+                    .take(MAX_ANCHORS)
+                    .skip(position)
+                    .take(BLOCK_FETCH_CONCURRENCY);
+                let source: &Source = self;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .map(|hash| (hash.clone(), scope.spawn(move || source.block(hash, true))))
+                        .collect();
+                    for (hash, handle) in handles {
+                        let result = handle.join().unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!("block fetch worker panicked"))
+                        });
+                        prefetched.insert(hash, result);
+                    }
+                });
+            }
+            let body = prefetched
+                .remove(id)
+                .context("prefetched anchor missing")??;
+            if body_cache.len() < MAX_ANCHORS {
+                body_cache.insert(id.clone(), body.clone());
+            }
             let actual_parent = hash(&body["verboseData"]["selectedParentHash"])?;
             ensure!(
                 actual_parent == parent,
@@ -183,12 +212,16 @@ impl Source {
                 let mut seen = BTreeSet::new();
                 for related_id in related {
                     if related_id != *id && seen.insert(related_id.clone()) {
-                        inspect(
-                            &self.block(&related_id, true)?,
-                            &wanted,
-                            &mut found,
-                            &mut bytes,
-                        )?;
+                        let related_body = if let Some(body) = body_cache.get(&related_id) {
+                            body.clone()
+                        } else {
+                            let body = self.block(&related_id, true)?;
+                            if body_cache.len() < MAX_ANCHORS {
+                                body_cache.insert(related_id.clone(), body.clone());
+                            }
+                            body
+                        };
+                        inspect(&related_body, &wanted, &mut found, &mut bytes)?;
                         if found.len() == ids.len() {
                             break;
                         }
@@ -238,7 +271,7 @@ impl Source {
             !batch.more || !batch.anchors.is_empty(),
             "first acceptance group exceeds batch capacity; cursor retained"
         );
-        if !batch.removed.is_empty() {
+        {
             let fresh = self.rpc.call(
                 "getVirtualChainFromBlock",
                 &json!({"startHash":cursor,"includeAcceptedTransactionIds":false}),

@@ -1,214 +1,33 @@
 //! Contract-specific checks used before recording an admission as earned.
 use crate::{
+    acceptance::verify_signer_acceptance,
     chain::ChainVerifier,
     config::Config,
-    indexer::IndexerReader,
-    recovery::{ChainAcceptance, accepting_block_orphaned, find_accepted_through_cursor},
+    indexer::{IndexerReader, ProjectionVersion},
+    preparation::{self, PreparedWork},
+    reconcile_pool::{ReconcilePool, ReconcileRequest, ReconcileResult},
+    recovery::ChainAcceptance,
+    rpc_limit::LimitedRpc,
+    scheduler::{JobKey, Lane, Registry},
     signer_ipc::{SignerClient, SignerResponse},
     sources,
-    stake::{discover_receipt, discover_stake, prepared_inputs, select_funding},
-    store::{AcceptedProof, ConfirmedIntent, PreparedIntent, Store},
+    store::{AcceptedProof, PreparedIntent, Store},
 };
 use anyhow::Context;
 use anyhow::{Result, ensure};
-use argent_runtime::ArtifactValue;
 use oracle_node::fifty::REWARD;
 use oracle_node::{
     chain::rpc::Rpc,
-    fifty::{self, ActivationRequest, AdmissionRequest, ReceiptRequest},
+    fifty,
     http::{Cancellation, HttpWorker},
 };
 use serde_json::Value;
 use serde_json::json;
 use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, TryRecvError},
-    },
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-const PENDING_SCAN_INTERVAL: Duration = Duration::from_secs(30);
-
-struct PendingScanResult {
-    txid: String,
-    anchor: String,
-    generation: u64,
-    proof: Result<Option<ChainAcceptance>>,
-}
-
-struct ScanInFlight {
-    txid: String,
-    anchor: String,
-    generation: u64,
-    receiver: Receiver<PendingScanResult>,
-}
-
-/// One read-only acceptance lookup at a time; the financial journal stays on the main thread.
-struct PendingScanner {
-    active: Option<ScanInFlight>,
-    next_scan_at: Option<Instant>,
-}
-
-struct ConfirmedScanResult {
-    txid: String,
-    block: String,
-    orphaned: Result<bool>,
-}
-
-struct ConfirmedScanInFlight {
-    txid: String,
-    block: String,
-    receiver: Receiver<ConfirmedScanResult>,
-}
-
-struct ConfirmedScanner {
-    queue: VecDeque<(String, String)>,
-    active: Option<ConfirmedScanInFlight>,
-    next_scan_at: Option<Instant>,
-}
-
-impl ConfirmedScanner {
-    fn new() -> Self {
-        Self {
-            queue: VecDeque::new(),
-            active: None,
-            next_scan_at: None,
-        }
-    }
-
-    fn start(&mut self, rpc: Arc<dyn Rpc>, now: Instant) -> Result<bool> {
-        if self.active.is_some() || self.next_scan_at.is_some_and(|deadline| now < deadline) {
-            return Ok(false);
-        }
-        let Some((txid, block)) = self.queue.pop_front() else {
-            return Ok(false);
-        };
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let scan_txid = txid.clone();
-        let scan_block = block.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name("oracle-confirmed-scan".into())
-            .spawn(move || {
-                let orphaned = accepting_block_orphaned(rpc.as_ref(), &scan_block);
-                let _ = sender.send(ConfirmedScanResult {
-                    txid: scan_txid,
-                    block: scan_block,
-                    orphaned,
-                });
-            })
-        {
-            self.queue.push_front((txid, block));
-            return Err(error.into());
-        }
-        self.active = Some(ConfirmedScanInFlight {
-            txid,
-            block,
-            receiver,
-        });
-        Ok(true)
-    }
-
-    fn poll(&mut self) -> Option<ConfirmedScanResult> {
-        let active = self.active.as_ref()?;
-        match active.receiver.try_recv() {
-            Ok(result) => {
-                self.active = None;
-                self.next_scan_at = Some(Instant::now() + PENDING_SCAN_INTERVAL);
-                Some(result)
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                let active = self.active.take()?;
-                self.next_scan_at = Some(Instant::now() + PENDING_SCAN_INTERVAL);
-                Some(ConfirmedScanResult {
-                    txid: active.txid,
-                    block: active.block,
-                    orphaned: Err(anyhow::anyhow!(
-                        "background orphan scan ended without a result"
-                    )),
-                })
-            }
-        }
-    }
-}
-
-fn confirmed_compaction_ready(scanner: &ConfirmedScanner) -> bool {
-    scanner.queue.is_empty() && scanner.active.is_none()
-}
-
-fn pending_result_current(result: &PendingScanResult, generation: u64) -> bool {
-    result.generation == generation
-}
-
-impl PendingScanner {
-    fn new() -> Self {
-        Self {
-            active: None,
-            next_scan_at: None,
-        }
-    }
-
-    fn start(
-        &mut self,
-        rpc: Arc<dyn Rpc>,
-        txid: String,
-        anchor: String,
-        cursor: String,
-        now: Instant,
-        generation: u64,
-    ) -> Result<bool> {
-        if self.active.is_some() || self.next_scan_at.is_some_and(|deadline| now < deadline) {
-            return Ok(false);
-        }
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let scan_txid = txid.clone();
-        let scan_anchor = anchor.clone();
-        std::thread::Builder::new()
-            .name("oracle-pending-scan".into())
-            .spawn(move || {
-                let proof =
-                    find_accepted_through_cursor(rpc.as_ref(), &scan_anchor, &scan_txid, &cursor);
-                let _ = sender.send(PendingScanResult {
-                    txid: scan_txid,
-                    anchor: scan_anchor,
-                    generation,
-                    proof,
-                });
-            })?;
-        self.active = Some(ScanInFlight {
-            txid,
-            anchor,
-            generation,
-            receiver,
-        });
-        self.next_scan_at = Some(now + PENDING_SCAN_INTERVAL);
-        Ok(true)
-    }
-
-    fn poll(&mut self) -> Option<PendingScanResult> {
-        let active = self.active.as_ref()?;
-        match active.receiver.try_recv() {
-            Ok(result) => {
-                self.active = None;
-                Some(result)
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                let active = self.active.take()?;
-                Some(PendingScanResult {
-                    txid: active.txid,
-                    anchor: active.anchor,
-                    generation: active.generation,
-                    proof: Err(anyhow::anyhow!(
-                        "background acceptance scan ended without a result"
-                    )),
-                })
-            }
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Progress {
@@ -220,32 +39,68 @@ pub enum Progress {
     Unresolved(String),
 }
 
+struct CollectionResult {
+    key: JobKey,
+    manifest: Value,
+    observation: Result<sources::Observation>,
+}
+
+struct PreparationResult {
+    key: JobKey,
+    phase: u8,
+    manifest_hash: String,
+    work: Result<Option<PreparedWork>>,
+}
+
 pub struct Worker {
     config: Config,
     indexer: IndexerReader,
     store: Store,
     rpc: Arc<dyn Rpc>,
     chain: ChainVerifier,
-    signer: SignerClient,
     http: HttpWorker,
+    collections: Lane<CollectionResult>,
+    preparations: Lane<PreparationResult>,
+    submissions: Lane<Result<(ChainAcceptance, u64)>>,
+    completed_submissions: VecDeque<(String, Result<(ChainAcceptance, u64)>)>,
+    completed_collections: VecDeque<(String, CollectionResult)>,
+    completed_preparations: VecDeque<(String, PreparationResult)>,
+    registry: Registry,
+    scan_after: Option<String>,
+    scan_version: Option<ProjectionVersion>,
+    retention_version: Option<ProjectionVersion>,
+    next_retention_at: Instant,
+    deferred: BTreeMap<String, Instant>,
+    stake_preparing: Option<String>,
     cancel: Cancellation,
-    pending_scanner: PendingScanner,
-    confirmed_scanner: ConfirmedScanner,
-    last_scanned_txid: Option<String>,
+    proofs: ReconcilePool,
+    pending_inflight: BTreeSet<String>,
+    confirmed_inflight: BTreeSet<String>,
+    confirmed_retry: BTreeSet<String>,
+    confirmed_retry_overflow: bool,
+    confirmed_audit_anchored: BTreeSet<String>,
+    confirmed_audit_safe: BTreeSet<String>,
+    confirmed_unanchored: BTreeSet<String>,
+    unanchored_cursor: Option<String>,
+    pending_cursor: Option<String>,
+    confirmed_cursor: Option<String>,
+    confirmed_pass_done: bool,
+    next_prune_at: Instant,
+    next_confirmed: bool,
     reorg_generation: u64,
 }
 
 impl Worker {
     pub fn new(config: Config, rpc: Arc<dyn Rpc>) -> Result<Self> {
+        let rpc: Arc<dyn Rpc> = Arc::new(LimitedRpc::new(rpc, config.lanes.rpc)?);
         let indexer = IndexerReader::open(&config.indexer_db)?;
         let store = Store::open(&config.journal_db)?;
-        let mut confirmed_scanner = ConfirmedScanner::new();
-        confirmed_scanner.queue.extend(
-            store
-                .confirmed()?
-                .into_iter()
-                .map(|confirmed| (confirmed.intent.txid, confirmed.proof.accepting_block)),
-        );
+        let proof_workers = config.lanes.rpc.min(16);
+        let proofs = ReconcilePool::new(Arc::clone(&rpc), proof_workers, proof_workers * 4)?;
+        let api_limit = config.lanes.api;
+        let rpc_limit = config.lanes.rpc;
+        let signer_limit = config.lanes.signer;
+        let ready_limit = config.lanes.ready;
         let chain = ChainVerifier::new(Arc::clone(&rpc));
         let signer = SignerClient::new(
             config.signer_socket.clone(),
@@ -270,12 +125,35 @@ impl Worker {
             store,
             rpc,
             chain,
-            signer,
             http,
+            collections: Lane::new(api_limit),
+            preparations: Lane::new(rpc_limit),
+            submissions: Lane::new(signer_limit),
+            completed_submissions: VecDeque::new(),
+            completed_collections: VecDeque::new(),
+            completed_preparations: VecDeque::new(),
+            registry: Registry::new(ready_limit),
+            scan_after: None,
+            scan_version: None,
+            retention_version: None,
+            next_retention_at: Instant::now(),
+            deferred: BTreeMap::new(),
+            stake_preparing: None,
             cancel: Cancellation::default(),
-            pending_scanner: PendingScanner::new(),
-            confirmed_scanner,
-            last_scanned_txid: None,
+            proofs,
+            pending_inflight: BTreeSet::new(),
+            confirmed_inflight: BTreeSet::new(),
+            confirmed_retry: BTreeSet::new(),
+            confirmed_retry_overflow: false,
+            confirmed_audit_anchored: BTreeSet::new(),
+            confirmed_audit_safe: BTreeSet::new(),
+            confirmed_unanchored: BTreeSet::new(),
+            unanchored_cursor: None,
+            pending_cursor: None,
+            confirmed_cursor: None,
+            confirmed_pass_done: false,
+            next_prune_at: Instant::now(),
+            next_confirmed: false,
             reorg_generation: 0,
         })
     }
@@ -302,6 +180,7 @@ impl Worker {
                 if page.cursor != cursor {
                     self.store.apply_reorg(&page.removed, &page.cursor)?;
                     if !page.removed.is_empty() {
+                        self.confirmed_audit_safe.clear();
                         self.reorg_generation = self
                             .reorg_generation
                             .checked_add(1)
@@ -309,7 +188,7 @@ impl Worker {
                     }
                     cursor = page.cursor;
                 }
-                if cursor == page.tip {
+                if page.reached_sampled_tip {
                     caught_up = true;
                     break;
                 }
@@ -327,439 +206,683 @@ impl Worker {
             self.store.set_reorg_cursor(&tip)?;
             tip
         };
-        if let Some(result) = self.confirmed_scanner.poll() {
-            let current = confirmation_still_current(&self.store.confirmed()?, &result);
-            if current {
-                match result.orphaned {
-                    Ok(true) => self
+        let mut progress = None;
+        while let Some(result) = self.proofs.try_recv() {
+            match result {
+                ReconcileResult::Pending {
+                    txid,
+                    anchor,
+                    generation,
+                    acceptance,
+                    ..
+                } => {
+                    self.pending_inflight.remove(&txid);
+                    if generation != self.reorg_generation {
+                        continue;
+                    }
+                    if let Some((job, operation, current_anchor)) =
+                        self.store.pending_identity(&txid)?
+                    {
+                        if anchor != current_anchor {
+                            continue;
+                        }
+                        if let Some(proof) = pending_lookup_or_unresolved(&txid, acceptance) {
+                            self.commit_acceptance(&txid, &job, &operation, proof)?;
+                            progress = Some(Progress::Reconciled(txid));
+                        }
+                    }
+                }
+                ReconcileResult::Confirmed {
+                    txid,
+                    block,
+                    generation,
+                    orphaned,
+                } => {
+                    self.confirmed_inflight.remove(&txid);
+                    let anchored = self.confirmed_audit_anchored.remove(&txid);
+                    if generation != self.reorg_generation {
+                        if self.confirmed_retry.len() < 16 {
+                            self.confirmed_retry.insert(txid);
+                        } else {
+                            self.confirmed_retry_overflow = true;
+                        }
+                        continue;
+                    }
+                    if self.store.confirmed_block(&txid)?.as_deref() != Some(&block) {
+                        self.confirmed_retry.remove(&txid);
+                        continue;
+                    }
+                    match orphaned {
+                        Ok(true) => {
+                            self.store.rollback_confirmation(&txid, &block)?;
+                            self.confirmed_retry.remove(&txid);
+                            self.confirmed_audit_safe.remove(&txid);
+                            self.confirmed_unanchored.remove(&txid);
+                        }
+                        Ok(false) => {
+                            self.confirmed_retry.remove(&txid);
+                            if anchored {
+                                self.confirmed_audit_safe.insert(txid.clone());
+                                self.confirmed_unanchored.remove(&txid);
+                            } else {
+                                self.confirmed_unanchored.insert(txid.clone());
+                                self.unanchored_cursor = Some(durable_cursor.clone());
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "{}",
+                                json!({"event":"oracle_main_confirmed_scan_error","txid":txid,"error":error.to_string()})
+                            );
+                            if self.confirmed_retry.len() < 16 {
+                                self.confirmed_retry.insert(txid);
+                            } else {
+                                self.confirmed_retry_overflow = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.confirmed_unanchored.is_empty()
+            && self.unanchored_cursor.as_deref() != Some(durable_cursor.as_str())
+        {
+            self.confirmed_pass_done = false;
+            self.confirmed_cursor = None;
+            self.confirmed_unanchored.clear();
+            self.unanchored_cursor = None;
+        }
+        // Each turn offers one page of each kind; saturated candidates remain discoverable.
+        let mut cursor_daa = None;
+        let first = self.next_confirmed;
+        self.next_confirmed = !self.next_confirmed;
+        for confirmed in [first, !first] {
+            if confirmed {
+                if !self.confirmed_pass_done {
+                    let page = self
                         .store
-                        .rollback_confirmation(&result.txid, &result.block)?,
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!(
-                            "{}",
-                            json!({
-                                "event":"oracle_main_confirmed_scan_error",
-                                "txid":result.txid,
-                                "error":error.to_string(),
-                            })
-                        );
-                        self.confirmed_scanner
-                            .queue
-                            .push_back((result.txid, result.block));
+                        .confirmed_page(self.confirmed_cursor.as_deref(), 8)?;
+                    if page.is_empty() {
+                        self.confirmed_pass_done = true;
                     }
+                    for entry in page {
+                        let txid = entry.intent.txid;
+                        if !self.confirmed_inflight.contains(&txid) {
+                            let request = ReconcileRequest::Confirmed {
+                                txid: txid.clone(),
+                                block: entry.proof.accepting_block,
+                                generation: self.reorg_generation,
+                            };
+                            let cursor_daa = match cursor_daa {
+                                Some(daa) => daa,
+                                None => {
+                                    let daa = decimal(&self.rpc.call(
+                                        "getBlock",
+                                        &json!({"hash":durable_cursor,"includeTransactions":false}),
+                                    )?["block"]["header"]["daaScore"])?;
+                                    cursor_daa = Some(daa);
+                                    daa
+                                }
+                            };
+                            if !self.proofs.submit(request) {
+                                break;
+                            }
+                            if cursor_daa > entry.proof.acceptance_daa_score {
+                                self.confirmed_audit_anchored.insert(txid.clone());
+                            }
+                            self.confirmed_inflight.insert(txid.clone());
+                        }
+                        self.confirmed_cursor = Some(txid);
+                    }
+                } else if let Some(txid) = self
+                    .confirmed_retry
+                    .iter()
+                    .find(|id| !self.confirmed_inflight.contains(*id))
+                    .cloned()
+                {
+                    if let Some(block) = self.store.confirmed_block(&txid)? {
+                        if self.proofs.submit(ReconcileRequest::Confirmed {
+                            txid: txid.clone(),
+                            block,
+                            generation: self.reorg_generation,
+                        }) {
+                            self.confirmed_inflight.insert(txid);
+                        }
+                    } else {
+                        self.confirmed_retry.remove(&txid);
+                    }
+                }
+            } else {
+                let page = self.store.pending_page(self.pending_cursor.as_deref(), 8)?;
+                if page.is_empty() {
+                    self.pending_cursor = None;
+                }
+                for entry in page {
+                    let txid = entry.intent.txid;
+                    if entry.status == "prepared" {
+                        self.store.cancel_prepared(&txid)?;
+                    } else if !self.pending_inflight.contains(&txid) {
+                        let request = ReconcileRequest::Pending {
+                            txid: txid.clone(),
+                            anchor: entry.intent.pre_submit_anchor,
+                            cursor: durable_cursor.clone(),
+                            generation: self.reorg_generation,
+                        };
+                        if !self.proofs.submit(request) {
+                            break;
+                        }
+                        self.pending_inflight.insert(txid.clone());
+                    }
+                    self.pending_cursor = Some(txid);
                 }
             }
         }
-        if self.pending_scanner.active.is_none() {
-            self.confirmed_scanner
-                .start(Arc::clone(&self.rpc), Instant::now())?;
+        if self.confirmed_pass_done
+            && self.confirmed_inflight.is_empty()
+            && self.confirmed_retry.is_empty()
+            && self.confirmed_retry_overflow
+        {
+            self.confirmed_retry_overflow = false;
+            self.confirmed_pass_done = false;
+            self.confirmed_cursor = None;
         }
-        let current_daa =
-            decimal(&self.rpc.call("getBlockDagInfo", &json!({}))?["virtualDaaScore"])?;
-        let finality = kaspa_consensus_core::config::params::MAINNET_PARAMS.finality_depth();
-        // A confirmed reward must remain reversible until its startup orphan
-        // proof has completed. Errors stay queued, so compaction remains off.
-        if confirmed_compaction_ready(&self.confirmed_scanner) {
-            self.store
-                .prune_resolved_before(current_daa.saturating_sub(finality))?;
-        }
-        let pending = self.store.pending()?;
-        let mut unresolved = None;
-        let mut sent = Vec::new();
-        for pending in &pending {
-            if pending.status == "prepared" {
-                self.store.cancel_prepared(&pending.intent.txid)?;
-                continue;
+        if self.confirmed_pass_done
+            && self.confirmed_inflight.is_empty()
+            && self.confirmed_retry.is_empty()
+            && !self.confirmed_retry_overflow
+            && self.confirmed_unanchored.is_empty()
+            && !self.store.has_unresolved()?
+            && Instant::now() >= self.next_prune_at
+        {
+            // A reorg may have happened since the audit result arrived. Never
+            // compact against a cursor that has already left the selected chain.
+            if self.chain.cursor_health(&durable_cursor).is_err() {
+                return Ok(Progress::CatchingUp);
             }
-            unresolved.get_or_insert_with(|| pending.intent.txid.clone());
-            sent.push(pending);
-        }
-        if let Some(result) = self.pending_scanner.poll() {
-            if pending_result_current(&result, self.reorg_generation) {
-                if let Some(current) = sent.iter().find(|pending| {
-                    pending.intent.txid == result.txid
-                        && pending.intent.pre_submit_anchor == result.anchor
-                }) {
-                    let lookup = pending_lookup_or_unresolved(&result.txid, result.proof);
-                    if let Some(proof) = lookup {
-                        let accepting_block = proof.accepting_block.clone();
-                        self.store.confirm(
-                            &result.txid,
-                            &AcceptedProof {
-                                accepting_block: proof.accepting_block,
-                                acceptance_daa_score: proof.acceptance_daa_score,
-                                reward_sompi: if current.intent.operation == "admit" {
-                                    fifty::REWARD
-                                } else {
-                                    0
-                                },
-                            },
-                        )?;
-                        self.confirmed_scanner
-                            .queue
-                            .push_back((result.txid.clone(), accepting_block));
-                        return Ok(Progress::Reconciled(result.txid));
-                    }
-                }
+            let current_daa =
+                decimal(&self.rpc.call("getBlockDagInfo", &json!({}))?["virtualDaaScore"])?;
+            let finality = kaspa_consensus_core::config::params::MAINNET_PARAMS.finality_depth();
+            // Only compact rows checked after the durable cursor passed them.
+            let checked = self.store.prune_audited_before(
+                current_daa.saturating_sub(finality),
+                &self.confirmed_audit_safe,
+            )?;
+            for txid in checked {
+                self.confirmed_audit_safe.remove(&txid);
+            }
+            if self.confirmed_audit_safe.is_empty() {
+                self.confirmed_pass_done = false;
+                self.confirmed_cursor = None;
+                self.next_prune_at = Instant::now() + Duration::from_secs(60);
+            } else {
+                self.next_prune_at = Instant::now() + Duration::from_secs(1);
             }
         }
-        if !sent.is_empty() && self.confirmed_scanner.active.is_none() {
-            let next = self
-                .last_scanned_txid
-                .as_ref()
-                .and_then(|last| sent.iter().position(|pending| &pending.intent.txid == last))
-                .map_or(0, |position| (position + 1) % sent.len());
-            let intent = &sent[next].intent;
-            if self.pending_scanner.start(
-                Arc::clone(&self.rpc),
-                intent.txid.clone(),
-                intent.pre_submit_anchor.clone(),
-                durable_cursor,
-                Instant::now(),
-                self.reorg_generation,
-            )? {
-                self.last_scanned_txid = Some(intent.txid.clone());
-            }
-        }
-        Ok(unresolved.map_or(Progress::Idle, Progress::Unresolved))
+        Ok(progress.unwrap_or(Progress::Idle))
     }
 
-    /// Process at most one financial action per turn to bound wallet exposure.
+    fn commit_acceptance(
+        &mut self,
+        txid: &str,
+        job: &str,
+        operation: &str,
+        proof: ChainAcceptance,
+    ) -> Result<()> {
+        confirm_verified(&mut self.store, txid, operation, proof)?;
+        stage(job, "journal_confirmed", Some(txid));
+        // A newly confirmed block needs its own orphan audit before compaction.
+        self.confirmed_pass_done = false;
+        self.confirmed_cursor = None;
+        Ok(())
+    }
+
+    /// Poll independent lanes, then dispatch a bounded number of due jobs.
     pub fn step(&mut self) -> Result<Progress> {
         let reconciled = self.reconcile_pending()?;
+        self.completed_submissions.extend(self.submissions.poll());
+        self.completed_collections.extend(self.collections.poll());
+        let prepared = self.preparations.poll();
+        self.completed_preparations.extend(prepared);
+        for id in self.collections.take_disconnected() {
+            self.registry.invalidate(&id);
+            report_job_error(&id, &"API task disconnected");
+        }
+        for id in self.preparations.take_disconnected() {
+            self.registry.invalidate(&id);
+            if self.stake_preparing.as_deref() == Some(&id) {
+                self.stake_preparing = None;
+            }
+            report_job_error(&id, &"preparation task disconnected");
+        }
+        for txid in self.submissions.take_disconnected() {
+            eprintln!(
+                "{}",
+                json!({"event":"oracle_main_signer_task_disconnected","txid":txid})
+            );
+        }
         if !matches!(reconciled, Progress::Idle | Progress::Unresolved(_)) {
+            // Durable transitions wait for recovery, but completed tasks are retained.
             return Ok(reconciled);
         }
-        // An uncertain send still owns its inputs and must be reconciled on
-        // every turn. It does not prevent work on another job with disjoint
-        // inputs. Never prepare a second transaction for that same job.
-        let pending_jobs: BTreeSet<String> = self
-            .store
-            .pending()?
-            .into_iter()
-            .map(|pending| pending.intent.job_id)
-            .collect();
-        let snapshot = self.indexer.snapshot()?;
-        self.chain.cursor_health(&snapshot.cursor)?;
-        let state = self.rpc.call("getBlockDagInfo", &json!({}))?;
-        let daa = decimal(&state["virtualDaaScore"])?;
+        let mut progress = Progress::Idle;
+        while let Some((txid, reply)) = self.completed_submissions.pop_front() {
+            match reply {
+                Ok((proof, generation)) if generation == self.reorg_generation => {
+                    if let Some((job, operation, _)) = self.store.pending_identity(&txid)? {
+                        stage(&job, "signer_accepted", Some(&txid));
+                        self.commit_acceptance(&txid, &job, &operation, proof)?;
+                        progress = Progress::Reconciled(txid);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_signer_error","txid":txid,"error":error.to_string()})
+                ),
+            }
+        }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let open_ids: BTreeSet<String> = snapshot.jobs.iter().map(|job| job.id.clone()).collect();
-        self.store.note_open_jobs(
-            &open_ids,
-            daa,
-            kaspa_consensus_core::config::params::MAINNET_PARAMS.finality_depth(),
-        )?;
-        for record in snapshot.jobs {
-            if self.cancel.is_cancelled() {
-                break;
-            }
-            if pending_jobs.contains(&record.id) {
+        let version = self.indexer.version()?;
+        self.chain.cursor_health(&version.cursor)?;
+        if self
+            .scan_version
+            .as_ref()
+            .is_none_or(|old| !old.same_jobs(&version))
+        {
+            // Continue the current keyset pass; restart from the beginning at its end.
+            // Resetting here can starve high IDs during continuous updates.
+            self.scan_version = Some(version.clone());
+            self.deferred.clear();
+        }
+        self.deferred.retain(|_, until| *until > Instant::now());
+        if Instant::now() >= self.next_retention_at
+            || self
+                .retention_version
+                .as_ref()
+                .is_none_or(|old| !old.same_jobs(&version))
+        {
+            let state = self.rpc.call("getBlockDagInfo", &json!({}))?;
+            self.store.note_open_jobs(
+                &self.indexer.open_ids()?,
+                decimal(&state["virtualDaaScore"])?,
+                kaspa_consensus_core::config::params::MAINNET_PARAMS.finality_depth(),
+            )?;
+            self.retention_version = Some(version.clone());
+            self.next_retention_at = Instant::now() + Duration::from_secs(60);
+        }
+        let (mut pending_jobs, mut stake_busy) = self.store.pending_summary()?;
+        while let Some((id, result)) = self.completed_collections.pop_front() {
+            self.registry.finish(&result.key);
+            if result.key.generation != self.reorg_generation || pending_jobs.contains(&id) {
                 continue;
             }
-            let live = match self.chain.refresh_job(&record) {
-                Ok(live) => live,
-                Err(_) => continue,
+            let current = match self.indexer.read_job(&id, &result.key.head, &version) {
+                Ok(record) => record,
+                Err(_) => None,
             };
-            let adapter = match fifty::adapter_for_cell(&live.job) {
-                Ok(adapter) => adapter,
-                Err(error) => {
-                    report_job_error(&record.id, &error);
-                    continue;
-                }
-            };
-            let view = match adapter.validate_job(&live.job) {
-                Ok(view) => view,
-                Err(error) => {
-                    report_job_error(&record.id, &error);
-                    continue;
-                }
-            };
-            let job_birth_daa = if record.phase == 0 {
-                live.job.utxo.block_daa_score
-            } else {
-                view.birth_daa
-            };
-            if job_birth_daa == 0 {
-                report_job_error(&record.id, &"job birth DAA missing");
+            let Some(current) = current else { continue };
+            if current.manifest != result.manifest {
                 continue;
             }
-            let Some(query_at) = record.manifest["query_at"].as_u64() else {
-                report_job_error(&record.id, &"job query time missing");
-                continue;
-            };
-            if now < query_at {
-                continue;
-            }
+            let adapter = fifty::adapter_for_cell(&current.cell)?;
             if !adapter.uses_server_clock() {
-                let median = decimal(&state["pastMedianTime"])?;
-                let Some(query_at_ms) = query_at.checked_mul(1000) else {
-                    report_job_error(&record.id, &"job query time overflow");
-                    continue;
-                };
-                if median <= query_at_ms {
+                let query_at = current.manifest["query_at"]
+                    .as_u64()
+                    .context("job query time missing")?;
+                let median =
+                    decimal(&self.rpc.call("getBlockDagInfo", &json!({}))?["pastMedianTime"])?;
+                if median <= query_at.saturating_mul(1000) {
                     continue;
                 }
             }
-            let frozen = match self.store.frozen(&record.id, &self.config.node_key)? {
-                Some(value) => value,
-                None => {
-                    let collected =
-                        match sources::collect(&record.manifest, now, &self.http, &self.cancel) {
-                            Ok(collected) => collected,
-                            Err(error) => {
-                                report_job_error(&record.id, &error);
-                                continue;
-                            }
-                        };
-                    self.store
-                        .freeze(&record.id, &self.config.node_key, &collected.as_value())?;
-                    return Ok(Progress::Frozen(record.id));
-                }
-            };
-            let manifest_hash = match oracle_node::fifty_manifest::hash(&record.manifest) {
-                Ok(hash) => hash,
-                Err(error) => {
-                    report_job_error(&record.id, &error);
-                    continue;
-                }
-            };
-            if frozen.manifest_hash != manifest_hash {
-                report_job_error(&record.id, &"frozen answer manifest differs");
+            // Revalidate lineage immediately before the durable freeze.
+            if self.chain.cursor_health(&version.cursor).is_err() {
                 continue;
             }
-            let stake = match discover_stake(
-                self.rpc.as_ref(),
-                &self.config.stake_descriptor,
-                &self.config.node_key,
-                job_birth_daa,
-                daa,
-            ) {
-                Ok(stake) => stake,
-                Err(_) => continue,
-            };
-            let value = match fifty::parse_decimal(&frozen.selected_value) {
-                Ok(value) => value,
-                Err(error) => {
-                    report_job_error(&record.id, &error);
-                    continue;
-                }
-            };
-            let receipt = if record.phase == 1 {
-                discover_receipt(
-                    self.rpc.as_ref(),
-                    &live.job,
-                    &stake,
-                    &self.config.node_key,
-                    &value,
-                )?
-            } else {
-                None
-            };
-            let already_answered = view.records.iter().any(|entry| {
-                entry.len() >= 32 && hex::encode(&entry[..32]) == self.config.node_key
-            });
-            let decision = match choose_action(&Eligibility {
-                phase: record.phase,
-                answer_count: view.count,
-                already_answered,
-                stake_atoms: stake.amount_atoms as i64,
-                stake_birth_daa: stake.birth_daa,
-                job_birth_daa,
-                current_daa: daa,
-                has_matching_receipt: receipt.is_some(),
-            }) {
-                Ok(decision) => decision,
-                Err(error) => {
-                    report_job_error(&record.id, &error);
-                    continue;
-                }
-            };
-            let Some(action) = decision else { continue };
-            if action == Action::Activate
-                && live.job.state.get("authorityKind") != Some(&ArtifactValue::Int(0))
+            let latest = self.indexer.version()?;
+            if self
+                .indexer
+                .read_job(&id, &result.key.head, &latest)?
+                .is_none_or(|job| job.manifest != result.manifest)
             {
                 continue;
             }
-            let carrier = if action == Action::Receipt {
-                fifty::KAS / 2
-            } else {
-                0
-            };
-            let fee_estimate = self.rpc.call("getFeeEstimate", &json!({}))?;
-            let fee_rate = recommended_fee_milli(&fee_estimate)?;
-            let initial_fee = 1_000_000u64.min(self.config.max_fee_sompi);
-            let funding = select_funding(
-                self.rpc.as_ref(),
-                &self.config.node_key,
-                carrier,
-                initial_fee,
-                self.config.max_fee_sompi,
-                64,
-                &self.store.reserved_outpoints()?,
-            )?;
-            let mut intent = json!({
-                "node_key":self.config.node_key,
-                "max_fee_sompi":self.config.max_fee_sompi.to_string(),
-                "fee_rate_milli":fee_rate.to_string(),
-                "fifty_extra_funding":funding.extra,
-            });
-            let (operation, action_name) = match action {
-                Action::Activate => {
-                    let Some(pledge) = live.pledge else {
-                        report_job_error(&record.id, &"activation pledge missing");
-                        continue;
-                    };
-                    let Some(token) = live.token else {
-                        report_job_error(&record.id, &"activation token missing");
-                        continue;
-                    };
-                    let manifest = match oracle_node::protocol::canonical(&record.manifest) {
-                        Ok(manifest) => manifest,
-                        Err(error) => {
-                            report_job_error(&record.id, &error);
-                            continue;
-                        }
-                    };
-                    intent["activation"] = serde_json::to_value(ActivationRequest {
-                        job: live.job.clone(),
-                        pledge,
-                        token,
-                        job_origin: record.origin,
-                        consumer: None,
-                        manifest,
-                        funding: funding.primary,
-                    })?;
-                    ("fifty-activate", "activate")
+            match result.observation {
+                Ok(observation) => {
+                    self.store
+                        .freeze(&id, &self.config.node_key, &observation.as_value())?;
+                    progress = Progress::Frozen(id);
                 }
-                Action::Receipt => {
-                    intent["receipt"] = serde_json::to_value(ReceiptRequest {
-                        job: live.job.clone(),
-                        job_origin: record.origin,
-                        stake: stake.gate,
-                        token: stake.token,
-                        stake_origin: stake.stake_origin,
-                        value,
-                        funding: funding.primary,
-                    })?;
-                    ("fifty-receipt", "receipt")
-                }
-                Action::Admit => {
-                    let Some(receipt) = receipt else {
-                        report_job_error(&record.id, &"admission receipt missing");
-                        continue;
-                    };
-                    intent["admission"] = serde_json::to_value(AdmissionRequest {
-                        job: live.job.clone(),
-                        job_origin: record.origin,
-                        stake: stake.gate,
-                        token: stake.token,
-                        stake_origin: stake.stake_origin,
-                        receipt,
-                        value,
-                        funding: funding.primary,
-                        current_daa: daa,
-                    })?;
-                    ("fifty-admit", "admit")
-                }
-            };
-            intent["operation"] = json!(operation);
-            let preview =
-                match oracle_node::signer_bridge::preview_oracle(&intent, &self.config.node_key) {
-                    Ok(preview) => preview,
-                    Err(error) => {
-                        report_job_error(&record.id, &error);
-                        continue;
-                    }
-                };
-            if preview["profile"] != record.manifest["profile"] {
-                report_job_error(&record.id, &"prepared Oracle profile differs from job");
+                Err(error) => report_job_error(&id, &error),
+            }
+        }
+        while let Some((id, result)) = self.completed_preparations.pop_front() {
+            if result.phase == 1 && self.stake_preparing.as_deref() == Some(&id) {
+                self.stake_preparing = None;
+            }
+            self.registry.finish(&result.key);
+            if result.key.generation != self.reorg_generation || pending_jobs.contains(&id) {
                 continue;
             }
-            let Some(txid) = preview["txid"].as_str() else {
-                report_job_error(&record.id, &"preview transaction ID missing");
-                continue;
-            };
-            let txid = txid.to_owned();
-            if action == Action::Admit {
-                let successor = match decimal(&preview["transaction"]["outputs"][2]["amount"]) {
-                    Ok(successor) => successor,
-                    Err(error) => {
-                        report_job_error(&record.id, &error);
-                        continue;
-                    }
-                };
-                if let Err(error) = validate_admission_reward(
-                    &preview["transaction"],
-                    &self.config.node_key,
-                    live.job.utxo.amount,
-                    successor,
-                ) {
-                    report_job_error(&record.id, &error);
-                    continue;
-                }
-            }
-            let inputs = match prepared_inputs(&preview) {
-                Ok(inputs) => inputs,
+            let Some(work) = (match result.work {
+                Ok(work) => work,
                 Err(error) => {
-                    report_job_error(&record.id, &error);
+                    report_job_error(&id, &error);
+                    self.deferred
+                        .insert(id, Instant::now() + Duration::from_secs(1));
                     continue;
                 }
+            }) else {
+                self.deferred
+                    .insert(id, Instant::now() + Duration::from_secs(1));
+                continue;
             };
-            self.chain
-                .validate_before_submit(&snapshot.cursor, &inputs)?;
-            let anchor = self.chain.cursor_health(&snapshot.cursor)?.tip;
-            let input_ids: Vec<String> = inputs
+            let current = match self.indexer.read_job(&id, &result.key.head, &version) {
+                Ok(record) => record,
+                Err(_) => None,
+            };
+            let Some(current) = current else { continue };
+            if oracle_node::fifty_manifest::hash(&current.manifest)? != result.manifest_hash
+                || work.head_outpoint != result.key.head
+            {
+                continue;
+            }
+            if !self.submissions.has_capacity() {
+                self.deferred
+                    .insert(id, Instant::now() + Duration::from_millis(250));
+                continue;
+            }
+            if stake_busy && matches!(work.action, Action::Receipt | Action::Admit) {
+                stage(&id, "stake_wait", Some(&work.txid));
+                self.deferred
+                    .insert(id, Instant::now() + Duration::from_millis(250));
+                continue;
+            }
+            // No journal write or Signer call precedes these live checks.
+            if let Err(error) = self
+                .chain
+                .validate_before_submit(&version.cursor, &work.inputs)
+            {
+                report_job_error(&id, &error);
+                self.deferred
+                    .insert(id, Instant::now() + Duration::from_millis(250));
+                continue;
+            }
+            let anchor = self.chain.cursor_health(&version.cursor)?.tip;
+            let input_ids: Vec<String> = work
+                .inputs
                 .iter()
                 .map(|input| format!("{}:{}", input.outpoint.transaction_id, input.outpoint.index))
                 .collect();
             let durable = PreparedIntent {
-                txid: txid.clone(),
-                job_id: record.id.clone(),
-                operation: action_name.into(),
-                head_outpoint: format!(
-                    "{}:{}",
-                    live.job.outpoint.transaction_id, live.job.outpoint.index
-                ),
-                pre_submit_anchor: anchor.clone(),
+                txid: work.txid.clone(),
+                job_id: id.clone(),
+                operation: work.action_name().into(),
+                head_outpoint: work.head_outpoint.clone(),
+                pre_submit_anchor: anchor,
                 node_key: self.config.node_key.clone(),
-                admission_previous_pool_sompi: if action == Action::Admit {
-                    Some(live.job.utxo.amount)
-                } else {
-                    None
-                },
-                unsigned_transaction: preview["transaction"].clone(),
+                admission_previous_pool_sompi: work.admission_previous_pool_sompi,
+                unsigned_transaction: work.preview["transaction"].clone(),
             };
             if !self.store.reserve_intent(&durable, &input_ids)? {
+                self.deferred
+                    .insert(id, Instant::now() + Duration::from_millis(250));
                 continue;
             }
-            self.chain
-                .validate_before_submit(&snapshot.cursor, &inputs)?;
-            self.store.mark_send_started(&txid)?;
-            let request = json!({
-                "operation":"submit_oracle", "action":action_name,
-                "profile":preview["profile"], "intent":intent,
-                "prepared":{
-                    "transaction":preview["transaction"],
-                    "input_utxos":preview["input_utxos"],
-                    "fee_sompi":preview["fee_sompi"],
-                    "mass":preview["mass"],
-                    "signature_slots":preview["signature_slots"],
-                    "txid":preview["txid"],
+            if let Err(error) = self
+                .chain
+                .validate_before_submit(&version.cursor, &work.inputs)
+            {
+                self.store.cancel_prepared(&work.txid)?;
+                report_job_error(&id, &error);
+                continue;
+            }
+            let latest_check = (|| -> Result<bool> {
+                let latest = self.indexer.version()?;
+                Ok(self
+                    .indexer
+                    .read_job(&id, &result.key.head, &latest)?
+                    .is_some_and(|job| {
+                        oracle_node::fifty_manifest::hash(&job.manifest)
+                            .ok()
+                            .as_deref()
+                            == Some(result.manifest_hash.as_str())
+                    }))
+            })();
+            if !matches!(&latest_check, Ok(true)) {
+                self.store.cancel_prepared(&work.txid)?;
+                if let Err(error) = latest_check {
+                    report_job_error(&id, &error);
                 }
-            });
-            // The one-shot Signer call has completed. Keep this durable
-            // send_started intent reserved until the background DAG scan
-            // independently confirms it on the Main thread.
-            return accepted_signer_reply(
-                self.signer.submit_oracle(&request, &txid)?,
-                &txid,
-                self.config.max_fee_sompi,
-            );
+                continue;
+            }
+            stage(&id, "prepared", Some(&work.txid));
+            self.store.mark_send_started(&work.txid)?;
+            stage(&id, "send_started", Some(&work.txid));
+            let request = work.signer_request();
+            let txid = work.txid.clone();
+            let socket = self.config.signer_socket.clone();
+            let rpc = Arc::clone(&self.rpc);
+            let generation = self.reorg_generation;
+            let max_fee = self.config.max_fee_sompi;
+            if !self.submissions.start(txid.clone(), move || {
+                let signer = SignerClient::new(socket, Duration::from_secs(130), 4 * 1024 * 1024)?;
+                let reply = signer.submit_oracle(&request, &txid)?;
+                let proof = accepted_signer_reply(reply, &txid, max_fee)?;
+                let verified = verify_signer_acceptance(rpc.as_ref(), &txid, &proof)?;
+                Ok((verified, generation))
+            }) {
+                eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_signer_spawn_failed","txid":work.txid})
+                );
+                return Ok(Progress::Unresolved(work.txid));
+            }
+            pending_jobs.insert(id);
+            if matches!(work.action, Action::Receipt | Action::Admit) {
+                stake_busy = true;
+            }
+            progress = Progress::Submitted(work.txid);
         }
-        Ok(Progress::Idle)
+        let page = match self
+            .indexer
+            .due_page(now, self.scan_after.as_deref(), 64, Some(&version))
+        {
+            Ok(page) => page,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_due_page_error","error":error.to_string()})
+                );
+                return Ok(progress);
+            }
+        };
+        let mut last_offered = self.scan_after.clone();
+        for row in &page.rows {
+            if !self.registry.has_capacity() {
+                break;
+            }
+            last_offered = Some(row.id.clone());
+            if pending_jobs.contains(&row.id)
+                || self
+                    .deferred
+                    .get(&row.id)
+                    .is_some_and(|until| *until > Instant::now())
+            {
+                continue;
+            }
+            let key = JobKey {
+                id: row.id.clone(),
+                head: row.head.clone(),
+                generation: self.reorg_generation,
+            };
+            if self.registry.offer(key, row.phase, Instant::now()) {
+                stage(&row.id, "queued", None);
+            }
+        }
+        self.scan_after = if page.rows.is_empty()
+            || (last_offered == page.rows.last().map(|row| row.id.clone()) && page.next.is_none())
+        {
+            None
+        } else {
+            last_offered
+        };
+        if self.registry.is_empty() {
+            return Ok(progress);
+        }
+        let state = self.rpc.call("getBlockDagInfo", &json!({}))?;
+        let daa = decimal(&state["virtualDaaScore"])?;
+        let median = decimal(&state["pastMedianTime"])?;
+        let mut dispatched = 0;
+        while dispatched < self.config.lanes.api + self.config.lanes.rpc
+            && (self.collections.has_capacity() || self.preparations.has_capacity())
+        {
+            let Some(key) = self.registry.dispatch(Instant::now()) else {
+                break;
+            };
+            dispatched += 1;
+            if pending_jobs.contains(&key.id)
+                || self
+                    .deferred
+                    .get(&key.id)
+                    .is_some_and(|until| *until > Instant::now())
+            {
+                self.registry.finish(&key);
+                continue;
+            }
+            let record = match self.indexer.read_job(&key.id, &key.head, &version) {
+                Ok(record) => record,
+                Err(_) => None,
+            };
+            let Some(record) = record else {
+                self.registry.finish(&key);
+                continue;
+            };
+            let adapter = match fifty::adapter_for_cell(&record.cell) {
+                Ok(adapter) => adapter,
+                Err(error) => {
+                    self.registry.finish(&key);
+                    report_job_error(&key.id, &error);
+                    continue;
+                }
+            };
+            if !adapter.uses_server_clock() {
+                let Some(query_at) = record.manifest["query_at"].as_u64() else {
+                    self.registry.finish(&key);
+                    report_job_error(&key.id, &"job query time missing");
+                    continue;
+                };
+                if median <= query_at.saturating_mul(1000) {
+                    self.registry.finish(&key);
+                    self.deferred
+                        .insert(key.id.clone(), Instant::now() + Duration::from_secs(1));
+                    continue;
+                }
+            }
+            let frozen = match self.store.frozen(&key.id, &self.config.node_key) {
+                Ok(frozen) => frozen,
+                Err(error) => {
+                    self.registry.finish(&key);
+                    report_job_error(&key.id, &error);
+                    continue;
+                }
+            };
+            if let Some(frozen) = frozen {
+                if !self.preparations.has_capacity()
+                    || (record.phase == 1 && (stake_busy || self.stake_preparing.is_some()))
+                {
+                    self.registry.finish(&key);
+                    self.deferred
+                        .insert(key.id.clone(), Instant::now() + Duration::from_millis(250));
+                    continue;
+                }
+                let config = self.config.clone();
+                let rpc = Arc::clone(&self.rpc);
+                let reserved = match self.store.reserved_outpoints() {
+                    Ok(reserved) => reserved,
+                    Err(error) => {
+                        self.registry.finish(&key);
+                        report_job_error(&key.id, &error);
+                        continue;
+                    }
+                };
+                let task_key = key.clone();
+                let phase = record.phase;
+                let manifest_hash = frozen.manifest_hash.clone();
+                if self
+                    .preparations
+                    .start(key.id.clone(), move || PreparationResult {
+                        key: task_key,
+                        phase,
+                        manifest_hash,
+                        work: preparation::prepare(
+                            &config, rpc, record, frozen, daa, median, reserved,
+                        ),
+                    })
+                {
+                    if phase == 1 {
+                        self.stake_preparing = Some(key.id.clone());
+                    }
+                } else {
+                    self.registry.finish(&key);
+                }
+            } else {
+                if !self.collections.has_capacity() {
+                    self.registry.finish(&key);
+                    continue;
+                }
+                let manifest = record.manifest.clone();
+                let http = self.http.clone();
+                let cancel = self.cancel.clone();
+                let task_key = key.clone();
+                let id = key.id.clone();
+                if !self.collections.start(key.id.clone(), move || {
+                    stage(&id, "api_start", None);
+                    let observation = sources::collect(&manifest, now, &http, &cancel);
+                    stage(&id, "api_done", None);
+                    CollectionResult {
+                        key: task_key,
+                        manifest,
+                        observation,
+                    }
+                }) {
+                    self.registry.finish(&key);
+                }
+            }
+        }
+        Ok(progress)
     }
+}
+
+fn confirm_verified(
+    store: &mut Store,
+    txid: &str,
+    operation: &str,
+    proof: ChainAcceptance,
+) -> Result<()> {
+    store.confirm(
+        txid,
+        &AcceptedProof {
+            accepting_block: proof.accepting_block,
+            acceptance_daa_score: proof.acceptance_daa_score,
+            reward_sompi: if operation == "admit" {
+                oracle_node::fifty::REWARD
+            } else {
+                0
+            },
+        },
+    )
+}
+
+fn stage(job_id: &str, stage: &str, txid: Option<&str>) {
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    eprintln!(
+        "{}",
+        json!({"event":"oracle_job_stage", "job_id":job_id, "stage":stage, "timestamp_ms":timestamp_ms, "txid":txid})
+    );
 }
 
 fn report_job_error(job_id: &str, error: &dyn std::fmt::Display) {
@@ -773,7 +896,7 @@ fn accepted_signer_reply(
     reply: SignerResponse,
     txid: &str,
     max_fee_sompi: u64,
-) -> Result<Progress> {
+) -> Result<crate::signer_ipc::AcceptedProof> {
     match reply {
         SignerResponse::Accepted(proof) => {
             ensure!(
@@ -781,7 +904,7 @@ fn accepted_signer_reply(
                 "Signer fee exceeds Main ceiling"
             );
             ensure!(proof.txid == txid, "Signer transaction ID differs");
-            Ok(Progress::Submitted(txid.to_owned()))
+            Ok(proof)
         }
         SignerResponse::Failed { code, message } => {
             anyhow::bail!("Signer {code}: {message}")
@@ -824,34 +947,12 @@ fn pending_lookup_or_unresolved(
     }
 }
 
-fn confirmation_still_current(confirmed: &[ConfirmedIntent], result: &ConfirmedScanResult) -> bool {
-    confirmed.iter().any(|current| {
-        current.intent.txid == result.txid && current.proof.accepting_block == result.block
-    })
-}
-
 fn decimal(value: &Value) -> Result<u64> {
     value
         .as_str()
         .and_then(|v| v.parse().ok())
         .or_else(|| value.as_u64())
         .context("unsigned integer missing")
-}
-
-fn recommended_fee_milli(estimate: &Value) -> Result<u64> {
-    use num_traits::ToPrimitive;
-    let raw = &estimate["estimate"]["priorityBucket"]["feerate"];
-    ensure!(raw.is_string() || raw.is_number(), "fee estimate missing");
-    let rate = oracle_node::protocol::decimal(raw.as_str().unwrap_or(&raw.to_string()))?;
-    ensure!(
-        rate > num_rational::BigRational::from_integer(0.into()),
-        "invalid fee rate"
-    );
-    (rate * num_rational::BigRational::from_integer(1000.into()))
-        .ceil()
-        .to_integer()
-        .to_u64()
-        .context("fee rate overflow")
 }
 
 /// Contract eligibility inputs derived from the current authenticated job and stake.
@@ -939,224 +1040,53 @@ pub fn validate_admission_reward(
 }
 
 #[cfg(test)]
-mod pending_scan_tests {
+mod immediate_tests {
     use super::*;
-    use std::sync::Barrier;
-
+    struct Chain;
+    impl Rpc for Chain {
+        fn call(&self, method: &str, params: &Value) -> Result<Value> {
+            match method {
+                "getVirtualChainFromBlock" if params["includeAcceptedTransactionIds"] == true => {
+                    Ok(
+                        json!({"removedChainBlockHashes":[],"addedChainBlockHashes":["cc".repeat(32)],"acceptedTransactionIds":[{"acceptingBlockHash":"cc".repeat(32),"acceptedTransactionIds":["11".repeat(32)]}]}),
+                    )
+                }
+                "getVirtualChainFromBlock" => {
+                    Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
+                }
+                "getBlock" => Ok(
+                    json!({"block":{"header":{"daaScore":"42"},"verboseData":{"selectedParentHash":"dd".repeat(32)}}}),
+                ),
+                _ => anyhow::bail!("unexpected RPC"),
+            }
+        }
+    }
     #[test]
-    fn accepted_signer_reply_returns_without_chain_lookup() {
-        let txid = "cc".repeat(32);
+    fn signer_proof_confirms_durable_intent_without_anchor_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let txid = "11".repeat(32);
+        let intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id: "job".into(),
+            operation: "receipt".into(),
+            head_outpoint: "head".into(),
+            pre_submit_anchor: "aa".repeat(32),
+            node_key: "bb".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        assert!(store.reserve_intent(&intent, &["input".into()]).unwrap());
+        store.mark_send_started(&txid).unwrap();
         let reply = SignerResponse::Accepted(crate::signer_ipc::AcceptedProof {
             txid: txid.clone(),
-            accepting_block: "bb".repeat(32),
-            fee_sompi: 10,
+            accepting_block: "cc".repeat(32),
+            fee_sompi: 1,
         });
-        assert_eq!(
-            accepted_signer_reply(reply, &txid, 10).unwrap(),
-            Progress::Submitted(txid)
-        );
-    }
-
-    #[test]
-    fn stale_confirmed_scan_result_cannot_rollback_current_confirmation() {
-        let txid = "cc".repeat(32);
-        let current_block = "bb".repeat(32);
-        let confirmed = vec![ConfirmedIntent {
-            intent: PreparedIntent {
-                txid: txid.clone(),
-                job_id: "job".into(),
-                operation: "activate".into(),
-                head_outpoint: "head:0".into(),
-                pre_submit_anchor: "aa".repeat(32),
-                node_key: "dd".repeat(32),
-                admission_previous_pool_sompi: None,
-                unsigned_transaction: Value::Null,
-            },
-            proof: AcceptedProof {
-                accepting_block: current_block.clone(),
-                acceptance_daa_score: 7,
-                reward_sompi: 0,
-            },
-        }];
-        let mut result = ConfirmedScanResult {
-            txid,
-            block: current_block,
-            orphaned: Ok(true),
-        };
-        assert!(confirmation_still_current(&confirmed, &result));
-        result.block = "ee".repeat(32);
-        assert!(!confirmation_still_current(&confirmed, &result));
-    }
-
-    struct SlowOrphan {
-        entered: Arc<Barrier>,
-        release: Arc<Barrier>,
-    }
-
-    impl Rpc for SlowOrphan {
-        fn call(&self, method: &str, _request: &Value) -> Result<Value> {
-            ensure!(method == "getVirtualChainFromBlock");
-            self.entered.wait();
-            self.release.wait();
-            Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
-        }
-    }
-
-    #[test]
-    fn startup_confirmed_scan_does_not_wait_for_orphan_rpc() {
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let rpc: Arc<dyn Rpc> = Arc::new(SlowOrphan {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
-        let mut scanner = ConfirmedScanner::new();
-        scanner.queue.push_back(("cc".repeat(32), "bb".repeat(32)));
-        assert!(scanner.start(rpc, Instant::now()).unwrap());
-        entered.wait();
-        assert!(scanner.poll().is_none());
-        release.wait();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let result = loop {
-            if let Some(result) = scanner.poll() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "orphan scan did not finish");
-            std::thread::yield_now();
-        };
-        assert!(!result.orphaned.unwrap());
-    }
-
-    #[test]
-    fn confirmed_compaction_waits_for_all_startup_proofs_and_error_retries() {
-        let mut scanner = ConfirmedScanner::new();
-        scanner.queue.push_back(("cc".repeat(32), "bb".repeat(32)));
-        assert!(!confirmed_compaction_ready(&scanner));
-        let (sender, receiver) = mpsc::sync_channel(1);
-        scanner.queue.clear();
-        scanner.active = Some(ConfirmedScanInFlight {
-            txid: "cc".repeat(32),
-            block: "bb".repeat(32),
-            receiver,
-        });
-        assert!(!confirmed_compaction_ready(&scanner));
-        drop(sender);
-        let failed = scanner.poll().unwrap();
-        assert!(failed.orphaned.is_err());
-        scanner.queue.push_back((failed.txid, failed.block));
-        assert!(!confirmed_compaction_ready(&scanner));
-        scanner.queue.clear();
-        assert!(confirmed_compaction_ready(&scanner));
-    }
-
-    #[test]
-    fn pending_acceptance_from_previous_reorg_generation_is_discarded() {
-        let result = PendingScanResult {
-            txid: "cc".repeat(32),
-            anchor: "aa".repeat(32),
-            generation: 4,
-            proof: Ok(Some(ChainAcceptance {
-                accepting_block: "bb".repeat(32),
-                acceptance_daa_score: 9,
-            })),
-        };
-        assert!(pending_result_current(&result, 4));
-        assert!(!pending_result_current(&result, 5));
-    }
-
-    #[test]
-    fn unknown_background_rpc_error_keeps_pending_lookup_unresolved() {
-        let lookup =
-            pending_lookup_or_unresolved("cc", Err(anyhow::anyhow!("RPC connection timed out")));
-        assert!(lookup.is_none());
-    }
-
-    struct SlowChain {
-        entered: Arc<Barrier>,
-        release: Arc<Barrier>,
-    }
-
-    impl Rpc for SlowChain {
-        fn call(&self, method: &str, request: &Value) -> Result<Value> {
-            let tip = "bb".repeat(32);
-            match method {
-                "getSelectedTipHash" => Ok(json!({"selectedTipHash":tip})),
-                "getVirtualChainFromBlock" => {
-                    if request["startHash"] == "aa".repeat(32) {
-                        self.entered.wait();
-                        self.release.wait();
-                        Ok(json!({
-                            "addedChainBlockHashes":[tip.clone()],
-                            "removedChainBlockHashes":[],
-                            "acceptedTransactionIds":[{
-                                "acceptingBlockHash":tip,"acceptedTransactionIds":[]
-                            }]
-                        }))
-                    } else {
-                        ensure!(request["startHash"] == tip);
-                        ensure!(request["includeAcceptedTransactionIds"] == false);
-                        Ok(json!({"addedChainBlockHashes":[],"removedChainBlockHashes":[]}))
-                    }
-                }
-                _ => anyhow::bail!("unexpected RPC method"),
-            }
-        }
-    }
-
-    #[test]
-    fn pending_acceptance_scan_keeps_main_thread_free_and_runs_only_once() {
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let rpc: Arc<dyn Rpc> = Arc::new(SlowChain {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
-        let mut scanner = PendingScanner::new();
-        let txid = "cc".repeat(32);
-        let anchor = "aa".repeat(32);
-        let now = std::time::Instant::now();
-        assert!(
-            scanner
-                .start(
-                    Arc::clone(&rpc),
-                    txid.clone(),
-                    anchor.clone(),
-                    "bb".repeat(32),
-                    now,
-                    0
-                )
-                .unwrap()
-        );
-        entered.wait();
-        assert!(scanner.poll().is_none());
-        assert!(
-            !scanner
-                .start(
-                    Arc::clone(&rpc),
-                    txid.clone(),
-                    anchor.clone(),
-                    "bb".repeat(32),
-                    now,
-                    0
-                )
-                .unwrap()
-        );
-        release.wait();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let result = loop {
-            if let Some(result) = scanner.poll() {
-                break result;
-            }
-            assert!(std::time::Instant::now() < deadline, "scan did not finish");
-            std::thread::yield_now();
-        };
-        assert_eq!(result.txid, txid);
-        assert_eq!(result.anchor, anchor);
-        assert!(result.proof.unwrap().is_none());
-        assert!(
-            !scanner
-                .start(rpc, txid, anchor, "bb".repeat(32), now, 0)
-                .unwrap()
-        );
+        let signer_proof = accepted_signer_reply(reply, &txid, 1).unwrap();
+        let proof = verify_signer_acceptance(&Chain, &txid, &signer_proof).unwrap();
+        confirm_verified(&mut store, &txid, "receipt", proof).unwrap();
+        assert_eq!(store.confirmed_page(None, 1).unwrap()[0].intent.txid, txid);
+        assert!(store.mark_send_started(&txid).is_err());
     }
 }

@@ -177,7 +177,7 @@ def build_images(stage, version, protoc):
             shutil.copyfile(binary, destination)
             shutil.copyfile(ROOT / source_name / "docker" / "Dockerfile",
                             context / "Dockerfile")
-            run(["docker", "build", "--tag", tag, "--file", str(context / "Dockerfile"),
+            run(["docker", "build", "--network", "none", "--tag", tag, "--file", str(context / "Dockerfile"),
                  str(context)])
         image_id = subprocess.check_output(
             ["docker", "image", "inspect", "--format", "{{.Id}}", tag], text=True

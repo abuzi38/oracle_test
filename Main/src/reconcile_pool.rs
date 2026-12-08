@@ -1,0 +1,204 @@
+//! Bounded background selected-chain proof checks.
+use crate::recovery::{self, ChainAcceptance};
+use anyhow::{Result, ensure};
+use oracle_node::chain::rpc::Rpc;
+use std::sync::{Arc, Mutex, mpsc};
+
+#[derive(Debug)]
+pub enum ReconcileRequest {
+    Pending {
+        txid: String,
+        anchor: String,
+        cursor: String,
+        generation: u64,
+    },
+    Confirmed {
+        txid: String,
+        block: String,
+        generation: u64,
+    },
+}
+
+#[derive(Debug)]
+pub enum ReconcileResult {
+    Pending {
+        txid: String,
+        anchor: String,
+        cursor: String,
+        generation: u64,
+        acceptance: Result<Option<ChainAcceptance>>,
+    },
+    Confirmed {
+        txid: String,
+        block: String,
+        generation: u64,
+        orphaned: Result<bool>,
+    },
+}
+
+/// The coordinator owns all journal writes. Results carry their original generation;
+/// callers must discard stale results and verify the journal identity before applying them.
+pub struct ReconcilePool {
+    requests: mpsc::SyncSender<ReconcileRequest>,
+    results: mpsc::Receiver<ReconcileResult>,
+    capacity: usize,
+    inflight: usize,
+}
+
+impl ReconcilePool {
+    pub fn new(rpc: Arc<dyn Rpc>, workers: usize, capacity: usize) -> Result<Self> {
+        ensure!(
+            workers > 0 && workers <= 16 && capacity >= workers && capacity <= 4096,
+            "invalid reconciliation capacity"
+        );
+        let (sender, receiver) = mpsc::sync_channel::<ReconcileRequest>(capacity);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let (result_sender, results) = mpsc::channel();
+        for index in 0..workers {
+            let receiver = Arc::clone(&receiver);
+            let result_sender = result_sender.clone();
+            let rpc = Arc::clone(&rpc);
+            std::thread::Builder::new()
+                .name(format!("proof-{index}"))
+                .spawn(move || {
+                    loop {
+                        let request = match receiver.lock() {
+                            Ok(queue) => queue.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(request) = request else { return };
+                        let result = match request {
+                            ReconcileRequest::Pending {
+                                txid,
+                                anchor,
+                                cursor,
+                                generation,
+                            } => {
+                                let acceptance = recovery::find_accepted_through_cursor(
+                                    rpc.as_ref(),
+                                    &anchor,
+                                    &txid,
+                                    &cursor,
+                                );
+                                ReconcileResult::Pending {
+                                    txid,
+                                    anchor,
+                                    cursor,
+                                    generation,
+                                    acceptance,
+                                }
+                            }
+                            ReconcileRequest::Confirmed {
+                                txid,
+                                block,
+                                generation,
+                            } => {
+                                let orphaned =
+                                    recovery::accepting_block_orphaned(rpc.as_ref(), &block);
+                                ReconcileResult::Confirmed {
+                                    txid,
+                                    block,
+                                    generation,
+                                    orphaned,
+                                }
+                            }
+                        };
+                        if result_sender.send(result).is_err() {
+                            return;
+                        }
+                    }
+                })?;
+        }
+        Ok(Self {
+            requests: sender,
+            results,
+            capacity,
+            inflight: 0,
+        })
+    }
+
+    /// False leaves the candidate with the caller for a later scheduling pass.
+    pub fn submit(&mut self, request: ReconcileRequest) -> bool {
+        if self.inflight >= self.capacity {
+            return false;
+        }
+        match self.requests.try_send(request) {
+            Ok(()) => {
+                self.inflight += 1;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    pub fn try_recv(&mut self) -> Option<ReconcileResult> {
+        let result = self.results.try_recv().ok()?;
+        self.inflight -= 1;
+        Some(result)
+    }
+    pub fn inflight(&self) -> usize {
+        self.inflight
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+    struct Fast {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl Rpc for Fast {
+        fn call(&self, _: &str, _: &Value) -> Result<Value> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
+        }
+    }
+    #[test]
+    fn completes_300_checks_with_bounded_work_and_preserved_generation() {
+        let rpc = Arc::new(Fast {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let mut pool = ReconcilePool::new(rpc.clone(), 4, 12).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut sent, mut received) = (0, 0);
+        while received < 300 && Instant::now() < deadline {
+            while sent < 300
+                && pool.submit(ReconcileRequest::Confirmed {
+                    txid: format!("{sent:064x}"),
+                    block: "aa".repeat(32),
+                    generation: 7,
+                })
+            {
+                sent += 1;
+            }
+            assert!(pool.inflight() <= 12);
+            if let Some(result) = pool.try_recv() {
+                match result {
+                    ReconcileResult::Confirmed {
+                        generation,
+                        orphaned,
+                        ..
+                    } => {
+                        assert_eq!(generation, 7);
+                        assert!(!orphaned.unwrap());
+                    }
+                    _ => panic!("wrong result"),
+                }
+                received += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(received, 300);
+        assert!(rpc.peak.load(Ordering::SeqCst) <= 4);
+    }
+}

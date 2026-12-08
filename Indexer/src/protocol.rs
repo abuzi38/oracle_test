@@ -31,6 +31,20 @@ impl Recognizer {
         meta: &TxMeta,
         current: &[Value],
     ) -> Result<Vec<JobUpdate>> {
+        let known: BTreeSet<String> = current
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        self.recognize_candidates(tx, meta, current, &known)
+    }
+
+    pub fn recognize_candidates(
+        &self,
+        tx: &Transaction,
+        meta: &TxMeta,
+        current: &[Value],
+        known: &BTreeSet<String>,
+    ) -> Result<Vec<JobUpdate>> {
         ensure!(
             tx.id().to_string() == meta.txid,
             "job transaction identity differs"
@@ -122,7 +136,7 @@ impl Recognizer {
                     continue;
                 }
                 let id = cell.id()?.to_string();
-                if changed.contains(&id) || current.iter().any(|r| r["id"] == id) {
+                if changed.contains(&id) || known.contains(&id) {
                     continue;
                 }
                 let Ok((pledge, token)) =

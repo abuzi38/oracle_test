@@ -545,7 +545,8 @@ def activate(args: argparse.Namespace) -> None:
     config = {"indexer_db": "/indexer/jobs.sqlite3", "journal_db": "/data/main.sqlite",
               "signer_socket": SOCKET, "rpc_address": "127.0.0.1:16110", "node_key": public_key,
               "stake_descriptor": descriptor, "source_credentials_path": None,
-              "max_fee_sompi": 100_000_000, "poll_interval_ms": 3000}
+              "max_fee_sompi": 100_000_000, "poll_interval_ms": 250,
+              "lanes": {"api": 8, "rpc": 4, "signer": 8, "ready": 512}}
     if root == Path("/"):
         with tempfile.TemporaryDirectory(prefix="orakel-main-config-") as temp:
             path = Path(temp) / "config.json"

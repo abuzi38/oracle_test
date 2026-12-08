@@ -26,6 +26,7 @@ pub struct ChainDelta {
 
 #[derive(Debug, Clone)]
 pub struct ChainPage {
+    pub reached_sampled_tip: bool,
     pub cursor: String,
     pub tip: String,
     pub removed: std::collections::BTreeSet<String>,
@@ -79,6 +80,7 @@ impl ChainVerifier {
         ensure!(hex32(&tip), "invalid selected tip");
         if cursor == tip {
             return Ok(ChainPage {
+                reached_sampled_tip: true,
                 cursor: tip.clone(),
                 tip,
                 removed: Default::default(),
@@ -126,7 +128,9 @@ impl ChainVerifier {
             ensure!(hex32(hash), "invalid removed block hash");
             removed.insert(hash.to_owned());
         }
+        let reached_sampled_tip = seen.contains(tip.as_str());
         Ok(ChainPage {
+            reached_sampled_tip,
             cursor: next,
             tip,
             removed,
@@ -145,41 +149,52 @@ impl ChainVerifier {
                 && dag["networkName"] == "kaspa-mainnet",
             "synchronized indexed Kaspa mainnet node required"
         );
-        let mut tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+        let sampled_tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
             .as_str()
             .context("selected tip missing")?
             .to_owned();
-        ensure!(hex32(&tip), "invalid selected tip");
+        ensure!(hex32(&sampled_tip), "invalid selected tip");
         let mut current = cursor.to_owned();
         let mut removed = std::collections::BTreeSet::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut lag: usize = 0;
-        for _ in 0..MAX_CURSOR_LAG {
-            if current == tip {
-                break;
-            }
+        while current != sampled_tip {
             let chain = self.rpc.call(
                 "getVirtualChainFromBlock",
-                &json!({"startHash":current,"includeAcceptedTransactionIds":false}),
+                &json!({
+                    "startHash":current,"includeAcceptedTransactionIds":false
+                }),
             )?;
+            ensure!(
+                serde_json::to_vec(&chain)?.len() <= 8 * 1024 * 1024,
+                "selected chain page exceeds size bound"
+            );
             let removed_page = chain["removedChainBlockHashes"]
                 .as_array()
                 .context("removed chain path missing")?;
+            ensure!(
+                removed_page.len() <= MAX_CURSOR_LAG,
+                "removed chain page exceeds bound"
+            );
             for block in removed_page {
                 let hash = block.as_str().context("removed block hash missing")?;
-                ensure!(hex32(hash), "invalid removed block hash");
-                removed.insert(hash.to_owned());
+                ensure!(
+                    hex32(hash) && removed.insert(hash.to_owned()),
+                    "invalid or duplicate removed block hash"
+                );
             }
             let added = chain["addedChainBlockHashes"]
                 .as_array()
                 .context("added chain path missing")?;
             ensure!(!added.is_empty(), "selected chain did not advance to tip");
+            let mut reached = false;
             for block in added {
                 let hash = block.as_str().context("added block hash missing")?;
                 ensure!(
                     hex32(hash) && seen.insert(hash.to_owned()),
                     "invalid or duplicate selected block hash"
                 );
+                reached |= hash == sampled_tip;
             }
             lag = lag
                 .checked_add(added.len())
@@ -190,18 +205,11 @@ impl ChainVerifier {
                 .and_then(Value::as_str)
                 .context("selected chain page has no tail")?
                 .to_owned();
-            tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
-                .as_str()
-                .context("selected tip missing after page")?
-                .to_owned();
-            ensure!(hex32(&tip), "invalid selected tip after page");
+            if reached {
+                break;
+            }
         }
-        ensure!(current == tip, "selected chain scan did not reach tip");
-        let latest = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
-            .as_str()
-            .context("selected tip missing after scan")?
-            .to_owned();
-        ensure!(latest == tip, "selected tip changed during chain scan");
+        let tip = current;
         Ok(ChainDelta { tip, lag, removed })
     }
 
@@ -320,6 +328,65 @@ mod tests {
                 _ => anyhow::bail!("unexpected RPC method"),
             }
         }
+    }
+
+    #[test]
+    fn recovery_page_recognizes_sampled_tip_when_chain_advances() {
+        let rpc = Arc::new(TipAdvancesDuringPage {
+            tip_reads: AtomicUsize::new(0),
+        });
+        let page = ChainVerifier::new(rpc)
+            .selected_chain_page(&"aa".repeat(32))
+            .unwrap();
+        assert_eq!(page.tip, "bb".repeat(32));
+        assert_eq!(page.cursor, "cc".repeat(32));
+        assert!(page.reached_sampled_tip);
+    }
+
+    #[test]
+    fn cursor_health_rejects_removed_cursor() {
+        struct Removed;
+        impl Rpc for Removed {
+            fn call(&self, method: &str, _: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                    "getVirtualChainFromBlock" => Ok(
+                        json!({"removedChainBlockHashes":["aa".repeat(32)],"addedChainBlockHashes":["bb".repeat(32)]}),
+                    ),
+                    _ => anyhow::bail!("unexpected RPC"),
+                }
+            }
+        }
+        assert!(
+            ChainVerifier::new(Arc::new(Removed))
+                .cursor_health(&"aa".repeat(32))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cursor_health_allows_tip_to_keep_advancing() {
+        struct Moving;
+        impl Rpc for Moving {
+            fn call(&self, method: &str, _: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                    "getVirtualChainFromBlock" => Ok(
+                        json!({"removedChainBlockHashes":[],"addedChainBlockHashes":["bb".repeat(32),"cc".repeat(32)]}),
+                    ),
+                    _ => anyhow::bail!("unexpected RPC"),
+                }
+            }
+        }
+        assert!(
+            ChainVerifier::new(Arc::new(Moving))
+                .cursor_health(&"aa".repeat(32))
+                .is_ok()
+        );
     }
 
     #[test]

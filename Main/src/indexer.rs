@@ -2,11 +2,12 @@
 use anyhow::{Context, Result, ensure};
 use kaspa_consensus_core::tx::TransactionOutpoint;
 use oracle_node::fifty::{ChainCell, Origin};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
 const MAX_JOBS: usize = 100_000;
+const DUE_SQL: &str = "SELECT id,phase,value FROM jobs WHERE json_extract(value, '$.manifest.query_at') <= ?1 ORDER BY id";
 const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct IndexerReader {
@@ -17,6 +18,59 @@ pub struct IndexerReader {
 pub struct IndexerSnapshot {
     pub cursor: String,
     pub jobs: Vec<JobRecord>,
+    pub open_ids: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionVersion {
+    pub cursor: String,
+    pub revision: Option<u64>,
+}
+
+impl ProjectionVersion {
+    /// A legacy Indexer without revisions uses the cursor as a conservative fallback.
+    pub fn same_jobs(&self, other: &Self) -> bool {
+        match (self.revision, other.revision) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.cursor == other.cursor,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DueJob {
+    pub id: String,
+    pub phase: u8,
+    pub head: String,
+    pub query_at: u64,
+}
+
+#[derive(Debug)]
+pub struct DuePage {
+    pub version: ProjectionVersion,
+    pub rows: Vec<DueJob>,
+    /// Pass this key to the next page; a final empty page may follow a full page.
+    pub next: Option<String>,
+}
+
+fn projection_version(db: &Connection) -> Result<ProjectionVersion> {
+    let cursor: String = db.query_row("SELECT value FROM meta WHERE key='cursor'", [], |row| {
+        row.get(0)
+    })?;
+    ensure!(hex32(&cursor), "invalid Indexer cursor");
+    let revision: Option<String> = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='jobs_revision'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let revision = revision
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("invalid Indexer jobs revision")?;
+    Ok(ProjectionVersion { cursor, revision })
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +103,126 @@ impl IndexerReader {
         Ok(Self { db })
     }
 
-    pub fn snapshot(&mut self) -> Result<IndexerSnapshot> {
+    pub fn version(&mut self) -> Result<ProjectionVersion> {
+        let tx = self.db.transaction()?;
+        let version = projection_version(&tx)?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// Only IDs are needed for observation retention; avoid parsing job payloads.
+    pub fn open_ids(&mut self) -> Result<std::collections::BTreeSet<String>> {
+        let tx = self.db.transaction()?;
+        let ids = {
+            let mut query = tx.prepare("SELECT id FROM jobs ORDER BY id")?;
+            let mut ids = std::collections::BTreeSet::new();
+            for id in query.query_map([], |row| row.get::<_, String>(0))? {
+                ids.insert(id?);
+                ensure!(ids.len() <= MAX_JOBS, "Indexer job ID set exceeds capacity");
+            }
+            ids
+        };
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Reads one bounded page under one SQLite snapshot, with no network calls.
+    pub fn due_page(
+        &mut self,
+        now: u64,
+        after: Option<&str>,
+        limit: usize,
+        expected: Option<&ProjectionVersion>,
+    ) -> Result<DuePage> {
+        ensure!((1..=1000).contains(&limit), "invalid Indexer page size");
+        let tx = self.db.transaction()?;
+        let version = projection_version(&tx)?;
+        if let Some(expected) = expected {
+            ensure!(
+                expected.same_jobs(&version),
+                "Indexer jobs changed during pagination"
+            );
+        }
+        let rows = {
+            let mut query = tx.prepare("SELECT id, phase, json_extract(value, '$.current_outpoint.transactionId'), json_extract(value, '$.current_outpoint.index'), json_extract(value, '$.manifest.query_at') FROM jobs WHERE id > ?1 AND json_type(value, '$.manifest.query_at')='integer' AND json_extract(value, '$.manifest.query_at') <= ?2 ORDER BY id LIMIT ?3")?;
+            let mapped = query.query_map(
+                rusqlite::params![after.unwrap_or(""), now, limit as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u32>(3)?,
+                        row.get::<_, u64>(4)?,
+                    ))
+                },
+            )?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                let (id, phase, transaction, index, query_at) = row?;
+                ensure!(
+                    hex32(&id) && hex32(&transaction) && matches!(phase, 0 | 1),
+                    "invalid Indexer due projection"
+                );
+                rows.push(DueJob {
+                    id,
+                    phase: phase as u8,
+                    head: format!("{transaction}:{index}"),
+                    query_at,
+                });
+            }
+            rows
+        };
+        let next = if rows.len() == limit {
+            rows.last().map(|row| row.id.clone())
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(DuePage {
+            version,
+            rows,
+            next,
+        })
+    }
+
+    /// Reads and validates the full record only if its revision and head still match.
+    pub fn read_job(
+        &mut self,
+        id: &str,
+        head: &str,
+        expected: &ProjectionVersion,
+    ) -> Result<Option<JobRecord>> {
+        let tx = self.db.transaction()?;
+        let version = projection_version(&tx)?;
+        ensure!(
+            expected.same_jobs(&version),
+            "Indexer jobs changed before record read"
+        );
+        let row: Option<(i64, String)> = tx
+            .query_row("SELECT phase,value FROM jobs WHERE id=?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let record = if let Some((phase, value)) = row {
+            ensure!(
+                value.len() <= MAX_ROW_BYTES,
+                "Indexer job row exceeds capacity"
+            );
+            let record = JobRecord::parse(id, phase, &value)?;
+            let actual = format!(
+                "{}:{}",
+                record.current_outpoint.transaction_id, record.current_outpoint.index
+            );
+            if actual == head { Some(record) } else { None }
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub fn snapshot_due(&mut self, now: u64) -> Result<IndexerSnapshot> {
         let tx = self.db.transaction()?;
         let version: String = tx
             .query_row(
@@ -65,9 +238,22 @@ impl IndexerReader {
             })
             .context("Indexer cursor is missing")?;
         ensure!(hex32(&cursor), "invalid Indexer cursor");
+        let open_ids = {
+            let mut query = tx.prepare("SELECT id FROM jobs ORDER BY id")?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = std::collections::BTreeSet::new();
+            for id in rows {
+                ids.insert(id?);
+                ensure!(
+                    ids.len() <= MAX_JOBS,
+                    "Indexer job snapshot exceeds capacity"
+                );
+            }
+            ids
+        };
         let jobs = {
-            let mut query = tx.prepare("SELECT id,phase,value FROM jobs ORDER BY id")?;
-            let rows = query.query_map([], |row| {
+            let mut query = tx.prepare(DUE_SQL)?;
+            let rows = query.query_map([now], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -90,7 +276,11 @@ impl IndexerReader {
             jobs
         };
         tx.commit()?;
-        Ok(IndexerSnapshot { cursor, jobs })
+        Ok(IndexerSnapshot {
+            cursor,
+            jobs,
+            open_ids,
+        })
     }
 }
 
@@ -151,4 +341,74 @@ impl JobRecord {
 
 fn hex32(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::*;
+
+    #[test]
+    fn keyset_pages_are_bounded_and_reject_revision_changes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE jobs (id TEXT PRIMARY KEY, phase INTEGER, value TEXT);").unwrap();
+        db.execute("INSERT INTO meta VALUES ('cursor', ?1)", ["aa".repeat(32)])
+            .unwrap();
+        db.execute("INSERT INTO meta VALUES ('jobs_revision', '1')", [])
+            .unwrap();
+        for i in 0..300 {
+            let id = format!("{i:064x}");
+            let body = serde_json::json!({"manifest":{"query_at":1},"current_outpoint":{"transactionId":"bb".repeat(32),"index":i}}).to_string();
+            db.execute(
+                "INSERT INTO jobs VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, i % 2, body],
+            )
+            .unwrap();
+        }
+        let mut reader = IndexerReader { db };
+        let first = reader.due_page(1, None, 17, None).unwrap();
+        assert_eq!(first.rows.len(), 17);
+        let mut ids = Vec::new();
+        ids.extend(first.rows.iter().map(|row| row.id.clone()));
+        let mut after = first.next.clone();
+        while let Some(key) = after {
+            let page = reader
+                .due_page(1, Some(&key), 17, Some(&first.version))
+                .unwrap();
+            ids.extend(page.rows.iter().map(|row| row.id.clone()));
+            after = page.next;
+        }
+        assert_eq!(ids.len(), 300);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        reader
+            .db
+            .execute("UPDATE meta SET value='2' WHERE key='jobs_revision'", [])
+            .unwrap();
+        assert!(reader.due_page(1, None, 17, Some(&first.version)).is_err());
+    }
+
+    #[test]
+    fn future_jobs_are_not_passed_to_full_record_parser() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE jobs (id TEXT, phase INTEGER, value TEXT);")
+            .unwrap();
+        // Both rows are deliberately incomplete job records: only the due row
+        // should be selected for full parsing.
+        db.execute(
+            "INSERT INTO jobs VALUES ('due', 0, ?1)",
+            [r#"{"manifest":{"query_at":10}}"#],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO jobs VALUES ('future', 0, ?1)",
+            [r#"{"manifest":{"query_at":1000}}"#],
+        )
+        .unwrap();
+        let mut query = db.prepare(DUE_SQL).unwrap();
+        let ids: Vec<String> = query
+            .query_map([10], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids, ["due"]);
+    }
 }

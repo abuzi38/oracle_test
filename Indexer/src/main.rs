@@ -126,7 +126,7 @@ fn run() -> Result<()> {
                     return Err(error);
                 }
                 eprintln!("capture deferred; cursor retained: {error:#}");
-                thread::sleep(Duration::from_millis(config.poll_ms));
+                thread::sleep(Duration::from_millis(config.poll_ms.clamp(100, 1000)));
             }
         }
     }

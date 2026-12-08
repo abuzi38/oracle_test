@@ -19,5 +19,6 @@
   },
   "source_credentials_path": null,
   "max_fee_sompi": 1000000,
-  "poll_interval_ms": 3000
+  "poll_interval_ms": 250,
+  "lanes": {"api": 8, "rpc": 4, "signer": 8, "ready": 512}
 }

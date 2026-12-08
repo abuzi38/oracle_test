@@ -8,8 +8,8 @@ validation environment before publication.
 ## Automated gates
 
 ```sh
-python3 release/verify-release.py --archive /path/to/orakel-final-2.0-v2.0.4-linux-x86_64.tar.gz --public-key /path/to/trusted-release-key.pem
-python3 release/audit_release.py --archive /path/to/orakel-final-2.0-v2.0.4-linux-x86_64.tar.gz
+python3 release/verify-release.py --archive /path/to/orakel-final-2.0-v2.0.5-linux-x86_64.tar.gz --public-key /path/to/trusted-release-key.pem
+python3 release/audit_release.py --archive /path/to/orakel-final-2.0-v2.0.5-linux-x86_64.tar.gz
 ```
 
 The release verifier checks the manifest, exact member set, hashes, detached

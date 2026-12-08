@@ -78,6 +78,8 @@ impl Store {
                  status TEXT NOT NULL CHECK(status IN ('prepared','send_started','confirmed')),
                  accepting_block TEXT, acceptance_daa INTEGER, reward_sompi INTEGER
              );
+             CREATE INDEX IF NOT EXISTS intents_accepting_block ON intents(accepting_block);
+             CREATE INDEX IF NOT EXISTS intents_status_txid ON intents(status,txid);
              CREATE TABLE IF NOT EXISTS reservations (
                  outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL REFERENCES intents(txid) ON DELETE CASCADE
              );
@@ -328,12 +330,41 @@ impl Store {
         Ok(())
     }
 
+    /// Return jobs with live intents and whether a shared Stake spend is reserved.
+    pub fn pending_summary(&self) -> Result<(BTreeSet<String>, bool)> {
+        let mut statement = self.db.prepare(
+            "SELECT job_id,operation FROM intents WHERE status IN ('prepared','send_started')",
+        )?;
+        let mut jobs = BTreeSet::new();
+        let mut stake_busy = false;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (job, operation) = row?;
+            jobs.insert(job);
+            stake_busy |= matches!(operation.as_str(), "receipt" | "admit");
+        }
+        Ok((jobs, stake_busy))
+    }
+
     pub fn pending(&self) -> Result<Vec<PendingIntent>> {
+        self.pending_page(None, usize::MAX)
+    }
+
+    /// Stable keyset page; a final empty page ends a reconciliation pass.
+    pub fn pending_page(
+        &self,
+        after_txid: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PendingIntent>> {
+        ensure!(limit > 0, "page limit must be positive");
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.db.prepare(
             "SELECT txid,job_id,operation,head_outpoint,pre_submit_anchor,unsigned_json,status,node_key,admission_previous_pool_sompi
-            FROM intents WHERE status IN ('prepared','send_started') ORDER BY rowid",
+            FROM intents WHERE status IN ('prepared','send_started') AND txid>? ORDER BY txid LIMIT ?",
         )?;
-        stmt.query_map([], |row| {
+        stmt.query_map(params![after_txid.unwrap_or(""), limit], |row| {
             let raw: String = row.get(5)?;
             Ok((
                 row.get::<_, String>(0)?,
@@ -377,12 +408,28 @@ impl Store {
     }
 
     pub fn confirmed(&self) -> Result<Vec<ConfirmedIntent>> {
+        let mut rows = self.confirmed_page(None, usize::MAX)?;
+        rows.sort_by(|a, b| {
+            (a.proof.acceptance_daa_score, &a.intent.txid)
+                .cmp(&(b.proof.acceptance_daa_score, &b.intent.txid))
+        });
+        Ok(rows)
+    }
+
+    /// Stable keyset page for bounded orphan auditing.
+    pub fn confirmed_page(
+        &self,
+        after_txid: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ConfirmedIntent>> {
+        ensure!(limit > 0, "page limit must be positive");
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.db.prepare(
             "SELECT txid,job_id,operation,head_outpoint,pre_submit_anchor,unsigned_json,
              accepting_block,acceptance_daa,reward_sompi,node_key,admission_previous_pool_sompi
-             FROM intents WHERE status='confirmed' ORDER BY acceptance_daa,txid",
+             FROM intents WHERE status='confirmed' AND txid>? ORDER BY txid LIMIT ?",
         )?;
-        stmt.query_map([], |row| {
+        stmt.query_map(params![after_txid.unwrap_or(""), limit], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -430,6 +477,31 @@ impl Store {
             })
         })
         .collect()
+    }
+
+    pub fn has_unresolved(&self) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('prepared','send_started'))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn pending_identity(&self, txid: &str) -> Result<Option<(String, String, String)>> {
+        self.db.query_row("SELECT job_id,operation,pre_submit_anchor FROM intents WHERE txid=? AND status='send_started'", [txid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(Into::into)
+    }
+
+    pub fn confirmed_block(&self, txid: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT accepting_block FROM intents WHERE txid=? AND status='confirmed'",
+                [txid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn reserved_outpoints(&self) -> Result<BTreeSet<String>> {
@@ -556,17 +628,34 @@ impl Store {
             .context("reward total overflow")
     }
 
-    /// Caller supplies a DAA cutoff older than its verified reorg/finality horizon.
-    pub fn prune_resolved_before(&mut self, safe_daa: u64) -> Result<usize> {
+    /// Compact only confirmations audited after the durable recovery cursor
+    /// had advanced beyond their accepting block.
+    pub fn prune_audited_before(
+        &mut self,
+        safe_daa: u64,
+        audited: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<String>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let reward: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(reward_sompi),0) FROM intents
-            WHERE status='confirmed' AND acceptance_daa<?",
-            [safe_daa],
-            |row| row.get(0),
-        )?;
+        let mut reward = 0u64;
+        let mut removed = 0usize;
+        let batch: Vec<String> = audited.iter().take(64).cloned().collect();
+        for txid in &batch {
+            let row: Option<(u64, u64)> = tx.query_row(
+                "SELECT acceptance_daa,reward_sompi FROM intents WHERE txid=? AND status='confirmed'",
+                [txid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((daa, amount)) = row {
+                if daa < safe_daa {
+                    reward = reward
+                        .checked_add(amount)
+                        .context("compacted reward overflow")?;
+                    removed += tx.execute("DELETE FROM intents WHERE txid=? AND status='confirmed' AND acceptance_daa<?", params![txid, safe_daa])?;
+                }
+            }
+        }
         let current: String = tx.query_row(
             "SELECT value FROM meta WHERE key='earned_compacted_sompi'",
             [],
@@ -574,18 +663,15 @@ impl Store {
         )?;
         let next = current
             .parse::<u64>()?
-            .checked_add(u64::try_from(reward)?)
+            .checked_add(reward)
             .context("compacted reward overflow")?;
         tx.execute(
             "UPDATE meta SET value=? WHERE key='earned_compacted_sompi'",
             [next.to_string()],
         )?;
-        let removed = tx.execute(
-            "DELETE FROM intents WHERE status='confirmed' AND acceptance_daa<?",
-            [safe_daa],
-        )?;
         tx.commit()?;
-        Ok(removed)
+        debug_assert!(removed <= batch.len());
+        Ok(batch)
     }
 }
 
@@ -612,4 +698,173 @@ fn read_frozen(db: &Connection, job_id: &str, node_key: &str) -> Result<Option<F
 
 fn valid_hash(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+    #[test]
+    fn compaction_keeps_unaudited_confirmations_and_reward() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        for i in 1..=2 {
+            let txid = format!("{i:064x}");
+            let intent = PreparedIntent {
+                txid: txid.clone(),
+                job_id: format!("job{i}"),
+                operation: "receipt".into(),
+                head_outpoint: format!("head{i}"),
+                pre_submit_anchor: "aa".repeat(32),
+                node_key: "bb".repeat(32),
+                admission_previous_pool_sompi: None,
+                unsigned_transaction: serde_json::json!({}),
+            };
+            assert!(
+                store
+                    .reserve_intent(&intent, &[format!("input{i}")])
+                    .unwrap()
+            );
+            store.mark_send_started(&txid).unwrap();
+            store
+                .confirm(
+                    &txid,
+                    &AcceptedProof {
+                        accepting_block: "cc".repeat(32),
+                        acceptance_daa_score: 42,
+                        reward_sompi: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let audited = [format!("{:064x}", 1)].into_iter().collect();
+        assert_eq!(store.prune_audited_before(43, &audited).unwrap().len(), 1);
+        assert_eq!(store.confirmed_page(None, 10).unwrap().len(), 1);
+        assert_eq!(store.earned_reward_sompi().unwrap(), 0);
+    }
+    #[test]
+    fn restart_preserves_sent_intent_and_input_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let intent = PreparedIntent {
+            txid: "11".repeat(32),
+            job_id: "job".into(),
+            operation: "receipt".into(),
+            head_outpoint: "head".into(),
+            pre_submit_anchor: "aa".repeat(32),
+            node_key: "bb".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: serde_json::json!({}),
+        };
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert!(store.reserve_intent(&intent, &["input".into()]).unwrap());
+            store.mark_send_started(&intent.txid).unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.pending_page(None, 1).unwrap()[0].status,
+            "send_started"
+        );
+        assert!(store.mark_send_started(&intent.txid).is_err());
+        assert!(store.cancel_prepared(&intent.txid).is_err());
+        assert!(store.reserved_outpoints().unwrap().contains("input"));
+        store
+            .confirm(
+                &intent.txid,
+                &AcceptedProof {
+                    accepting_block: "cc".repeat(32),
+                    acceptance_daa_score: 42,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.confirmed_page(None, 1).unwrap()[0].intent.txid,
+            intent.txid
+        );
+    }
+
+    #[test]
+    fn pending_summary_includes_prepared_and_sent_without_parsing_unsigned_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        for (i, operation) in [(1, "activate"), (2, "receipt"), (3, "admit")] {
+            let intent = PreparedIntent {
+                txid: format!("{i:064x}"),
+                job_id: format!("job{i}"),
+                operation: operation.into(),
+                head_outpoint: format!("head{i}"),
+                pre_submit_anchor: "aa".repeat(32),
+                node_key: "bb".repeat(32),
+                admission_previous_pool_sompi: if operation == "admit" { Some(1) } else { None },
+                unsigned_transaction: serde_json::json!({}),
+            };
+            assert!(
+                store
+                    .reserve_intent(&intent, &[format!("input{i}")])
+                    .unwrap()
+            );
+            if i == 2 {
+                store.mark_send_started(&intent.txid).unwrap();
+            }
+        }
+        store
+            .db
+            .execute("UPDATE intents SET unsigned_json='invalid'", [])
+            .unwrap();
+        let (jobs, stake_busy) = store.pending_summary().unwrap();
+        assert_eq!(
+            jobs,
+            ["job1".to_string(), "job2".to_string(), "job3".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert!(stake_busy);
+        store
+            .db
+            .execute("DELETE FROM intents WHERE job_id IN ('job2','job3')", [])
+            .unwrap();
+        assert_eq!(
+            store.pending_summary().unwrap(),
+            (["job1".to_string()].into_iter().collect(), false)
+        );
+    }
+
+    #[test]
+    fn pending_pages_visit_all_intents_in_stable_bounded_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        for i in 0..300 {
+            let intent = PreparedIntent {
+                txid: format!("{i:064x}"),
+                job_id: format!("job{i}"),
+                operation: "receipt".into(),
+                head_outpoint: format!("head{i}"),
+                pre_submit_anchor: "aa".repeat(32),
+                node_key: "bb".repeat(32),
+                admission_previous_pool_sompi: None,
+                unsigned_transaction: serde_json::json!({}),
+            };
+            assert!(
+                store
+                    .reserve_intent(&intent, &[format!("input{i}")])
+                    .unwrap()
+            );
+            store.mark_send_started(&intent.txid).unwrap();
+        }
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = store.pending_page(cursor.as_deref(), 17).unwrap();
+            assert!(page.len() <= 17);
+            if page.is_empty() {
+                break;
+            }
+            cursor = Some(page.last().unwrap().intent.txid.clone());
+            seen.extend(page.into_iter().map(|p| p.intent.txid));
+        }
+        assert_eq!(seen.len(), 300);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(store.reserved_outpoints().unwrap().len(), 300);
+    }
 }
