@@ -190,7 +190,18 @@ impl ChainVerifier {
             let added = chain["addedChainBlockHashes"]
                 .as_array()
                 .context("added chain path missing")?;
-            ensure!(!added.is_empty(), "selected chain did not advance to tip");
+            if added.is_empty() {
+                ensure!(removed.is_empty(), "selected chain did not advance to tip");
+                let fresh_tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+                    .as_str()
+                    .context("fresh selected tip missing")?
+                    .to_owned();
+                ensure!(
+                    fresh_tip == current,
+                    "selected chain did not advance to tip"
+                );
+                break;
+            }
             let mut reached = false;
             for block in added {
                 let hash = block.as_str().context("added block hash missing")?;
@@ -402,6 +413,56 @@ mod tests {
         let health = verifier.cursor_health(&"aa".repeat(32)).unwrap();
         assert_eq!(health.tip, "cc".repeat(32));
         assert_eq!(health.lag, 2);
+    }
+
+    #[test]
+    fn cursor_health_accepts_empty_page_only_when_cursor_is_fresh_tip() {
+        struct TipMovesToCursor {
+            reads: AtomicUsize,
+            removed: bool,
+            fresh_tip_is_cursor: bool,
+        }
+        impl Rpc for TipMovesToCursor {
+            fn call(&self, method: &str, _: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => {
+                        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                        let tip = if read == 0 {
+                            "bb".repeat(32)
+                        } else if self.fresh_tip_is_cursor {
+                            "aa".repeat(32)
+                        } else {
+                            "cc".repeat(32)
+                        };
+                        Ok(json!({"selectedTipHash":tip}))
+                    }
+                    "getVirtualChainFromBlock" => Ok(json!({
+                        "removedChainBlockHashes":if self.removed {vec!["aa".repeat(32)]} else {vec![]},
+                        "addedChainBlockHashes":[]
+                    })),
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let verifier = ChainVerifier::new(Arc::new(TipMovesToCursor {
+            reads: AtomicUsize::new(0),
+            removed: false,
+            fresh_tip_is_cursor: true,
+        }));
+        let health = verifier.cursor_health(&"aa".repeat(32)).unwrap();
+        assert_eq!(health.tip, "aa".repeat(32));
+        assert_eq!(health.lag, 0);
+
+        for (removed, fresh_tip_is_cursor) in [(true, true), (false, false)] {
+            let verifier = ChainVerifier::new(Arc::new(TipMovesToCursor {
+                reads: AtomicUsize::new(0),
+                removed,
+                fresh_tip_is_cursor,
+            }));
+            assert!(verifier.cursor_health(&"aa".repeat(32)).is_err());
+        }
     }
 }
 
