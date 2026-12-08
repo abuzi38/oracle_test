@@ -15,6 +15,35 @@ const MAX_REMOVED: usize = 256;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MERGE_BLOCKS: usize = 4096;
 
+/// A selected-chain change observed between capture and pre-commit validation.
+/// Retrying this result is safe because no cursor or projection change was made.
+#[derive(Debug)]
+pub enum CaptureRace {
+    ReorganizationChanged,
+    ReplacementBranchChanged,
+}
+
+impl std::fmt::Display for CaptureRace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReorganizationChanged => {
+                write!(
+                    formatter,
+                    "reorganization changed during validation; cursor retained"
+                )
+            }
+            Self::ReplacementBranchChanged => {
+                write!(
+                    formatter,
+                    "replacement branch changed during validation; cursor retained"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CaptureRace {}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TxMeta {
     pub txid: String,
@@ -276,19 +305,18 @@ impl Source {
                 "getVirtualChainFromBlock",
                 &json!({"startHash":cursor,"includeAcceptedTransactionIds":false}),
             )?;
-            ensure!(
-                hashes(&fresh["removedChainBlockHashes"])? == batch.removed,
-                "reorganization changed during validation; cursor retained"
-            );
+            if hashes(&fresh["removedChainBlockHashes"])? != batch.removed {
+                return Err(CaptureRace::ReorganizationChanged.into());
+            }
             let fresh_added = hashes(&fresh["addedChainBlockHashes"])?;
-            ensure!(
-                fresh_added
-                    .iter()
-                    .take(batch.anchors.len())
-                    .map(String::as_str)
-                    .eq(batch.anchors.iter().map(|anchor| anchor.hash.as_str())),
-                "replacement branch changed during validation; cursor retained"
-            );
+            if !fresh_added
+                .iter()
+                .take(batch.anchors.len())
+                .map(String::as_str)
+                .eq(batch.anchors.iter().map(|anchor| anchor.hash.as_str()))
+            {
+                return Err(CaptureRace::ReplacementBranchChanged.into());
+            }
         }
         Ok(batch)
     }

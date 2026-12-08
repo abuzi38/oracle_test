@@ -1,6 +1,6 @@
 use anyhow::Result;
 use oracle_job_indexer::{
-    chain::Source,
+    chain::{CaptureRace, Source},
     store::{JobUpdate, Store},
 };
 use oracle_node::chain::rpc::Rpc;
@@ -59,6 +59,112 @@ fn missing_block_retains_cursor_and_projection() {
 #[test]
 fn changed_branch_retains_cursor_and_projection() {
     assert_capture_rejected(false);
+}
+
+struct ChangingTip {
+    calls: AtomicUsize,
+    first: Vec<String>,
+    fresh: Vec<String>,
+    fresh_removed: Vec<String>,
+}
+impl Rpc for ChangingTip {
+    fn call(&self, method: &str, request: &Value) -> Result<Value> {
+        Ok(match method {
+            "getInfo" => json!({"isSynced":true}),
+            "getBlockDagInfo" => json!({"networkName":"kaspa-mainnet"}),
+            "getVirtualChainFromBlock" => {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({"removedChainBlockHashes":[],"addedChainBlockHashes":self.first,
+                        "acceptedTransactionIds":self.first.iter().map(|hash|
+                            json!({"acceptingBlockHash":hash,"acceptedTransactionIds":[]})
+                        ).collect::<Vec<_>>()})
+                } else {
+                    json!({"removedChainBlockHashes":self.fresh_removed,"addedChainBlockHashes":self.fresh})
+                }
+            }
+            "getBlock" => {
+                let id = request["hash"].as_str().unwrap();
+                let position = self.first.iter().position(|hash| hash == id).unwrap();
+                let parent = if position == 0 {
+                    format!("{:064x}", 0)
+                } else {
+                    self.first[position - 1].clone()
+                };
+                json!({"block":{"verboseData":{"hash":id,"selectedParentHash":parent},
+                    "header":{"timestamp":position + 1,"daaScore":position + 1},
+                    "transactions":[]}})
+            }
+            _ => panic!("unexpected method {method}"),
+        })
+    }
+}
+
+fn changing_tip_with_removed(
+    first: Vec<String>,
+    fresh: Vec<String>,
+    fresh_removed: Vec<String>,
+) -> Result<oracle_job_indexer::chain::Batch> {
+    let mut source = Source::new(Arc::new(ChangingTip {
+        calls: AtomicUsize::new(0),
+        first,
+        fresh,
+        fresh_removed,
+    }));
+    source.poll(&format!("{:064x}", 0))
+}
+
+fn changing_tip(
+    first: Vec<String>,
+    fresh: Vec<String>,
+) -> Result<oracle_job_indexer::chain::Batch> {
+    changing_tip_with_removed(first, fresh, vec![])
+}
+
+#[test]
+fn tip_append_during_validation_keeps_captured_anchors() {
+    let first: Vec<_> = (1..=2).map(|n| format!("{n:064x}")).collect();
+    let mut fresh = first.clone();
+    fresh.push(format!("{:064x}", 3));
+    let batch = changing_tip(first.clone(), fresh).unwrap();
+    assert_eq!(
+        batch
+            .anchors
+            .iter()
+            .map(|anchor| &anchor.hash)
+            .collect::<Vec<_>>(),
+        first.iter().collect::<Vec<_>>()
+    );
+    assert!(!batch.more);
+}
+
+#[test]
+fn changed_committed_prefix_during_validation_defers_capture() {
+    let first: Vec<_> = (1..=2).map(|n| format!("{n:064x}")).collect();
+    let fresh = vec![first[0].clone(), format!("{:064x}", 9)];
+    let error = changing_tip(first, fresh).unwrap_err();
+    assert!(error.downcast_ref::<CaptureRace>().is_some());
+}
+
+#[test]
+fn changed_reorganization_during_validation_is_a_retryable_race() {
+    let first = vec![format!("{:064x}", 1)];
+    let error =
+        changing_tip_with_removed(first.clone(), first, vec![format!("{:064x}", 0)]).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CaptureRace>(),
+        Some(CaptureRace::ReorganizationChanged)
+    ));
+}
+
+#[test]
+fn changed_suffix_beyond_bounded_batch_keeps_captured_prefix() {
+    let first: Vec<_> = (1..=33).map(|n| format!("{n:064x}")).collect();
+    let mut fresh = first.clone();
+    fresh[32] = format!("{:064x}", 99);
+    let batch = changing_tip(first.clone(), fresh).unwrap();
+    assert_eq!(batch.anchors.len(), 32);
+    assert_eq!(batch.anchors.last().unwrap().hash, first[31]);
+    assert!(batch.more);
 }
 
 #[test]

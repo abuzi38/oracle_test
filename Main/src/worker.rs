@@ -33,6 +33,7 @@ use std::{
 pub enum Progress {
     Idle,
     CatchingUp,
+    IndexerCatchingUp,
     Frozen(String),
     Submitted(String),
     Reconciled(String),
@@ -543,7 +544,12 @@ impl Worker {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let version = self.indexer.version()?;
-        self.chain.cursor_health(&version.cursor)?;
+        if let Some(wait) = indexer_cursor_gate(&self.chain, &version.cursor, progress.clone())? {
+            // The Indexer keeps its last committed cursor while it validates a
+            // replacement branch. Wait for its next atomic projection update,
+            // but still report any acceptance already committed this step.
+            return Ok(wait);
+        }
         if self
             .scan_version
             .as_ref()
@@ -949,6 +955,20 @@ impl Worker {
     }
 }
 
+fn indexer_cursor_gate(
+    chain: &ChainVerifier,
+    cursor: &str,
+    completed_progress: Progress,
+) -> Result<Option<Progress>> {
+    if chain.selected_chain_delta(cursor)?.removed.is_empty() {
+        Ok(None)
+    } else if completed_progress == Progress::Idle {
+        Ok(Some(Progress::IndexerCatchingUp))
+    } else {
+        Ok(Some(completed_progress))
+    }
+}
+
 fn confirm_verified(
     store: &mut Store,
     txid: &str,
@@ -1149,6 +1169,54 @@ pub fn validate_admission_reward(
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    struct IndexerCursorRpc {
+        removed: bool,
+        rpc_error: bool,
+    }
+
+    impl Rpc for IndexerCursorRpc {
+        fn call(&self, method: &str, _: &Value) -> Result<Value> {
+            match method {
+                "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                "getVirtualChainFromBlock" if self.rpc_error => anyhow::bail!("RPC unavailable"),
+                "getVirtualChainFromBlock" => Ok(json!({
+                    "removedChainBlockHashes":if self.removed {vec!["aa".repeat(32)]} else {vec![]},
+                    "addedChainBlockHashes":["bb".repeat(32)]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn off_chain_indexer_cursor_waits_but_rpc_failure_remains_an_error() {
+        let cursor = "aa".repeat(32);
+        for (removed, rpc_error, progress, expected) in [
+            (
+                true,
+                false,
+                Progress::Idle,
+                Some(Some(Progress::IndexerCatchingUp)),
+            ),
+            (
+                true,
+                false,
+                Progress::Reconciled("tx".into()),
+                Some(Some(Progress::Reconciled("tx".into()))),
+            ),
+            (false, false, Progress::Idle, Some(None)),
+            (false, true, Progress::Idle, None),
+        ] {
+            let chain = ChainVerifier::new(Arc::new(IndexerCursorRpc { removed, rpc_error }));
+            assert_eq!(
+                indexer_cursor_gate(&chain, &cursor, progress).ok(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn selected_old_head_allows_only_a_new_head_into_job_queue() {

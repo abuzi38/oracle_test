@@ -1,7 +1,11 @@
 //! Standalone read-only observer. It owns no wallet and submits no transactions.
 use anyhow::{Context, Result, bail};
 use oracle_job_indexer::{
-    chain::Source, config::Config, engine, protocol::Recognizer, store::Store,
+    chain::{CaptureRace, Source},
+    config::Config,
+    engine,
+    protocol::Recognizer,
+    store::Store,
 };
 use oracle_node::chain::rpc::{DirectRpc, Rpc};
 use serde_json::json;
@@ -97,6 +101,7 @@ fn run() -> Result<()> {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
     }
+    let mut consecutive_races = 0;
     loop {
         if STOP.load(Ordering::Relaxed) {
             break;
@@ -105,6 +110,7 @@ fn run() -> Result<()> {
         let result = capture(&mut source, &mut store, &recognizer);
         match result {
             Ok((anchors, changes, more)) => {
+                consecutive_races = 0;
                 if command == "once" {
                     println!(
                         "{}",
@@ -126,11 +132,28 @@ fn run() -> Result<()> {
                     return Err(error);
                 }
                 eprintln!("capture deferred; cursor retained: {error:#}");
-                thread::sleep(Duration::from_millis(config.poll_ms.clamp(100, 1000)));
+                let delay = retry_delay(&error, config.poll_ms, &mut consecutive_races);
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
             }
         }
     }
     Ok(())
+}
+
+fn retry_delay(error: &anyhow::Error, poll_ms: u64, consecutive_races: &mut usize) -> Duration {
+    if error.downcast_ref::<CaptureRace>().is_some() {
+        *consecutive_races = consecutive_races.saturating_add(1);
+        if *consecutive_races <= 3 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(100)
+        }
+    } else {
+        *consecutive_races = 0;
+        Duration::from_millis(poll_ms.clamp(100, 1000))
+    }
 }
 
 fn capture(
@@ -163,4 +186,43 @@ fn lock_database(path: &Path) -> Result<File> {
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     anyhow::ensure!(result == 0, "another capture process owns this database");
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oracle_job_indexer::chain::CaptureRace;
+
+    #[test]
+    fn validation_races_retry_immediately_then_back_off_briefly() {
+        let race = anyhow::Error::new(CaptureRace::ReplacementBranchChanged);
+        let mut consecutive = 0;
+        for _ in 0..3 {
+            assert_eq!(retry_delay(&race, 1000, &mut consecutive), Duration::ZERO);
+        }
+        assert_eq!(
+            retry_delay(&race, 1000, &mut consecutive),
+            Duration::from_millis(100)
+        );
+        assert_eq!(consecutive, 4);
+    }
+
+    #[test]
+    fn other_errors_keep_configured_backoff_and_reset_race_count() {
+        let race = anyhow::Error::new(CaptureRace::ReplacementBranchChanged);
+        let reorganization = anyhow::Error::new(CaptureRace::ReorganizationChanged);
+        let other = anyhow::anyhow!("RPC unavailable");
+        let mut consecutive = 0;
+        assert_eq!(retry_delay(&race, 1000, &mut consecutive), Duration::ZERO);
+        assert_eq!(
+            retry_delay(&other, 1000, &mut consecutive),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(consecutive, 0);
+        assert_eq!(retry_delay(&race, 1000, &mut consecutive), Duration::ZERO);
+        assert_eq!(
+            retry_delay(&reorganization, 1000, &mut consecutive),
+            Duration::ZERO
+        );
+    }
 }
