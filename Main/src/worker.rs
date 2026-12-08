@@ -3,11 +3,11 @@ use crate::{
     chain::ChainVerifier,
     config::Config,
     indexer::IndexerReader,
-    recovery::find_accepted,
+    recovery::{ChainAcceptance, accepting_block_orphaned, find_accepted_through_cursor},
     signer_ipc::{SignerClient, SignerResponse},
     sources,
     stake::{discover_receipt, discover_stake, prepared_inputs, select_funding},
-    store::{AcceptedProof, PreparedIntent, Store},
+    store::{AcceptedProof, ConfirmedIntent, PreparedIntent, Store},
 };
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -21,10 +21,194 @@ use oracle_node::{
 use serde_json::Value;
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::{BTreeSet, VecDeque},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const PENDING_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+
+struct PendingScanResult {
+    txid: String,
+    anchor: String,
+    generation: u64,
+    proof: Result<Option<ChainAcceptance>>,
+}
+
+struct ScanInFlight {
+    txid: String,
+    anchor: String,
+    generation: u64,
+    receiver: Receiver<PendingScanResult>,
+}
+
+/// One read-only acceptance lookup at a time; the financial journal stays on the main thread.
+struct PendingScanner {
+    active: Option<ScanInFlight>,
+    next_scan_at: Option<Instant>,
+}
+
+struct ConfirmedScanResult {
+    txid: String,
+    block: String,
+    orphaned: Result<bool>,
+}
+
+struct ConfirmedScanInFlight {
+    txid: String,
+    block: String,
+    receiver: Receiver<ConfirmedScanResult>,
+}
+
+struct ConfirmedScanner {
+    queue: VecDeque<(String, String)>,
+    active: Option<ConfirmedScanInFlight>,
+    next_scan_at: Option<Instant>,
+}
+
+impl ConfirmedScanner {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            active: None,
+            next_scan_at: None,
+        }
+    }
+
+    fn start(&mut self, rpc: Arc<dyn Rpc>, now: Instant) -> Result<bool> {
+        if self.active.is_some() || self.next_scan_at.is_some_and(|deadline| now < deadline) {
+            return Ok(false);
+        }
+        let Some((txid, block)) = self.queue.pop_front() else {
+            return Ok(false);
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let scan_txid = txid.clone();
+        let scan_block = block.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("oracle-confirmed-scan".into())
+            .spawn(move || {
+                let orphaned = accepting_block_orphaned(rpc.as_ref(), &scan_block);
+                let _ = sender.send(ConfirmedScanResult {
+                    txid: scan_txid,
+                    block: scan_block,
+                    orphaned,
+                });
+            })
+        {
+            self.queue.push_front((txid, block));
+            return Err(error.into());
+        }
+        self.active = Some(ConfirmedScanInFlight {
+            txid,
+            block,
+            receiver,
+        });
+        Ok(true)
+    }
+
+    fn poll(&mut self) -> Option<ConfirmedScanResult> {
+        let active = self.active.as_ref()?;
+        match active.receiver.try_recv() {
+            Ok(result) => {
+                self.active = None;
+                self.next_scan_at = Some(Instant::now() + PENDING_SCAN_INTERVAL);
+                Some(result)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                let active = self.active.take()?;
+                self.next_scan_at = Some(Instant::now() + PENDING_SCAN_INTERVAL);
+                Some(ConfirmedScanResult {
+                    txid: active.txid,
+                    block: active.block,
+                    orphaned: Err(anyhow::anyhow!(
+                        "background orphan scan ended without a result"
+                    )),
+                })
+            }
+        }
+    }
+}
+
+fn confirmed_compaction_ready(scanner: &ConfirmedScanner) -> bool {
+    scanner.queue.is_empty() && scanner.active.is_none()
+}
+
+fn pending_result_current(result: &PendingScanResult, generation: u64) -> bool {
+    result.generation == generation
+}
+
+impl PendingScanner {
+    fn new() -> Self {
+        Self {
+            active: None,
+            next_scan_at: None,
+        }
+    }
+
+    fn start(
+        &mut self,
+        rpc: Arc<dyn Rpc>,
+        txid: String,
+        anchor: String,
+        cursor: String,
+        now: Instant,
+        generation: u64,
+    ) -> Result<bool> {
+        if self.active.is_some() || self.next_scan_at.is_some_and(|deadline| now < deadline) {
+            return Ok(false);
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let scan_txid = txid.clone();
+        let scan_anchor = anchor.clone();
+        std::thread::Builder::new()
+            .name("oracle-pending-scan".into())
+            .spawn(move || {
+                let proof =
+                    find_accepted_through_cursor(rpc.as_ref(), &scan_anchor, &scan_txid, &cursor);
+                let _ = sender.send(PendingScanResult {
+                    txid: scan_txid,
+                    anchor: scan_anchor,
+                    generation,
+                    proof,
+                });
+            })?;
+        self.active = Some(ScanInFlight {
+            txid,
+            anchor,
+            generation,
+            receiver,
+        });
+        self.next_scan_at = Some(now + PENDING_SCAN_INTERVAL);
+        Ok(true)
+    }
+
+    fn poll(&mut self) -> Option<PendingScanResult> {
+        let active = self.active.as_ref()?;
+        match active.receiver.try_recv() {
+            Ok(result) => {
+                self.active = None;
+                Some(result)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                let active = self.active.take()?;
+                Some(PendingScanResult {
+                    txid: active.txid,
+                    anchor: active.anchor,
+                    generation: active.generation,
+                    proof: Err(anyhow::anyhow!(
+                        "background acceptance scan ended without a result"
+                    )),
+                })
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Progress {
@@ -45,12 +229,23 @@ pub struct Worker {
     signer: SignerClient,
     http: HttpWorker,
     cancel: Cancellation,
+    pending_scanner: PendingScanner,
+    confirmed_scanner: ConfirmedScanner,
+    last_scanned_txid: Option<String>,
+    reorg_generation: u64,
 }
 
 impl Worker {
     pub fn new(config: Config, rpc: Arc<dyn Rpc>) -> Result<Self> {
         let indexer = IndexerReader::open(&config.indexer_db)?;
         let store = Store::open(&config.journal_db)?;
+        let mut confirmed_scanner = ConfirmedScanner::new();
+        confirmed_scanner.queue.extend(
+            store
+                .confirmed()?
+                .into_iter()
+                .map(|confirmed| (confirmed.intent.txid, confirmed.proof.accepting_block)),
+        );
         let chain = ChainVerifier::new(Arc::clone(&rpc));
         let signer = SignerClient::new(
             config.signer_socket.clone(),
@@ -78,6 +273,10 @@ impl Worker {
             signer,
             http,
             cancel: Cancellation::default(),
+            pending_scanner: PendingScanner::new(),
+            confirmed_scanner,
+            last_scanned_txid: None,
+            reorg_generation: 0,
         })
     }
 
@@ -95,13 +294,19 @@ impl Worker {
 
     /// Resolve stored IDs first. A sent intent with no acceptance remains reserved.
     pub fn reconcile_pending(&mut self) -> Result<Progress> {
-        if let Some(cursor) = self.store.reorg_cursor()? {
+        let durable_cursor = if let Some(cursor) = self.store.reorg_cursor()? {
             let mut cursor = cursor;
             let mut caught_up = false;
             for _ in 0..32 {
                 let page = self.chain.selected_chain_page(&cursor)?;
                 if page.cursor != cursor {
                     self.store.apply_reorg(&page.removed, &page.cursor)?;
+                    if !page.removed.is_empty() {
+                        self.reorg_generation = self
+                            .reorg_generation
+                            .checked_add(1)
+                            .context("reorg generation exhausted")?;
+                    }
                     cursor = page.cursor;
                 }
                 if cursor == page.tip {
@@ -112,84 +317,112 @@ impl Worker {
             if !caught_up {
                 return Ok(Progress::CatchingUp);
             }
+            cursor
         } else {
-            for confirmed in self.store.confirmed()? {
-                let current = find_accepted(
-                    self.rpc.as_ref(),
-                    &confirmed.intent.pre_submit_anchor,
-                    &confirmed.intent.txid,
-                )?;
-                if current.as_ref().map(|proof| &proof.accepting_block)
-                    != Some(&confirmed.proof.accepting_block)
-                {
-                    self.store.rollback_confirmation(
-                        &confirmed.intent.txid,
-                        &confirmed.proof.accepting_block,
-                    )?;
-                }
-            }
             let tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
                 .as_str()
                 .context("selected tip missing")?
                 .to_owned();
             self.chain.cursor_health(&tip)?;
             self.store.set_reorg_cursor(&tip)?;
+            tip
+        };
+        if let Some(result) = self.confirmed_scanner.poll() {
+            let current = confirmation_still_current(&self.store.confirmed()?, &result);
+            if current {
+                match result.orphaned {
+                    Ok(true) => self
+                        .store
+                        .rollback_confirmation(&result.txid, &result.block)?,
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "event":"oracle_main_confirmed_scan_error",
+                                "txid":result.txid,
+                                "error":error.to_string(),
+                            })
+                        );
+                        self.confirmed_scanner
+                            .queue
+                            .push_back((result.txid, result.block));
+                    }
+                }
+            }
+        }
+        if self.pending_scanner.active.is_none() {
+            self.confirmed_scanner
+                .start(Arc::clone(&self.rpc), Instant::now())?;
         }
         let current_daa =
             decimal(&self.rpc.call("getBlockDagInfo", &json!({}))?["virtualDaaScore"])?;
         let finality = kaspa_consensus_core::config::params::MAINNET_PARAMS.finality_depth();
-        self.store
-            .prune_resolved_before(current_daa.saturating_sub(finality))?;
+        // A confirmed reward must remain reversible until its startup orphan
+        // proof has completed. Errors stay queued, so compaction remains off.
+        if confirmed_compaction_ready(&self.confirmed_scanner) {
+            self.store
+                .prune_resolved_before(current_daa.saturating_sub(finality))?;
+        }
+        let pending = self.store.pending()?;
         let mut unresolved = None;
-        let mut reconciled = None;
-        for pending in self.store.pending()? {
+        let mut sent = Vec::new();
+        for pending in &pending {
             if pending.status == "prepared" {
                 self.store.cancel_prepared(&pending.intent.txid)?;
                 continue;
             }
-            let lookup = match find_accepted(
-                self.rpc.as_ref(),
-                &pending.intent.pre_submit_anchor,
-                &pending.intent.txid,
-            ) {
-                Ok(lookup) => lookup,
-                Err(error) if transient_acceptance_scan(&error) => {
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "event":"oracle_main_pending_scan_error",
-                            "txid":pending.intent.txid,
-                            "error":error.to_string(),
-                        })
-                    );
-                    unresolved.get_or_insert(pending.intent.txid);
-                    continue;
+            unresolved.get_or_insert_with(|| pending.intent.txid.clone());
+            sent.push(pending);
+        }
+        if let Some(result) = self.pending_scanner.poll() {
+            if pending_result_current(&result, self.reorg_generation) {
+                if let Some(current) = sent.iter().find(|pending| {
+                    pending.intent.txid == result.txid
+                        && pending.intent.pre_submit_anchor == result.anchor
+                }) {
+                    let lookup = pending_lookup_or_unresolved(&result.txid, result.proof);
+                    if let Some(proof) = lookup {
+                        let accepting_block = proof.accepting_block.clone();
+                        self.store.confirm(
+                            &result.txid,
+                            &AcceptedProof {
+                                accepting_block: proof.accepting_block,
+                                acceptance_daa_score: proof.acceptance_daa_score,
+                                reward_sompi: if current.intent.operation == "admit" {
+                                    fifty::REWARD
+                                } else {
+                                    0
+                                },
+                            },
+                        )?;
+                        self.confirmed_scanner
+                            .queue
+                            .push_back((result.txid.clone(), accepting_block));
+                        return Ok(Progress::Reconciled(result.txid));
+                    }
                 }
-                Err(error) => return Err(error),
-            };
-            let Some(proof) = lookup else {
-                unresolved.get_or_insert(pending.intent.txid);
-                continue;
-            };
-            self.store.confirm(
-                &pending.intent.txid,
-                &AcceptedProof {
-                    accepting_block: proof.accepting_block,
-                    acceptance_daa_score: proof.acceptance_daa_score,
-                    reward_sompi: if pending.intent.operation == "admit" {
-                        fifty::REWARD
-                    } else {
-                        0
-                    },
-                },
-            )?;
-            reconciled.get_or_insert(pending.intent.txid);
+            }
         }
-        if let Some(txid) = reconciled {
-            Ok(Progress::Reconciled(txid))
-        } else {
-            Ok(unresolved.map_or(Progress::Idle, Progress::Unresolved))
+        if !sent.is_empty() && self.confirmed_scanner.active.is_none() {
+            let next = self
+                .last_scanned_txid
+                .as_ref()
+                .and_then(|last| sent.iter().position(|pending| &pending.intent.txid == last))
+                .map_or(0, |position| (position + 1) % sent.len());
+            let intent = &sent[next].intent;
+            if self.pending_scanner.start(
+                Arc::clone(&self.rpc),
+                intent.txid.clone(),
+                intent.pre_submit_anchor.clone(),
+                durable_cursor,
+                Instant::now(),
+                self.reorg_generation,
+            )? {
+                self.last_scanned_txid = Some(intent.txid.clone());
+            }
         }
+        Ok(unresolved.map_or(Progress::Idle, Progress::Unresolved))
     }
 
     /// Process at most one financial action per turn to bound wallet exposure.
@@ -516,36 +749,14 @@ impl Worker {
                     "txid":preview["txid"],
                 }
             });
-            match self.signer.submit_oracle(&request, &txid)? {
-                SignerResponse::Accepted(proof) => {
-                    ensure!(
-                        proof.fee_sompi <= self.config.max_fee_sompi,
-                        "Signer fee exceeds Main ceiling"
-                    );
-                    let accepted = find_accepted(self.rpc.as_ref(), &anchor, &txid)?
-                        .context("Signer acceptance is not on current selected chain")?;
-                    ensure!(
-                        proof.accepting_block == accepted.accepting_block,
-                        "Signer acceptance anchor changed"
-                    );
-                    self.store.confirm(
-                        &txid,
-                        &AcceptedProof {
-                            accepting_block: accepted.accepting_block,
-                            acceptance_daa_score: accepted.acceptance_daa_score,
-                            reward_sompi: if action == Action::Admit {
-                                fifty::REWARD
-                            } else {
-                                0
-                            },
-                        },
-                    )?;
-                    return Ok(Progress::Submitted(txid));
-                }
-                SignerResponse::Failed { code, message } => {
-                    anyhow::bail!("Signer {code}: {message}")
-                }
-            }
+            // The one-shot Signer call has completed. Keep this durable
+            // send_started intent reserved until the background DAG scan
+            // independently confirms it on the Main thread.
+            return accepted_signer_reply(
+                self.signer.submit_oracle(&request, &txid)?,
+                &txid,
+                self.config.max_fee_sompi,
+            );
         }
         Ok(Progress::Idle)
     }
@@ -558,14 +769,65 @@ fn report_job_error(job_id: &str, error: &dyn std::fmt::Display) {
     );
 }
 
+fn accepted_signer_reply(
+    reply: SignerResponse,
+    txid: &str,
+    max_fee_sompi: u64,
+) -> Result<Progress> {
+    match reply {
+        SignerResponse::Accepted(proof) => {
+            ensure!(
+                proof.fee_sompi <= max_fee_sompi,
+                "Signer fee exceeds Main ceiling"
+            );
+            ensure!(proof.txid == txid, "Signer transaction ID differs");
+            Ok(Progress::Submitted(txid.to_owned()))
+        }
+        SignerResponse::Failed { code, message } => {
+            anyhow::bail!("Signer {code}: {message}")
+        }
+    }
+}
+
 fn transient_acceptance_scan(error: &anyhow::Error) -> bool {
     matches!(
         error.to_string().as_str(),
         "accepted chain scan did not reach selected tip"
             | "accepted chain scan did not advance"
             | "accepted chain scan exceeded batch budget"
+            | "accepted chain scan timed out"
             | "acceptance branch changed during verification"
+            | "acceptance cursor not on sampled selected chain"
+            | "acceptance cursor was removed"
+            | "accepted chain scan did not reach acceptance cursor"
     )
+}
+
+fn pending_lookup_or_unresolved(
+    txid: &str,
+    proof: Result<Option<ChainAcceptance>>,
+) -> Option<ChainAcceptance> {
+    match proof {
+        Ok(lookup) => lookup,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"oracle_main_pending_scan_error",
+                    "txid":txid,
+                    "error":error.to_string(),
+                    "known_transient":transient_acceptance_scan(&error),
+                })
+            );
+            None
+        }
+    }
+}
+
+fn confirmation_still_current(confirmed: &[ConfirmedIntent], result: &ConfirmedScanResult) -> bool {
+    confirmed.iter().any(|current| {
+        current.intent.txid == result.txid && current.proof.accepting_block == result.block
+    })
 }
 
 fn decimal(value: &Value) -> Result<u64> {
@@ -674,4 +936,227 @@ pub fn validate_admission_reward(
         "admission reward recipient differs"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod pending_scan_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn accepted_signer_reply_returns_without_chain_lookup() {
+        let txid = "cc".repeat(32);
+        let reply = SignerResponse::Accepted(crate::signer_ipc::AcceptedProof {
+            txid: txid.clone(),
+            accepting_block: "bb".repeat(32),
+            fee_sompi: 10,
+        });
+        assert_eq!(
+            accepted_signer_reply(reply, &txid, 10).unwrap(),
+            Progress::Submitted(txid)
+        );
+    }
+
+    #[test]
+    fn stale_confirmed_scan_result_cannot_rollback_current_confirmation() {
+        let txid = "cc".repeat(32);
+        let current_block = "bb".repeat(32);
+        let confirmed = vec![ConfirmedIntent {
+            intent: PreparedIntent {
+                txid: txid.clone(),
+                job_id: "job".into(),
+                operation: "activate".into(),
+                head_outpoint: "head:0".into(),
+                pre_submit_anchor: "aa".repeat(32),
+                node_key: "dd".repeat(32),
+                admission_previous_pool_sompi: None,
+                unsigned_transaction: Value::Null,
+            },
+            proof: AcceptedProof {
+                accepting_block: current_block.clone(),
+                acceptance_daa_score: 7,
+                reward_sompi: 0,
+            },
+        }];
+        let mut result = ConfirmedScanResult {
+            txid,
+            block: current_block,
+            orphaned: Ok(true),
+        };
+        assert!(confirmation_still_current(&confirmed, &result));
+        result.block = "ee".repeat(32);
+        assert!(!confirmation_still_current(&confirmed, &result));
+    }
+
+    struct SlowOrphan {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl Rpc for SlowOrphan {
+        fn call(&self, method: &str, _request: &Value) -> Result<Value> {
+            ensure!(method == "getVirtualChainFromBlock");
+            self.entered.wait();
+            self.release.wait();
+            Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
+        }
+    }
+
+    #[test]
+    fn startup_confirmed_scan_does_not_wait_for_orphan_rpc() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let rpc: Arc<dyn Rpc> = Arc::new(SlowOrphan {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let mut scanner = ConfirmedScanner::new();
+        scanner.queue.push_back(("cc".repeat(32), "bb".repeat(32)));
+        assert!(scanner.start(rpc, Instant::now()).unwrap());
+        entered.wait();
+        assert!(scanner.poll().is_none());
+        release.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Some(result) = scanner.poll() {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "orphan scan did not finish");
+            std::thread::yield_now();
+        };
+        assert!(!result.orphaned.unwrap());
+    }
+
+    #[test]
+    fn confirmed_compaction_waits_for_all_startup_proofs_and_error_retries() {
+        let mut scanner = ConfirmedScanner::new();
+        scanner.queue.push_back(("cc".repeat(32), "bb".repeat(32)));
+        assert!(!confirmed_compaction_ready(&scanner));
+        let (sender, receiver) = mpsc::sync_channel(1);
+        scanner.queue.clear();
+        scanner.active = Some(ConfirmedScanInFlight {
+            txid: "cc".repeat(32),
+            block: "bb".repeat(32),
+            receiver,
+        });
+        assert!(!confirmed_compaction_ready(&scanner));
+        drop(sender);
+        let failed = scanner.poll().unwrap();
+        assert!(failed.orphaned.is_err());
+        scanner.queue.push_back((failed.txid, failed.block));
+        assert!(!confirmed_compaction_ready(&scanner));
+        scanner.queue.clear();
+        assert!(confirmed_compaction_ready(&scanner));
+    }
+
+    #[test]
+    fn pending_acceptance_from_previous_reorg_generation_is_discarded() {
+        let result = PendingScanResult {
+            txid: "cc".repeat(32),
+            anchor: "aa".repeat(32),
+            generation: 4,
+            proof: Ok(Some(ChainAcceptance {
+                accepting_block: "bb".repeat(32),
+                acceptance_daa_score: 9,
+            })),
+        };
+        assert!(pending_result_current(&result, 4));
+        assert!(!pending_result_current(&result, 5));
+    }
+
+    #[test]
+    fn unknown_background_rpc_error_keeps_pending_lookup_unresolved() {
+        let lookup =
+            pending_lookup_or_unresolved("cc", Err(anyhow::anyhow!("RPC connection timed out")));
+        assert!(lookup.is_none());
+    }
+
+    struct SlowChain {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl Rpc for SlowChain {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let tip = "bb".repeat(32);
+            match method {
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":tip})),
+                "getVirtualChainFromBlock" => {
+                    if request["startHash"] == "aa".repeat(32) {
+                        self.entered.wait();
+                        self.release.wait();
+                        Ok(json!({
+                            "addedChainBlockHashes":[tip.clone()],
+                            "removedChainBlockHashes":[],
+                            "acceptedTransactionIds":[{
+                                "acceptingBlockHash":tip,"acceptedTransactionIds":[]
+                            }]
+                        }))
+                    } else {
+                        ensure!(request["startHash"] == tip);
+                        ensure!(request["includeAcceptedTransactionIds"] == false);
+                        Ok(json!({"addedChainBlockHashes":[],"removedChainBlockHashes":[]}))
+                    }
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_acceptance_scan_keeps_main_thread_free_and_runs_only_once() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let rpc: Arc<dyn Rpc> = Arc::new(SlowChain {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let mut scanner = PendingScanner::new();
+        let txid = "cc".repeat(32);
+        let anchor = "aa".repeat(32);
+        let now = std::time::Instant::now();
+        assert!(
+            scanner
+                .start(
+                    Arc::clone(&rpc),
+                    txid.clone(),
+                    anchor.clone(),
+                    "bb".repeat(32),
+                    now,
+                    0
+                )
+                .unwrap()
+        );
+        entered.wait();
+        assert!(scanner.poll().is_none());
+        assert!(
+            !scanner
+                .start(
+                    Arc::clone(&rpc),
+                    txid.clone(),
+                    anchor.clone(),
+                    "bb".repeat(32),
+                    now,
+                    0
+                )
+                .unwrap()
+        );
+        release.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Some(result) = scanner.poll() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline, "scan did not finish");
+            std::thread::yield_now();
+        };
+        assert_eq!(result.txid, txid);
+        assert_eq!(result.anchor, anchor);
+        assert!(result.proof.unwrap().is_none());
+        assert!(
+            !scanner
+                .start(rpc, txid, anchor, "bb".repeat(32), now, 0)
+                .unwrap()
+        );
+    }
 }

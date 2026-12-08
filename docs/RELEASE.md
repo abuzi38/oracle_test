@@ -9,15 +9,15 @@ for service in Indexer Signer Main; do
   (cd "$service" && cargo +1.94.0 check --locked --offline)
 done
 python3 release/build-release.py \
-  --version 2.0.1 \
+  --version 2.0.4 \
   --output dist \
   --protoc /path/to/protoc \
   --signing-key /protected/release-ed25519.pem
 python3 release/verify-release.py \
-  --archive dist/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz \
+  --archive dist/orakel-final-2.0-v2.0.4-linux-x86_64.tar.gz \
   --public-key /trusted/release.pub
 python3 release/audit_release.py \
-  --archive dist/orakel-final-2.0-v2.0.1-linux-x86_64.tar.gz
+  --archive dist/orakel-final-2.0-v2.0.4-linux-x86_64.tar.gz
 ```
 
 The archive contains three immutable OCI images, the release manager, wallet

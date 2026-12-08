@@ -145,7 +145,7 @@ impl ChainVerifier {
                 && dag["networkName"] == "kaspa-mainnet",
             "synchronized indexed Kaspa mainnet node required"
         );
-        let tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+        let mut tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
             .as_str()
             .context("selected tip missing")?
             .to_owned();
@@ -190,6 +190,11 @@ impl ChainVerifier {
                 .and_then(Value::as_str)
                 .context("selected chain page has no tail")?
                 .to_owned();
+            tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+                .as_str()
+                .context("selected tip missing after page")?
+                .to_owned();
+            ensure!(hex32(&tip), "invalid selected tip after page");
         }
         ensure!(current == tip, "selected chain scan did not reach tip");
         let latest = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
@@ -280,6 +285,52 @@ impl ChainVerifier {
             found = Some(expected.clone());
         }
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TipAdvancesDuringPage {
+        tip_reads: AtomicUsize,
+    }
+
+    impl Rpc for TipAdvancesDuringPage {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let start = "aa".repeat(32);
+            let sampled_tip = "bb".repeat(32);
+            let newer_tip = "cc".repeat(32);
+            match method {
+                "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                "getSelectedTipHash" => {
+                    let read = self.tip_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"selectedTipHash":if read == 0 {sampled_tip} else {newer_tip}}))
+                }
+                "getVirtualChainFromBlock" if request["startHash"] == start => Ok(json!({
+                    "removedChainBlockHashes":[],
+                    "addedChainBlockHashes":[sampled_tip,newer_tip]
+                })),
+                "getVirtualChainFromBlock" => Ok(json!({
+                    "removedChainBlockHashes":[],
+                    "addedChainBlockHashes":[]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_health_accepts_page_past_sampled_tip_when_new_tip_is_stable() {
+        let rpc = Arc::new(TipAdvancesDuringPage {
+            tip_reads: AtomicUsize::new(0),
+        });
+        let verifier = ChainVerifier::new(rpc);
+        let health = verifier.cursor_health(&"aa".repeat(32)).unwrap();
+        assert_eq!(health.tip, "cc".repeat(32));
+        assert_eq!(health.lag, 2);
     }
 }
 

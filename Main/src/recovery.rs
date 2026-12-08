@@ -3,9 +3,12 @@ use anyhow::{Context, Result, ensure};
 use oracle_node::chain::rpc::Rpc;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 const MAX_BRANCH: usize = 8192;
 const MAX_BATCHES: usize = 4096;
+const MAX_EMPTY_PAGES: usize = 2;
+const MAX_SCAN_TIME: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainAcceptance {
@@ -37,16 +40,104 @@ pub fn find_accepted(rpc: &dyn Rpc, anchor: &str, txid: &str) -> Result<Option<C
     }))
 }
 
+/// Prove acceptance no later than a durable Main cursor on the same selected chain.
+pub fn find_accepted_through_cursor(
+    rpc: &dyn Rpc,
+    anchor: &str,
+    txid: &str,
+    cursor: &str,
+) -> Result<Option<ChainAcceptance>> {
+    ensure!(
+        hash32(anchor) && hash32(txid) && hash32(cursor),
+        "invalid acceptance lookup hash"
+    );
+    let first = scan_with_budget(rpc, anchor, txid, MAX_SCAN_TIME, Some(cursor))?;
+    let Some(block) = first else { return Ok(None) };
+    ensure!(
+        scan_with_budget(rpc, anchor, txid, MAX_SCAN_TIME, Some(cursor))?.as_deref()
+            == Some(&block),
+        "acceptance branch changed during verification"
+    );
+    let details = rpc.call(
+        "getBlock",
+        &json!({"hash":block,"includeTransactions":false}),
+    )?;
+    let daa = decimal(&details["block"]["header"]["daaScore"])?;
+    ensure!(daa > 0, "accepted block DAA missing");
+    Ok(Some(ChainAcceptance {
+        accepting_block: block,
+        acceptance_daa_score: daa,
+    }))
+}
+
+/// A confirmed block can be rolled back only when the node explicitly removes that block.
+/// The first removed hash is the proof; later removal ancestry is irrelevant to this decision.
+pub fn accepting_block_orphaned(rpc: &dyn Rpc, block: &str) -> Result<bool> {
+    ensure!(hash32(block), "invalid accepting block hash");
+    let response = rpc.call(
+        "getVirtualChainFromBlock",
+        &json!({"startHash":block,"includeAcceptedTransactionIds":false}),
+    )?;
+    ensure!(
+        serde_json::to_vec(&response)?.len() <= 8 * 1024 * 1024,
+        "orphan proof response too large"
+    );
+    let removed = hashes(&response["removedChainBlockHashes"])?;
+    let added = hashes(&response["addedChainBlockHashes"])?;
+    ensure!(
+        removed.len() <= MAX_BRANCH && added.len() <= MAX_BRANCH,
+        "orphan proof branch too long"
+    );
+    let removed_set: BTreeSet<_> = removed.iter().collect();
+    let added_set: BTreeSet<_> = added.iter().collect();
+    ensure!(
+        removed_set.len() == removed.len(),
+        "duplicate removed block"
+    );
+    ensure!(added_set.len() == added.len(), "duplicate added block");
+    ensure!(
+        removed_set.is_disjoint(&added_set),
+        "orphan proof paths overlap"
+    );
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    ensure!(
+        removed[0] == block,
+        "removed path does not start at accepting block"
+    );
+    Ok(true)
+}
+
 fn scan(rpc: &dyn Rpc, anchor: &str, txid: &str) -> Result<Option<String>> {
-    let response = rpc.call("getSelectedTipHash", &json!({}))?;
-    let tip = response["selectedTipHash"]
-        .as_str()
-        .context("selected tip missing")?;
-    ensure!(hash32(tip), "invalid selected tip");
+    scan_with_budget(rpc, anchor, txid, MAX_SCAN_TIME, None)
+}
+
+fn scan_with_budget(
+    rpc: &dyn Rpc,
+    anchor: &str,
+    txid: &str,
+    budget: Duration,
+    required_cursor: Option<&str>,
+) -> Result<Option<String>> {
+    let started = Instant::now();
+    ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+    let mut tip = selected_tip(rpc)?;
+    ensure!(started.elapsed() < budget, "accepted chain scan timed out");
     let mut cursor = anchor.to_owned();
     let mut found = None;
+    let mut empty_pages = 0;
     for _ in 0..MAX_BATCHES {
-        if cursor == tip {
+        ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+        let boundary = required_cursor.unwrap_or(&tip);
+        if cursor == boundary {
+            if let Some(required_cursor) = required_cursor {
+                ensure!(
+                    !accepting_block_orphaned(rpc, required_cursor)?,
+                    "acceptance cursor was removed"
+                );
+                ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+            }
             return Ok(found);
         }
         let value = rpc.call(
@@ -55,21 +146,93 @@ fn scan(rpc: &dyn Rpc, anchor: &str, txid: &str) -> Result<Option<String>> {
                 "startHash":cursor,"includeAcceptedTransactionIds":true
             }),
         )?;
-        let (next, accepted, removed) = scan_batch(&value, txid)?;
+        ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+        let (next, accepted, removed, reached_boundary) = scan_batch(&value, txid, boundary)?;
+        ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+        if let Some(required_cursor) = required_cursor {
+            let added = hashes(&value["addedChainBlockHashes"])?;
+            let added_set: BTreeSet<_> = added.iter().collect();
+            let removed_set: BTreeSet<_> = removed.iter().collect();
+            ensure!(
+                removed_set.len() == removed.len(),
+                "duplicate removed block"
+            );
+            ensure!(
+                removed_set.is_disjoint(&added_set),
+                "acceptance paths overlap"
+            );
+            ensure!(
+                !removed.iter().any(|hash| hash == required_cursor),
+                "acceptance cursor was removed"
+            );
+            if let Some(sampled_tip_at) = added.iter().position(|hash| hash == &tip) {
+                ensure!(
+                    added
+                        .iter()
+                        .position(|hash| hash == required_cursor)
+                        .is_some_and(|cursor_at| cursor_at <= sampled_tip_at),
+                    "acceptance cursor not on sampled selected chain"
+                );
+            }
+        }
         if removed.iter().any(|block| found.as_ref() == Some(block)) {
             found = None;
         }
         if let Some(accepted) = accepted {
             found = Some(accepted);
         }
-        let next = next.context("accepted chain scan did not reach selected tip")?;
+        if reached_boundary {
+            if let Some(required_cursor) = required_cursor {
+                ensure!(
+                    !accepting_block_orphaned(rpc, required_cursor)?,
+                    "acceptance cursor was removed"
+                );
+                ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+            }
+            return Ok(found);
+        }
+        let Some(next) = next else {
+            tip = selected_tip(rpc)?;
+            ensure!(started.elapsed() < budget, "accepted chain scan timed out");
+            if removed.is_empty() && cursor == tip {
+                ensure!(
+                    required_cursor.is_none(),
+                    "accepted chain scan did not reach acceptance cursor"
+                );
+                return Ok(found);
+            }
+            empty_pages += 1;
+            ensure!(
+                empty_pages < MAX_EMPTY_PAGES,
+                "accepted chain scan did not reach selected tip"
+            );
+            if !removed.is_empty() {
+                cursor = anchor.to_owned();
+                found = None;
+            }
+            continue;
+        };
         ensure!(next != cursor, "accepted chain scan did not advance");
+        empty_pages = 0;
         cursor = next;
     }
     anyhow::bail!("accepted chain scan exceeded batch budget")
 }
 
-fn scan_batch(value: &Value, txid: &str) -> Result<(Option<String>, Option<String>, Vec<String>)> {
+fn selected_tip(rpc: &dyn Rpc) -> Result<String> {
+    let response = rpc.call("getSelectedTipHash", &json!({}))?;
+    let tip = response["selectedTipHash"]
+        .as_str()
+        .context("selected tip missing")?;
+    ensure!(hash32(tip), "invalid selected tip");
+    Ok(tip.to_owned())
+}
+
+fn scan_batch(
+    value: &Value,
+    txid: &str,
+    tip: &str,
+) -> Result<(Option<String>, Option<String>, Vec<String>, bool)> {
     ensure!(
         serde_json::to_vec(&value)?.len() <= 8 * 1024 * 1024,
         "acceptance response too large"
@@ -113,11 +276,14 @@ fn scan_batch(value: &Value, txid: &str) -> Result<(Option<String>, Option<Strin
         );
     }
     ensure!(mapped.len() == added.len(), "accepted groups incomplete");
-    let accepted = added
+    let reached_tip_at = added.iter().position(|hash| hash == tip);
+    let visible = reached_tip_at.map_or(added.len(), |index| index + 1);
+    let accepted = added[..visible]
         .iter()
         .find(|block| mapped[*block].iter().any(|id| id == txid))
         .cloned();
-    Ok((added.last().cloned(), accepted, removed))
+    let reached_tip = reached_tip_at.is_some();
+    Ok((added.last().cloned(), accepted, removed, reached_tip))
 }
 
 fn hashes(value: &Value) -> Result<Vec<String>> {
@@ -143,4 +309,510 @@ fn decimal(value: &Value) -> Result<u64> {
 
 fn hash32(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CursorProofRpc {
+        page: Value,
+        orphaned: bool,
+    }
+
+    impl Rpc for CursorProofRpc {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let anchor = "aa".repeat(32);
+            let cursor = "cc".repeat(32);
+            match method {
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":"dd".repeat(32)})),
+                "getVirtualChainFromBlock"
+                    if request["startHash"] == anchor
+                        && request["includeAcceptedTransactionIds"] == true =>
+                {
+                    Ok(self.page.clone())
+                }
+                "getVirtualChainFromBlock"
+                    if request["startHash"] == cursor
+                        && request["includeAcceptedTransactionIds"] == false =>
+                {
+                    Ok(json!({
+                        "removedChainBlockHashes":if self.orphaned {vec![cursor]} else {vec![]},
+                        "addedChainBlockHashes":[]
+                    }))
+                }
+                "getBlock"
+                    if request["hash"] == "bb".repeat(32) || request["hash"] == "cc".repeat(32) =>
+                {
+                    Ok(json!({"block":{"header":{"daaScore":"42"}}}))
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    fn cursor_page(added: Vec<String>) -> Value {
+        json!({
+            "acceptedTransactionIds":added.iter().map(|hash| json!({
+                "acceptingBlockHash":hash,
+                "acceptedTransactionIds":if hash == &"bb".repeat(32) {
+                    vec!["ee".repeat(32)]
+                } else {vec![]}
+            })).collect::<Vec<_>>(),
+            "addedChainBlockHashes":added,
+            "removedChainBlockHashes":[]
+        })
+    }
+
+    #[test]
+    fn cursor_proof_accepts_only_at_or_before_durable_cursor() {
+        let anchor = "aa".repeat(32);
+        let accepting = "bb".repeat(32);
+        let cursor = "cc".repeat(32);
+        let tip = "dd".repeat(32);
+        let before = CursorProofRpc {
+            page: cursor_page(vec![accepting.clone(), cursor.clone(), tip.clone()]),
+            orphaned: false,
+        };
+        let proof = find_accepted_through_cursor(&before, &anchor, &"ee".repeat(32), &cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.accepting_block, accepting);
+        assert_eq!(proof.acceptance_daa_score, 42);
+
+        let after = CursorProofRpc {
+            page: cursor_page(vec![cursor.clone(), accepting, tip]),
+            orphaned: false,
+        };
+        assert!(
+            find_accepted_through_cursor(&after, &anchor, &"ee".repeat(32), &cursor)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cursor_proof_accepts_transaction_at_durable_cursor() {
+        let anchor = "aa".repeat(32);
+        let cursor = "cc".repeat(32);
+        let page = json!({
+            "addedChainBlockHashes":[cursor.clone(),"dd".repeat(32)],
+            "removedChainBlockHashes":[],
+            "acceptedTransactionIds":[
+                {"acceptingBlockHash":cursor.clone(),"acceptedTransactionIds":["ee".repeat(32)]},
+                {"acceptingBlockHash":"dd".repeat(32),"acceptedTransactionIds":[]}
+            ]
+        });
+        let rpc = CursorProofRpc {
+            page,
+            orphaned: false,
+        };
+        let proof = find_accepted_through_cursor(&rpc, &anchor, &"ee".repeat(32), &cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proof.accepting_block, cursor);
+    }
+
+    #[test]
+    fn cursor_proof_rejects_cursor_removed_during_scan() {
+        let anchor = "aa".repeat(32);
+        let cursor = "cc".repeat(32);
+        let orphaned = CursorProofRpc {
+            page: cursor_page(vec!["bb".repeat(32), cursor.clone(), "dd".repeat(32)]),
+            orphaned: true,
+        };
+        assert!(
+            find_accepted_through_cursor(&orphaned, &anchor, &"ee".repeat(32), &cursor).is_err()
+        );
+
+        let missing = CursorProofRpc {
+            page: cursor_page(vec!["bb".repeat(32), "dd".repeat(32)]),
+            orphaned: false,
+        };
+        assert!(
+            find_accepted_through_cursor(&missing, &anchor, &"ee".repeat(32), &cursor).is_err()
+        );
+    }
+
+    struct OrphanProofRpc {
+        response: Value,
+    }
+
+    impl Rpc for OrphanProofRpc {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            match method {
+                "getVirtualChainFromBlock" => {
+                    ensure!(request["startHash"] == "aa".repeat(32), "wrong start hash");
+                    ensure!(
+                        request["includeAcceptedTransactionIds"] == false,
+                        "unexpected acceptance IDs"
+                    );
+                    Ok(self.response.clone())
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn orphan_proof_distinguishes_selected_and_removed_accepting_block() {
+        let block = "aa".repeat(32);
+        let selected = OrphanProofRpc {
+            response: json!({
+                "removedChainBlockHashes":[],
+                "addedChainBlockHashes":["bb".repeat(32)]
+            }),
+        };
+        assert!(!accepting_block_orphaned(&selected, &block).unwrap());
+
+        let orphan = OrphanProofRpc {
+            response: json!({
+                "removedChainBlockHashes":[block.clone()],
+                "addedChainBlockHashes":["bb".repeat(32)]
+            }),
+        };
+        assert!(accepting_block_orphaned(&orphan, &block).unwrap());
+    }
+
+    #[test]
+    fn orphan_proof_rejects_malformed_removed_path() {
+        let block = "aa".repeat(32);
+        let wrong_start = OrphanProofRpc {
+            response: json!({
+                "removedChainBlockHashes":["bb".repeat(32)],
+                "addedChainBlockHashes":[]
+            }),
+        };
+        assert!(accepting_block_orphaned(&wrong_start, &block).is_err());
+
+        let duplicate = OrphanProofRpc {
+            response: json!({
+                "removedChainBlockHashes":[block.clone(),block.clone()],
+                "addedChainBlockHashes":[]
+            }),
+        };
+        assert!(accepting_block_orphaned(&duplicate, &block).is_err());
+
+        let oversized = OrphanProofRpc {
+            response: json!({
+                "removedChainBlockHashes":std::iter::once(block.clone())
+                    .chain((0..MAX_BRANCH).map(|id| format!("{id:064x}")))
+                    .collect::<Vec<_>>(),
+                "addedChainBlockHashes":[]
+            }),
+        };
+        assert!(accepting_block_orphaned(&oversized, &block).is_err());
+
+        let multiple_removed = OrphanProofRpc {
+            response: json!({
+                "removedChainBlockHashes":[block.clone(),"bb".repeat(32)],
+                "addedChainBlockHashes":[]
+            }),
+        };
+        assert!(accepting_block_orphaned(&multiple_removed, &block).unwrap());
+    }
+
+    struct SlowTip;
+
+    impl Rpc for SlowTip {
+        fn call(&self, method: &str, _: &Value) -> Result<Value> {
+            ensure!(method == "getSelectedTipHash", "unexpected RPC method");
+            std::thread::sleep(Duration::from_millis(15));
+            Ok(json!({"selectedTipHash":"aa".repeat(32)}))
+        }
+    }
+
+    #[test]
+    fn scan_has_monotonic_wall_clock_budget() {
+        let error = scan_with_budget(
+            &SlowTip,
+            &"aa".repeat(32),
+            &"bb".repeat(32),
+            Duration::from_millis(1),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+    }
+
+    struct TipMovesDuringPage;
+
+    impl Rpc for TipMovesDuringPage {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let anchor = "aa".repeat(32);
+            let tip = "bb".repeat(32);
+            let newer = "cc".repeat(32);
+            let txid = "dd".repeat(32);
+            match method {
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":tip})),
+                "getVirtualChainFromBlock" if request["startHash"] == anchor => Ok(json!({
+                    "addedChainBlockHashes":[tip.clone(),newer],
+                    "removedChainBlockHashes":[],
+                    "acceptedTransactionIds":[
+                        {"acceptingBlockHash":tip,"acceptedTransactionIds":[txid]},
+                        {"acceptingBlockHash":"cc".repeat(32),"acceptedTransactionIds":[]}
+                    ]
+                })),
+                "getVirtualChainFromBlock" => Ok(json!({
+                    "addedChainBlockHashes":[],
+                    "removedChainBlockHashes":[],
+                    "acceptedTransactionIds":[]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn scan_finds_acceptance_when_page_passes_sampled_tip() {
+        let accepted = scan(&TipMovesDuringPage, &"aa".repeat(32), &"dd".repeat(32))
+            .expect("the sampled tip is present in the selected page");
+        assert_eq!(accepted, Some("bb".repeat(32)));
+    }
+
+    struct SampledTipDisappears {
+        tip_reads: AtomicUsize,
+    }
+
+    impl Rpc for SampledTipDisappears {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let anchor = "aa".repeat(32);
+            let old_tip = "bb".repeat(32);
+            let new_tip = "cc".repeat(32);
+            match method {
+                "getSelectedTipHash" => {
+                    let read = self.tip_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"selectedTipHash":if read == 0 {old_tip} else {new_tip}}))
+                }
+                "getVirtualChainFromBlock" if request["startHash"] == anchor => Ok(json!({
+                    "addedChainBlockHashes":[new_tip.clone()],
+                    "removedChainBlockHashes":[],
+                    "acceptedTransactionIds":[{
+                        "acceptingBlockHash":new_tip,"acceptedTransactionIds":[]
+                    }]
+                })),
+                "getVirtualChainFromBlock" => Ok(json!({
+                    "addedChainBlockHashes":[],
+                    "removedChainBlockHashes":[],
+                    "acceptedTransactionIds":[]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn scan_resolves_no_acceptance_when_sampled_tip_disappears() {
+        let rpc = SampledTipDisappears {
+            tip_reads: AtomicUsize::new(0),
+        };
+        let result = scan(&rpc, &"aa".repeat(32), &"dd".repeat(32)).unwrap();
+        assert_eq!(result, None);
+    }
+
+    struct ReorgRemovesCandidate {
+        tip_reads: AtomicUsize,
+    }
+
+    impl Rpc for ReorgRemovesCandidate {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let anchor = "aa".repeat(32);
+            let orphan = "bb".repeat(32);
+            let old_tip = "cc".repeat(32);
+            let new_tip = "dd".repeat(32);
+            let txid = "ee".repeat(32);
+            match method {
+                "getSelectedTipHash" => {
+                    let read = self.tip_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"selectedTipHash":if read == 0 {old_tip} else {new_tip}}))
+                }
+                "getVirtualChainFromBlock" if request["startHash"] == anchor => Ok(json!({
+                    "addedChainBlockHashes":[orphan.clone()],
+                    "removedChainBlockHashes":[],
+                    "acceptedTransactionIds":[{
+                        "acceptingBlockHash":orphan,"acceptedTransactionIds":[txid]
+                    }]
+                })),
+                "getVirtualChainFromBlock" if request["startHash"] == orphan => Ok(json!({
+                    "addedChainBlockHashes":[new_tip.clone()],
+                    "removedChainBlockHashes":[orphan],
+                    "acceptedTransactionIds":[{
+                        "acceptingBlockHash":new_tip,"acceptedTransactionIds":[]
+                    }]
+                })),
+                "getVirtualChainFromBlock" if request["startHash"] == new_tip => Ok(json!({
+                    "addedChainBlockHashes":[],
+                    "removedChainBlockHashes":[],
+                    "acceptedTransactionIds":[]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn scan_does_not_confirm_candidate_removed_by_reorg() {
+        let rpc = ReorgRemovesCandidate {
+            tip_reads: AtomicUsize::new(0),
+        };
+        let result = scan(&rpc, &"aa".repeat(32), &"ee".repeat(32)).unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn scan_ignores_acceptance_beyond_sampled_tip() {
+        let tip = "bb".repeat(32);
+        let newer = "cc".repeat(32);
+        let txid = "dd".repeat(32);
+        let page = json!({
+            "addedChainBlockHashes":[tip.clone(),newer.clone()],
+            "removedChainBlockHashes":[],
+            "acceptedTransactionIds":[
+                {"acceptingBlockHash":tip.clone(),"acceptedTransactionIds":[]},
+                {"acceptingBlockHash":newer,"acceptedTransactionIds":[txid.clone()]}
+            ]
+        });
+        let (_, accepted, _, reached_tip) = scan_batch(&page, &txid, &tip).unwrap();
+        assert!(reached_tip);
+        assert_eq!(accepted, None);
+    }
+
+    struct StalledEmptyPage {
+        pages: AtomicUsize,
+    }
+
+    impl Rpc for StalledEmptyPage {
+        fn call(&self, method: &str, _: &Value) -> Result<Value> {
+            match method {
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                "getVirtualChainFromBlock" => {
+                    self.pages.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({
+                        "addedChainBlockHashes":[],
+                        "removedChainBlockHashes":[],
+                        "acceptedTransactionIds":[]
+                    }))
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn scan_bounds_repeated_empty_pages_away_from_tip() {
+        let rpc = StalledEmptyPage {
+            pages: AtomicUsize::new(0),
+        };
+        assert!(scan(&rpc, &"aa".repeat(32), &"cc".repeat(32)).is_err());
+        assert!(rpc.pages.load(Ordering::SeqCst) <= 3);
+    }
+
+    struct EmptyPageAtFreshTip {
+        tip_reads: AtomicUsize,
+        pages: AtomicUsize,
+    }
+
+    impl Rpc for EmptyPageAtFreshTip {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let anchor = "aa".repeat(32);
+            let orphaned_tip = "bb".repeat(32);
+            let current_tip = "cc".repeat(32);
+            match method {
+                "getSelectedTipHash" => {
+                    let read = self.tip_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({
+                        "selectedTipHash":if read == 0 {orphaned_tip} else {current_tip}
+                    }))
+                }
+                "getVirtualChainFromBlock" if request["startHash"] == anchor => {
+                    self.pages.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({
+                        "addedChainBlockHashes":[current_tip.clone()],
+                        "removedChainBlockHashes":[],
+                        "acceptedTransactionIds":[{
+                            "acceptingBlockHash":current_tip,"acceptedTransactionIds":[]
+                        }]
+                    }))
+                }
+                "getVirtualChainFromBlock" if request["startHash"] == current_tip => {
+                    self.pages.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({
+                        "addedChainBlockHashes":[],
+                        "removedChainBlockHashes":[],
+                        "acceptedTransactionIds":[]
+                    }))
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn scan_resolves_empty_page_once_fresh_tip_matches_cursor() {
+        let rpc = EmptyPageAtFreshTip {
+            tip_reads: AtomicUsize::new(0),
+            pages: AtomicUsize::new(0),
+        };
+        let result = scan(&rpc, &"aa".repeat(32), &"dd".repeat(32)).unwrap();
+        assert_eq!(result, None);
+        assert_eq!(rpc.pages.load(Ordering::SeqCst), 2);
+        assert_eq!(rpc.tip_reads.load(Ordering::SeqCst), 2);
+    }
+
+    struct LongPagedScan {
+        tip_reads: AtomicUsize,
+        pages: AtomicUsize,
+    }
+
+    impl Rpc for LongPagedScan {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            match method {
+                "getSelectedTipHash" => {
+                    self.tip_reads.fetch_add(1, Ordering::SeqCst);
+                    let tip = if self.pages.load(Ordering::SeqCst) < 5 {
+                        "ff".repeat(32)
+                    } else {
+                        format!("{:064x}", 4)
+                    };
+                    Ok(json!({"selectedTipHash":tip}))
+                }
+                "getVirtualChainFromBlock" => {
+                    let page = self.pages.fetch_add(1, Ordering::SeqCst);
+                    let expected_start = format!("{:064x}", page);
+                    ensure!(request["startHash"] == expected_start, "wrong page cursor");
+                    if page == 4 {
+                        return Ok(json!({
+                            "addedChainBlockHashes":[],
+                            "removedChainBlockHashes":[],
+                            "acceptedTransactionIds":[]
+                        }));
+                    }
+                    let next = format!("{:064x}", page + 1);
+                    Ok(json!({
+                        "addedChainBlockHashes":[next.clone()],
+                        "removedChainBlockHashes":[],
+                        "acceptedTransactionIds":[{
+                            "acceptingBlockHash":next,"acceptedTransactionIds":[]
+                        }]
+                    }))
+                }
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn scan_does_not_read_tip_after_each_nonempty_page() {
+        let rpc = LongPagedScan {
+            tip_reads: AtomicUsize::new(0),
+            pages: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            scan(&rpc, &format!("{:064x}", 0), &"dd".repeat(32)).unwrap(),
+            None
+        );
+        assert_eq!(rpc.pages.load(Ordering::SeqCst), 5);
+        assert_eq!(rpc.tip_reads.load(Ordering::SeqCst), 2);
+    }
 }
