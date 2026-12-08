@@ -1,4 +1,5 @@
 //! Durable frozen answers and one-shot financial intents. No private key lives here.
+use crate::recovery::{CONFLICT_CONFIRMATIONS, SelectedConflict};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,15 @@ pub struct PreparedIntent {
 pub struct PendingIntent {
     pub intent: PreparedIntent,
     pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDetail {
+    pub txid: String,
+    pub operation: String,
+    pub head_outpoint: String,
+    pub status: String,
+    pub selected_conflict_observed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,9 +90,27 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS intents_accepting_block ON intents(accepting_block);
              CREATE INDEX IF NOT EXISTS intents_status_txid ON intents(status,txid);
+             CREATE INDEX IF NOT EXISTS intents_job_head ON intents(job_id,head_outpoint);
              CREATE TABLE IF NOT EXISTS reservations (
                  outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL REFERENCES intents(txid) ON DELETE CASCADE
              );
+             CREATE TABLE IF NOT EXISTS released_reservations (
+                 outpoint TEXT NOT NULL, txid TEXT NOT NULL REFERENCES intents(txid) ON DELETE CASCADE,
+                 PRIMARY KEY(outpoint,txid)
+             );
+             CREATE INDEX IF NOT EXISTS released_reservations_txid ON released_reservations(txid);
+             CREATE TABLE IF NOT EXISTS conflict_scans (
+                 txid TEXT PRIMARY KEY REFERENCES intents(txid) ON DELETE CASCADE,
+                 cursor TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS conflicts (
+                 txid TEXT PRIMARY KEY REFERENCES intents(txid) ON DELETE CASCADE,
+                 spender_txid TEXT NOT NULL, spent_outpoint TEXT NOT NULL,
+                 accepting_block TEXT NOT NULL,
+                 acceptance_blue_score INTEGER NOT NULL,
+                 checked_blue_score INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS conflicts_accepting_block ON conflicts(accepting_block);
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version','2');
              INSERT OR IGNORE INTO meta(key,value) VALUES('earned_compacted_sompi','0');",
@@ -206,10 +234,11 @@ impl Store {
                     && previous_pool == intent.admission_previous_pool_sompi,
                 "same transaction ID has different immutable intent"
             );
-            let mut statement =
-                tx.prepare("SELECT outpoint FROM reservations WHERE txid=? ORDER BY outpoint")?;
+            let mut statement = tx.prepare(
+                "SELECT outpoint FROM reservations WHERE txid=? UNION ALL SELECT outpoint FROM released_reservations WHERE txid=? ORDER BY outpoint",
+            )?;
             let saved: Vec<String> = statement
-                .query_map([intent.txid.as_str()], |row| row.get(0))?
+                .query_map(params![intent.txid, intent.txid], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let mut requested = inputs.to_vec();
             requested.sort();
@@ -234,6 +263,16 @@ impl Store {
                 )
                 .optional()?;
             if owner.is_some() {
+                return Ok(false);
+            }
+            let unresolved_archived_owner: Option<String> = tx
+                .query_row(
+                    "SELECT r.txid FROM released_reservations r LEFT JOIN conflicts c ON c.txid=r.txid WHERE r.outpoint=? AND c.txid IS NULL LIMIT 1",
+                    [outpoint],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if unresolved_archived_owner.is_some() {
                 return Ok(false);
             }
         }
@@ -315,6 +354,7 @@ impl Store {
             proof.reward_sompi == expected,
             "accepted reward differs from operation"
         );
+        tx.execute("DELETE FROM conflicts WHERE txid=?", [txid])?;
         tx.execute("UPDATE intents SET status='confirmed',accepting_block=?,acceptance_daa=?,reward_sompi=? WHERE txid=?",
             params![proof.accepting_block,proof.acceptance_daa_score,proof.reward_sompi,txid])?;
         tx.commit()?;
@@ -333,7 +373,8 @@ impl Store {
     /// Return jobs with live intents and whether a shared Stake spend is reserved.
     pub fn pending_summary(&self) -> Result<(BTreeSet<String>, bool)> {
         let mut statement = self.db.prepare(
-            "SELECT job_id,operation FROM intents WHERE status IN ('prepared','send_started')",
+            "SELECT i.job_id,i.operation FROM intents i LEFT JOIN conflicts c ON c.txid=i.txid
+             WHERE i.status IN ('prepared','send_started') AND c.txid IS NULL",
         )?;
         let mut jobs = BTreeSet::new();
         let mut stake_busy = false;
@@ -346,6 +387,172 @@ impl Store {
             stake_busy |= matches!(operation.as_str(), "receipt" | "admit");
         }
         Ok((jobs, stake_busy))
+    }
+
+    /// An observed selected-DAG conflict can unblock a newer head, never another attempt on this head.
+    pub fn has_attempt_for_head(&self, job_id: &str, head_outpoint: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND head_outpoint=?)",
+                params![job_id, head_outpoint],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Fetch only the named job's unresolved intents; a proven conflict remains visible here.
+    pub fn pending_detail(&self, job_id: &str) -> Result<Vec<PendingDetail>> {
+        let mut stmt = self.db.prepare(
+            "SELECT i.txid,i.operation,i.head_outpoint,i.status,c.txid IS NOT NULL
+             FROM intents i LEFT JOIN conflicts c ON c.txid=i.txid
+             WHERE i.job_id=? AND i.status IN ('prepared','send_started') ORDER BY i.txid",
+        )?;
+        stmt.query_map([job_id], |row| {
+            Ok(PendingDetail {
+                txid: row.get(0)?,
+                operation: row.get(1)?,
+                head_outpoint: row.get(2)?,
+                status: row.get(3)?,
+                selected_conflict_observed: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
+    }
+
+    /// None means no durable scan progress; callers resume at the immutable pre-submit anchor.
+    pub fn conflict_scan_cursor(&self, txid: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT cursor FROM conflict_scans WHERE txid=?",
+                [txid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Persist only a caller-verified selected-chain continuation, with compare-and-swap.
+    pub fn advance_conflict_scan(
+        &mut self,
+        txid: &str,
+        expected_cursor: Option<&str>,
+        next_cursor: &str,
+    ) -> Result<()> {
+        ensure!(
+            valid_hash(txid) && valid_hash(next_cursor),
+            "invalid conflict scan cursor"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: String = tx
+            .query_row("SELECT status FROM intents WHERE txid=?", [txid], |row| {
+                row.get(0)
+            })
+            .context("conflict scan intent missing")?;
+        ensure!(
+            status == "send_started",
+            "conflict scan requires sent intent"
+        );
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT cursor FROM conflict_scans WHERE txid=?",
+                [txid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            current.as_deref() == expected_cursor,
+            "conflict scan cursor changed"
+        );
+        tx.execute(
+            "INSERT INTO conflict_scans(txid,cursor) VALUES(?,?) ON CONFLICT(txid) DO UPDATE SET cursor=excluded.cursor",
+            params![txid,next_cursor],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a foreign head spend observed in two selected-DAG views.
+    /// This is provisional and may roll back on reorg; the sent intent and
+    /// archived input ownership remain durable.
+    pub fn mark_selected_conflict(&mut self, txid: &str, proof: &SelectedConflict) -> Result<()> {
+        ensure!(valid_hash(txid), "invalid original transaction ID");
+        ensure!(
+            valid_hash(&proof.spender_txid) && proof.spender_txid != txid,
+            "invalid foreign spender transaction ID"
+        );
+        ensure!(
+            valid_hash(&proof.accepting_block),
+            "invalid conflict accepting block"
+        );
+        ensure!(
+            proof.acceptance_blue_score > 0,
+            "conflict acceptance score missing"
+        );
+        ensure!(
+            proof
+                .checked_blue_score
+                .checked_sub(proof.acceptance_blue_score)
+                .is_some_and(|distance| distance > CONFLICT_CONFIRMATIONS),
+            "foreign spend lacks selected-DAG confirmation depth"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let head: String = tx
+            .query_row(
+                "SELECT head_outpoint FROM intents WHERE txid=? AND status='send_started'",
+                [txid],
+                |row| row.get(0),
+            )
+            .context("sent intent missing for conflict proof")?;
+        ensure!(
+            proof.spent_outpoint == head,
+            "foreign spend is not of the job head"
+        );
+        let owner: String = tx
+            .query_row(
+                "SELECT txid FROM reservations WHERE outpoint=?",
+                [&head],
+                |row| row.get(0),
+            )
+            .context("job head reservation missing")?;
+        ensure!(owner == txid, "job head reservation differs from intent");
+        tx.execute(
+            "INSERT OR IGNORE INTO conflicts(txid,spender_txid,spent_outpoint,accepting_block,acceptance_blue_score,checked_blue_score) VALUES(?,?,?,?,?,?)",
+            params![txid,proof.spender_txid,proof.spent_outpoint,proof.accepting_block,proof.acceptance_blue_score,proof.checked_blue_score],
+        )?;
+        let saved: (String,String,String,u64,u64) = tx.query_row(
+            "SELECT spender_txid,spent_outpoint,accepting_block,acceptance_blue_score,checked_blue_score FROM conflicts WHERE txid=?",
+            [txid],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        )?;
+        ensure!(
+            saved
+                == (
+                    proof.spender_txid.clone(),
+                    proof.spent_outpoint.clone(),
+                    proof.accepting_block.clone(),
+                    proof.acceptance_blue_score,
+                    proof.checked_blue_score,
+                ),
+            "conflicting proof differs from durable marker"
+        );
+        // The foreign accepted spend conflicts with this transaction in the
+        // observed selected DAG. Preserve input ownership for a future reorg,
+        // while allowing the new head to reuse wallet and Stake inputs.
+        tx.execute(
+            "INSERT OR IGNORE INTO released_reservations(outpoint,txid) SELECT outpoint,txid FROM reservations WHERE txid=? AND outpoint<>?",
+            params![txid,head],
+        )?;
+        tx.execute(
+            "DELETE FROM reservations WHERE txid=? AND outpoint<>?",
+            params![txid, head],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn pending(&self) -> Result<Vec<PendingIntent>> {
@@ -361,8 +568,9 @@ impl Store {
         ensure!(limit > 0, "page limit must be positive");
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.db.prepare(
-            "SELECT txid,job_id,operation,head_outpoint,pre_submit_anchor,unsigned_json,status,node_key,admission_previous_pool_sompi
-            FROM intents WHERE status IN ('prepared','send_started') AND txid>? ORDER BY txid LIMIT ?",
+            "SELECT i.txid,i.job_id,i.operation,i.head_outpoint,i.pre_submit_anchor,i.unsigned_json,i.status,i.node_key,i.admission_previous_pool_sompi
+            FROM intents i LEFT JOIN conflicts c ON c.txid=i.txid
+            WHERE i.status IN ('prepared','send_started') AND c.txid IS NULL AND i.txid>? ORDER BY i.txid LIMIT ?",
         )?;
         stmt.query_map(params![after_txid.unwrap_or(""), limit], |row| {
             let raw: String = row.get(5)?;
@@ -482,7 +690,7 @@ impl Store {
     pub fn has_unresolved(&self) -> Result<bool> {
         self.db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('prepared','send_started'))",
+                "SELECT EXISTS(SELECT 1 FROM intents i LEFT JOIN conflicts c ON c.txid=i.txid WHERE i.status IN ('prepared','send_started') AND c.txid IS NULL)",
                 [],
                 |r| r.get(0),
             )
@@ -505,7 +713,9 @@ impl Store {
     }
 
     pub fn reserved_outpoints(&self) -> Result<BTreeSet<String>> {
-        let mut stmt = self.db.prepare("SELECT outpoint FROM reservations")?;
+        let mut stmt = self.db.prepare(
+            "SELECT outpoint FROM reservations UNION SELECT r.outpoint FROM released_reservations r LEFT JOIN conflicts c ON c.txid=r.txid WHERE c.txid IS NULL",
+        )?;
         Ok(stmt
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -547,6 +757,8 @@ impl Store {
                 "UPDATE intents SET status='send_started',accepting_block=NULL,acceptance_daa=NULL,reward_sompi=NULL \
                  WHERE status='confirmed' AND accepting_block=?", [hash]
             )?;
+            tx.execute("DELETE FROM conflicts WHERE accepting_block=?", [hash])?;
+            tx.execute("DELETE FROM conflict_scans WHERE cursor=?", [hash])?;
         }
         tx.execute(
             "INSERT INTO meta(key,value) VALUES('reorg_cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -599,7 +811,7 @@ impl Store {
                 continue;
             }
             let unresolved: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM intents WHERE job_id=? AND status IN ('prepared','send_started')",
+                "SELECT COUNT(*) FROM intents i LEFT JOIN conflicts c ON c.txid=i.txid WHERE i.job_id=? AND i.status IN ('prepared','send_started') AND c.txid IS NULL",
                 [&job_id],
                 |row| row.get(0),
             )?;
@@ -703,6 +915,279 @@ fn valid_hash(value: &str) -> bool {
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    fn conflict_intent() -> (PreparedIntent, String) {
+        let head = format!("{}:0", "aa".repeat(32));
+        (
+            PreparedIntent {
+                txid: "11".repeat(32),
+                job_id: "job".into(),
+                operation: "receipt".into(),
+                head_outpoint: head.clone(),
+                pre_submit_anchor: "bb".repeat(32),
+                node_key: "cc".repeat(32),
+                admission_previous_pool_sompi: None,
+                unsigned_transaction: serde_json::json!({}),
+            },
+            head,
+        )
+    }
+
+    fn selected_conflict(head: &str) -> crate::recovery::SelectedConflict {
+        crate::recovery::SelectedConflict {
+            spender_txid: "22".repeat(32),
+            spent_outpoint: head.into(),
+            accepting_block: "dd".repeat(32),
+            acceptance_blue_score: 100,
+            checked_blue_score: 111,
+        }
+    }
+
+    #[test]
+    fn selected_foreign_head_spend_keeps_attempt_and_reservation_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let (intent, head) = conflict_intent();
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert!(store.reserve_intent(&intent, &[head.clone()]).unwrap());
+            store.mark_send_started(&intent.txid).unwrap();
+            assert!(store.pending_summary().unwrap().1);
+            store
+                .mark_selected_conflict(&intent.txid, &selected_conflict(&head))
+                .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.pending_summary().unwrap(), (BTreeSet::new(), false));
+        assert!(store.pending_page(None, 1).unwrap().is_empty());
+        assert!(!store.has_unresolved().unwrap());
+        assert_eq!(
+            store.pending_detail("job").unwrap()[0].status,
+            "send_started"
+        );
+        assert!(store.reserved_outpoints().unwrap().contains(&head));
+        assert!(store.has_attempt_for_head(&intent.job_id, &head).unwrap());
+        assert!(
+            !store
+                .has_attempt_for_head(&intent.job_id, &format!("{}:1", "ee".repeat(32)))
+                .unwrap()
+        );
+        assert!(store.mark_send_started(&intent.txid).is_err());
+        assert!(store.cancel_prepared(&intent.txid).is_err());
+    }
+
+    #[test]
+    fn pending_detail_keeps_observed_old_head_visible_for_replay_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (intent, head) = conflict_intent();
+        assert!(store.reserve_intent(&intent, &[head.clone()]).unwrap());
+        store.mark_send_started(&intent.txid).unwrap();
+        let before = store.pending_detail("job").unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].selected_conflict_observed);
+        store
+            .mark_selected_conflict(&intent.txid, &selected_conflict(&head))
+            .unwrap();
+        let after = store.pending_detail("job").unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].txid, intent.txid);
+        assert_eq!(after[0].head_outpoint, head);
+        assert_eq!(after[0].operation, "receipt");
+        assert_eq!(after[0].status, "send_started");
+        assert!(after[0].selected_conflict_observed);
+    }
+
+    #[test]
+    fn conflict_scan_cursor_survives_restart_and_rewinds_if_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        let (intent, head) = conflict_intent();
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert!(store.reserve_intent(&intent, &[head]).unwrap());
+            store.mark_send_started(&intent.txid).unwrap();
+            assert_eq!(store.conflict_scan_cursor(&intent.txid).unwrap(), None);
+            store
+                .advance_conflict_scan(&intent.txid, None, &"ee".repeat(32))
+                .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.conflict_scan_cursor(&intent.txid).unwrap(),
+            Some("ee".repeat(32))
+        );
+        assert!(
+            store
+                .advance_conflict_scan(&intent.txid, None, &"ff".repeat(32))
+                .is_err()
+        );
+        assert_eq!(
+            store.conflict_scan_cursor(&intent.txid).unwrap(),
+            Some("ee".repeat(32))
+        );
+        store
+            .apply_reorg(&["ee".repeat(32)].into_iter().collect(), &"ff".repeat(32))
+            .unwrap();
+        assert_eq!(store.conflict_scan_cursor(&intent.txid).unwrap(), None);
+        assert_eq!(
+            store.pending_page(None, 1).unwrap()[0].status,
+            "send_started"
+        );
+    }
+
+    #[test]
+    fn shallow_or_non_head_conflict_never_unlocks_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (intent, head) = conflict_intent();
+        assert!(
+            store
+                .reserve_intent(&intent, &[head.clone(), "other".into()])
+                .unwrap()
+        );
+        store.mark_send_started(&intent.txid).unwrap();
+        let mut proof = selected_conflict(&head);
+        proof.spent_outpoint = "other".into();
+        assert!(store.mark_selected_conflict(&intent.txid, &proof).is_err());
+        proof = selected_conflict(&head);
+        proof.spender_txid = intent.txid.clone();
+        assert!(store.mark_selected_conflict(&intent.txid, &proof).is_err());
+        proof = selected_conflict(&head);
+        proof.checked_blue_score -= 1;
+        assert!(store.mark_selected_conflict(&intent.txid, &proof).is_err());
+        assert!(store.pending_summary().unwrap().1);
+        assert_eq!(store.pending_detail("job").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reorg_of_conflict_accepting_block_restores_pending_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (intent, head) = conflict_intent();
+        assert!(store.reserve_intent(&intent, &[head.clone()]).unwrap());
+        store.mark_send_started(&intent.txid).unwrap();
+        store
+            .mark_selected_conflict(&intent.txid, &selected_conflict(&head))
+            .unwrap();
+        assert!(!store.pending_summary().unwrap().1);
+        store
+            .apply_reorg(&["dd".repeat(32)].into_iter().collect(), &"ee".repeat(32))
+            .unwrap();
+        assert!(store.pending_summary().unwrap().1);
+        assert!(store.has_unresolved().unwrap());
+        assert_eq!(
+            store.pending_page(None, 1).unwrap()[0].intent.txid,
+            intent.txid
+        );
+        assert!(!store.pending_detail("job").unwrap()[0].selected_conflict_observed);
+        assert!(store.reserved_outpoints().unwrap().contains(&head));
+    }
+
+    #[test]
+    fn observed_old_head_releases_stake_inputs_but_reorg_restores_their_logical_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (old, old_head) = conflict_intent();
+        let stake = format!("{}:0", "dd".repeat(32));
+        let funding = format!("{}:1", "dd".repeat(32));
+        let old_inputs = vec![old_head.clone(), stake.clone(), funding.clone()];
+        assert!(store.reserve_intent(&old, &old_inputs).unwrap());
+        store.mark_send_started(&old.txid).unwrap();
+        store
+            .mark_selected_conflict(&old.txid, &selected_conflict(&old_head))
+            .unwrap();
+        assert_eq!(
+            store.reserved_outpoints().unwrap(),
+            [old_head.clone()].into()
+        );
+        assert!(store.reserve_intent(&old, &old_inputs).unwrap());
+        assert!(store.reserve_intent(&old, &[old_head.clone()]).is_err());
+
+        let new_head = format!("{}:0", "ee".repeat(32));
+        let mut next = old.clone();
+        next.txid = "33".repeat(32);
+        next.head_outpoint = new_head.clone();
+        assert!(
+            store
+                .reserve_intent(&next, &[new_head.clone(), stake.clone()])
+                .unwrap()
+        );
+        store
+            .apply_reorg(&["dd".repeat(32)].into_iter().collect(), &"ff".repeat(32))
+            .unwrap();
+        assert!(store.pending_summary().unwrap().1);
+        assert!(store.reserved_outpoints().unwrap().contains(&stake));
+        store.cancel_prepared(&next.txid).unwrap();
+        let logically_reserved = store.reserved_outpoints().unwrap();
+        assert!(logically_reserved.contains(&old_head));
+        assert!(logically_reserved.contains(&stake));
+        assert!(logically_reserved.contains(&funding));
+        let mut third = next.clone();
+        third.txid = "44".repeat(32);
+        assert!(!store.reserve_intent(&third, &[new_head, stake]).unwrap());
+        assert_eq!(
+            store.pending_page(None, 1).unwrap()[0].intent.txid,
+            old.txid
+        );
+    }
+
+    #[test]
+    fn closed_job_observation_expires_after_observed_conflict_but_financial_row_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (intent, head) = conflict_intent();
+        store
+            .freeze(
+                "job",
+                &intent.node_key,
+                &serde_json::json!({
+                    "manifest_hash":"11".repeat(32),
+                    "query_at":1,"collected_at":2,
+                    "selected_source_index":0,"selected_value":"1"
+                }),
+            )
+            .unwrap();
+        assert!(store.reserve_intent(&intent, &[head.clone()]).unwrap());
+        store.mark_send_started(&intent.txid).unwrap();
+        store
+            .mark_selected_conflict(&intent.txid, &selected_conflict(&head))
+            .unwrap();
+        store.note_open_jobs(&BTreeSet::new(), 100, 10).unwrap();
+        store.note_open_jobs(&BTreeSet::new(), 111, 10).unwrap();
+        assert!(store.frozen("job", &intent.node_key).unwrap().is_none());
+        assert_eq!(store.pending_detail("job").unwrap().len(), 1);
+        assert!(store.reserved_outpoints().unwrap().contains(&head));
+    }
+
+    #[test]
+    fn exact_acceptance_replaces_old_conflict_marker_before_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (intent, head) = conflict_intent();
+        assert!(store.reserve_intent(&intent, &[head.clone()]).unwrap());
+        store.mark_send_started(&intent.txid).unwrap();
+        store
+            .mark_selected_conflict(&intent.txid, &selected_conflict(&head))
+            .unwrap();
+        store
+            .confirm(
+                &intent.txid,
+                &AcceptedProof {
+                    accepting_block: "ee".repeat(32),
+                    acceptance_daa_score: 300,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        store
+            .rollback_confirmation(&intent.txid, &"ee".repeat(32))
+            .unwrap();
+        assert!(store.pending_summary().unwrap().1);
+        assert!(!store.pending_detail("job").unwrap()[0].selected_conflict_observed);
+        assert!(store.reserved_outpoints().unwrap().contains(&head));
+    }
+
     #[test]
     fn compaction_keeps_unaudited_confirmations_and_reward() {
         let dir = tempfile::tempdir().unwrap();

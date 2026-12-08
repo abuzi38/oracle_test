@@ -4,7 +4,7 @@ mod notifications;
 #[path = "rpc_session.rs"]
 mod session;
 use anyhow::{Context, Result, bail, ensure};
-use kaspa_rpc_core::{RpcTransaction, api::rpc::RpcApi};
+use kaspa_rpc_core::{RpcDataVerbosityLevel, RpcHash, RpcTransaction, api::rpc::RpcApi};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
@@ -111,6 +111,19 @@ impl Rpc for DirectRpc {
                                 )
                                 .await?,
                         )?,
+                        "getVirtualChainFromBlockV2" => {
+                            let (start_hash, min_confirmation_count) =
+                                parse_virtual_chain_v2_request(p)?;
+                            serde_json::to_value(
+                                client
+                                    .get_virtual_chain_from_block_v2(
+                                        start_hash,
+                                        Some(RpcDataVerbosityLevel::High),
+                                        Some(min_confirmation_count),
+                                    )
+                                    .await?,
+                            )?
+                        }
                         "getBlock" => json!({"block": client.get_block(
                         p["hash"].as_str().context("block hash required")?.parse()?,
                         p["includeTransactions"].as_bool().unwrap_or(true),
@@ -178,6 +191,18 @@ impl Rpc for DirectRpc {
         }
         outcome
     }
+}
+
+fn parse_virtual_chain_v2_request(request: &Value) -> Result<(RpcHash, u64)> {
+    let start_hash = crate::config::hex32(&request["startHash"])?;
+    let min_confirmation_count = request["minConfirmationCount"]
+        .as_u64()
+        .context("min confirmation count required")?;
+    ensure!(
+        min_confirmation_count > 0,
+        "min confirmation count must be positive"
+    );
+    Ok((start_hash.parse()?, min_confirmation_count))
 }
 
 fn classify_submission_error(expected: &str, error: kaspa_rpc_core::RpcError) -> anyhow::Error {
@@ -339,3 +364,27 @@ pub fn to_native_transaction(v: &Value) -> Result<RpcTransaction> {
 
 // Regression support: exercise SDK serialization through the production
 // normalization boundary without creating an RPC client or contacting a node.
+
+#[cfg(test)]
+mod v2_request_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_chain_v2_requires_exact_hash_and_positive_confirmation_depth() {
+        let hash = "ab".repeat(32);
+        let (parsed, depth) =
+            parse_virtual_chain_v2_request(&json!({"startHash":hash,"minConfirmationCount":100}))
+                .unwrap();
+        assert_eq!(parsed.to_string(), hash);
+        assert_eq!(depth, 100);
+        assert!(
+            parse_virtual_chain_v2_request(&json!({"startHash":hash,"minConfirmationCount":0}))
+                .is_err()
+        );
+        assert!(
+            parse_virtual_chain_v2_request(&json!({"startHash":"bad","minConfirmationCount":100}))
+                .is_err()
+        );
+        assert!(parse_virtual_chain_v2_request(&json!({"startHash":hash})).is_err());
+    }
+}

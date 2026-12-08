@@ -22,7 +22,15 @@ pub struct AcceptedProof {
 #[derive(Debug, Clone)]
 pub enum SignerResponse {
     Accepted(AcceptedProof),
-    Failed { code: String, message: String },
+    /// The RPC peer rejected the exact submission. This is not a global
+    /// non-acceptance proof and cannot release a durable send intent.
+    NodeRejected {
+        message: String,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
 }
 
 pub struct SignerClient {
@@ -196,10 +204,16 @@ fn parse_reply(data: &[u8], expected_txid: &str) -> Result<SignerResponse> {
                 !code.is_empty() && code.len() <= 64 && message.len() <= 1024,
                 "Signer error fields invalid"
             );
-            Ok(SignerResponse::Failed {
-                code: code.into(),
-                message: message.into(),
-            })
+            if code == "node_rejected" {
+                Ok(SignerResponse::NodeRejected {
+                    message: message.into(),
+                })
+            } else {
+                Ok(SignerResponse::Failed {
+                    code: code.into(),
+                    message: message.into(),
+                })
+            }
         }
         None => anyhow::bail!("Signer reply has no outcome"),
     }
@@ -218,4 +232,34 @@ fn wait_briefly(deadline: Instant) -> Result<()> {
 
 fn hex32(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_rejection_is_distinct_from_technical_failure() {
+        let txid = "ab".repeat(32);
+        let rejected = parse_reply(
+            b"{\"ok\":false,\"error\":{\"code\":\"node_rejected\",\"message\":\"peer rejected exact submission\"}}\n",
+            &txid,
+        )
+        .unwrap();
+        assert!(matches!(
+            rejected,
+            SignerResponse::NodeRejected { message } if message == "peer rejected exact submission"
+        ));
+
+        let technical = parse_reply(
+            b"{\"ok\":false,\"error\":{\"code\":\"technical_error\",\"message\":\"observation deadline elapsed\"}}\n",
+            &txid,
+        )
+        .unwrap();
+        assert!(matches!(
+            technical,
+            SignerResponse::Failed { code, message }
+                if code == "technical_error" && message == "observation deadline elapsed"
+        ));
+    }
 }

@@ -1,5 +1,5 @@
 //! Bounded background selected-chain proof checks.
-use crate::recovery::{self, ChainAcceptance};
+use crate::recovery::{self, ChainAcceptance, SelectedConflictPage};
 use anyhow::{Result, ensure};
 use oracle_node::chain::rpc::Rpc;
 use std::sync::{Arc, Mutex, mpsc};
@@ -9,6 +9,12 @@ pub enum ReconcileRequest {
     Pending {
         txid: String,
         anchor: String,
+        cursor: String,
+        generation: u64,
+    },
+    Conflict {
+        txid: String,
+        head: String,
         cursor: String,
         generation: u64,
     },
@@ -27,6 +33,13 @@ pub enum ReconcileResult {
         cursor: String,
         generation: u64,
         acceptance: Result<Option<ChainAcceptance>>,
+    },
+    Conflict {
+        txid: String,
+        head: String,
+        cursor: String,
+        generation: u64,
+        scan: Result<SelectedConflictPage>,
     },
     Confirmed {
         txid: String,
@@ -105,6 +118,26 @@ impl ReconcilePool {
                                     orphaned,
                                 }
                             }
+                            ReconcileRequest::Conflict {
+                                txid,
+                                head,
+                                cursor,
+                                generation,
+                            } => {
+                                let scan = recovery::scan_selected_head_conflict(
+                                    rpc.as_ref(),
+                                    &cursor,
+                                    &txid,
+                                    &head,
+                                );
+                                ReconcileResult::Conflict {
+                                    txid,
+                                    head,
+                                    cursor,
+                                    generation,
+                                    scan,
+                                }
+                            }
                         };
                         if result_sender.send(result).is_err() {
                             return;
@@ -165,6 +198,46 @@ mod tests {
             Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
         }
     }
+    #[test]
+    fn conflict_request_returns_original_identity_and_generation() {
+        let rpc = Arc::new(Fast {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let mut pool = ReconcilePool::new(rpc, 2, 1).unwrap();
+        let txid = "11".repeat(32);
+        let head = format!("{}:0", "22".repeat(32));
+        let cursor = "33".repeat(32);
+        assert!(pool.submit(ReconcileRequest::Conflict {
+            txid: txid.clone(),
+            head: head.clone(),
+            cursor: cursor.clone(),
+            generation: 7,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(ReconcileResult::Conflict {
+                txid: found_txid,
+                head: found_head,
+                cursor: found_cursor,
+                generation,
+                ..
+            }) = pool.try_recv()
+            {
+                assert_eq!(
+                    (found_txid, found_head, found_cursor, generation),
+                    (txid, head, cursor, 7)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "conflict request did not complete"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn completes_300_checks_with_bounded_work_and_preserved_generation() {
         let rpc = Arc::new(Fast {

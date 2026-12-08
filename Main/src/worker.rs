@@ -75,6 +75,8 @@ pub struct Worker {
     cancel: Cancellation,
     proofs: ReconcilePool,
     pending_inflight: BTreeSet<String>,
+    conflict_inflight: BTreeSet<String>,
+    conflict_deferred: BTreeMap<String, Instant>,
     confirmed_inflight: BTreeSet<String>,
     confirmed_retry: BTreeSet<String>,
     confirmed_retry_overflow: bool,
@@ -142,6 +144,8 @@ impl Worker {
             cancel: Cancellation::default(),
             proofs,
             pending_inflight: BTreeSet::new(),
+            conflict_inflight: BTreeSet::new(),
+            conflict_deferred: BTreeMap::new(),
             confirmed_inflight: BTreeSet::new(),
             confirmed_retry: BTreeSet::new(),
             confirmed_retry_overflow: false,
@@ -229,6 +233,62 @@ impl Worker {
                         if let Some(proof) = pending_lookup_or_unresolved(&txid, acceptance) {
                             self.commit_acceptance(&txid, &job, &operation, proof)?;
                             progress = Some(Progress::Reconciled(txid));
+                        }
+                    }
+                }
+                ReconcileResult::Conflict {
+                    txid,
+                    head,
+                    cursor,
+                    generation,
+                    scan,
+                } => {
+                    self.conflict_inflight.remove(&txid);
+                    if generation != self.reorg_generation {
+                        continue;
+                    }
+                    let Some((job, _, anchor)) = self.store.pending_identity(&txid)? else {
+                        continue;
+                    };
+                    let current = self.store.conflict_scan_cursor(&txid)?;
+                    if current.as_deref().unwrap_or(&anchor) != cursor {
+                        continue;
+                    }
+                    let valid = self.store.pending_detail(&job)?.into_iter().any(|entry| {
+                        entry.txid == txid
+                            && entry.status == "send_started"
+                            && !entry.selected_conflict_observed
+                            && entry.head_outpoint == head
+                    });
+                    if !valid {
+                        continue;
+                    }
+                    match scan {
+                        Ok(page) if page.conflict.is_some() => {
+                            let proof = page.conflict.expect("checked above");
+                            self.store.mark_selected_conflict(&txid, &proof)?;
+                            stage(&job, "foreign_head_spend_selected", Some(&txid));
+                            self.conflict_deferred.remove(&txid);
+                        }
+                        Ok(page) if page.cursor != cursor => {
+                            self.store.advance_conflict_scan(
+                                &txid,
+                                current.as_deref(),
+                                &page.cursor,
+                            )?;
+                            self.conflict_deferred.remove(&txid);
+                        }
+                        Ok(_) => {
+                            self.conflict_deferred
+                                .insert(txid, Instant::now() + Duration::from_secs(5));
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "{}",
+                                json!({"event":"oracle_main_conflict_scan_error","txid":txid,"error":error.to_string()})
+                            );
+                            self.conflict_deferred
+                                .insert(txid, Instant::now() + Duration::from_secs(5));
                         }
                     }
                 }
@@ -513,7 +573,9 @@ impl Worker {
         let (mut pending_jobs, mut stake_busy) = self.store.pending_summary()?;
         while let Some((id, result)) = self.completed_collections.pop_front() {
             self.registry.finish(&result.key);
-            if result.key.generation != self.reorg_generation || pending_jobs.contains(&id) {
+            if result.key.generation != self.reorg_generation
+                || !head_available(&self.store, &pending_jobs, &id, &result.key.head)?
+            {
                 continue;
             }
             let current = match self.indexer.read_job(&id, &result.key.head, &version) {
@@ -561,7 +623,9 @@ impl Worker {
                 self.stake_preparing = None;
             }
             self.registry.finish(&result.key);
-            if result.key.generation != self.reorg_generation || pending_jobs.contains(&id) {
+            if result.key.generation != self.reorg_generation
+                || !head_available(&self.store, &pending_jobs, &id, &result.key.head)?
+            {
                 continue;
             }
             let Some(work) = (match result.work {
@@ -699,11 +763,42 @@ impl Worker {
         };
         let mut last_offered = self.scan_after.clone();
         for row in &page.rows {
+            last_offered = Some(row.id.clone());
+            if pending_jobs.contains(&row.id) {
+                for detail in self.store.pending_detail(&row.id)? {
+                    if detail.status != "send_started"
+                        || detail.selected_conflict_observed
+                        || detail.head_outpoint == row.head
+                        || self.conflict_inflight.contains(&detail.txid)
+                        || self
+                            .conflict_deferred
+                            .get(&detail.txid)
+                            .is_some_and(|until| *until > Instant::now())
+                    {
+                        continue;
+                    }
+                    let Some((_, _, anchor)) = self.store.pending_identity(&detail.txid)? else {
+                        continue;
+                    };
+                    let cursor = self
+                        .store
+                        .conflict_scan_cursor(&detail.txid)?
+                        .unwrap_or(anchor);
+                    if self.proofs.submit(ReconcileRequest::Conflict {
+                        txid: detail.txid.clone(),
+                        head: detail.head_outpoint.clone(),
+                        cursor,
+                        generation: self.reorg_generation,
+                    }) {
+                        self.conflict_inflight.insert(detail.txid);
+                    }
+                }
+                continue;
+            }
             if !self.registry.has_capacity() {
                 break;
             }
-            last_offered = Some(row.id.clone());
-            if pending_jobs.contains(&row.id)
+            if !head_available(&self.store, &pending_jobs, &row.id, &row.head)?
                 || self
                     .deferred
                     .get(&row.id)
@@ -741,7 +836,7 @@ impl Worker {
                 break;
             };
             dispatched += 1;
-            if pending_jobs.contains(&key.id)
+            if !head_available(&self.store, &pending_jobs, &key.id, &key.head)?
                 || self
                     .deferred
                     .get(&key.id)
@@ -909,6 +1004,9 @@ fn accepted_signer_reply(
         SignerResponse::Failed { code, message } => {
             anyhow::bail!("Signer {code}: {message}")
         }
+        SignerResponse::NodeRejected { message } => {
+            anyhow::bail!("Signer node_rejected: {message}")
+        }
     }
 }
 
@@ -973,6 +1071,15 @@ pub enum Action {
     Activate,
     Receipt,
     Admit,
+}
+
+fn head_available(
+    store: &Store,
+    pending_jobs: &BTreeSet<String>,
+    job_id: &str,
+    head: &str,
+) -> Result<bool> {
+    Ok(!pending_jobs.contains(job_id) && !store.has_attempt_for_head(job_id, head)?)
 }
 
 pub fn choose_action(state: &Eligibility) -> Result<Option<Action>> {
@@ -1042,6 +1149,44 @@ pub fn validate_admission_reward(
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    #[test]
+    fn selected_old_head_allows_only_a_new_head_into_job_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let old_head = format!("{}:0", "aa".repeat(32));
+        let new_head = format!("{}:1", "bb".repeat(32));
+        let txid = "11".repeat(32);
+        let intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id: "job".into(),
+            operation: "activate".into(),
+            head_outpoint: old_head.clone(),
+            pre_submit_anchor: "cc".repeat(32),
+            node_key: "dd".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        assert!(store.reserve_intent(&intent, &[old_head.clone()]).unwrap());
+        store.mark_send_started(&txid).unwrap();
+        let (blocked, _) = store.pending_summary().unwrap();
+        assert!(!head_available(&store, &blocked, "job", &new_head).unwrap());
+        store
+            .mark_selected_conflict(
+                &txid,
+                &crate::recovery::SelectedConflict {
+                    spender_txid: "22".repeat(32),
+                    spent_outpoint: old_head.clone(),
+                    accepting_block: "ee".repeat(32),
+                    acceptance_blue_score: 100,
+                    checked_blue_score: 111,
+                },
+            )
+            .unwrap();
+        let (blocked, _) = store.pending_summary().unwrap();
+        assert!(!head_available(&store, &blocked, "job", &old_head).unwrap());
+        assert!(head_available(&store, &blocked, "job", &new_head).unwrap());
+    }
     struct Chain;
     impl Rpc for Chain {
         fn call(&self, method: &str, params: &Value) -> Result<Value> {

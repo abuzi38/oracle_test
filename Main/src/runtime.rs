@@ -21,7 +21,9 @@ pub fn run(config: Config) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))?;
-    let rpc = rpc::shared(&config.rpc_address)?;
+    // V2 accepted-transaction pages can exceed the generic 8 MiB RPC default.
+    // Proof workers remain bounded by the shared RPC lane limit.
+    let rpc = rpc::shared_with_response_limit(&config.rpc_address, 32 * 1024 * 1024)?;
     let mut worker = Worker::new(config.clone(), rpc)?;
     while !stop.load(Ordering::SeqCst) {
         let made_progress = match worker.step() {

@@ -9,11 +9,192 @@ const MAX_BRANCH: usize = 8192;
 const MAX_BATCHES: usize = 4096;
 const MAX_EMPTY_PAGES: usize = 2;
 const MAX_SCAN_TIME: Duration = Duration::from_secs(300);
+const MAX_CONFLICT_PAGE_BLOCKS: usize = 32;
+/// A provisional selected-chain proof. Its marker must be revoked on reorg.
+pub const CONFLICT_CONFIRMATIONS: u64 = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainAcceptance {
     pub accepting_block: String,
     pub acceptance_daa_score: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedConflict {
+    pub spender_txid: String,
+    pub spent_outpoint: String,
+    pub accepting_block: String,
+    pub acceptance_blue_score: u64,
+    pub checked_blue_score: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedConflictPage {
+    pub cursor: String,
+    pub conflict: Option<SelectedConflict>,
+}
+
+/// Observe one bounded page of selected-chain spends past a short confirmation window.
+pub fn scan_selected_head_conflict(
+    rpc: &dyn Rpc,
+    cursor: &str,
+    own_txid: &str,
+    head_outpoint: &str,
+) -> Result<SelectedConflictPage> {
+    ensure!(
+        hash32(cursor) && hash32(own_txid),
+        "invalid conflict scan hash"
+    );
+    let (head_id, head_index) = head_outpoint
+        .split_once(':')
+        .context("invalid conflict outpoint")?;
+    ensure!(hash32(head_id), "invalid conflict outpoint transaction ID");
+    let head_index: u32 = head_index
+        .parse()
+        .context("invalid conflict outpoint index")?;
+    let depth = CONFLICT_CONFIRMATIONS;
+    let request = json!({"startHash":cursor,"minConfirmationCount":depth});
+    let first = rpc.call("getVirtualChainFromBlockV2", &request)?;
+    let first_page = parse_conflict_page(&first, cursor, own_txid, head_id, head_index)?;
+    let second = rpc.call("getVirtualChainFromBlockV2", &request)?;
+    let second_page = parse_conflict_page(&second, cursor, own_txid, head_id, head_index)?;
+    ensure!(
+        first_page.removed == second_page.removed
+            && second_page.blocks.starts_with(&first_page.blocks)
+            && second_page.groups.starts_with(&first_page.groups),
+        "selected conflict branch changed during verification"
+    );
+    let Some((next, last_blue_score)) = first_page.blocks.last() else {
+        return Ok(SelectedConflictPage {
+            cursor: cursor.to_owned(),
+            conflict: None,
+        });
+    };
+    let selected_tip = selected_tip(rpc)?;
+    let tip_block = rpc.call(
+        "getBlock",
+        &json!({"hash":selected_tip,"includeTransactions":false}),
+    )?;
+    let checked_blue_score = decimal(&tip_block["block"]["header"]["blueScore"])?;
+    ensure!(
+        checked_blue_score.saturating_sub(*last_blue_score) > depth,
+        "selected conflict page is not beyond confirmation depth"
+    );
+    ensure!(
+        !accepting_block_orphaned(rpc, next)?,
+        "selected conflict page left selected chain"
+    );
+    Ok(SelectedConflictPage {
+        cursor: next.clone(),
+        conflict: first_page.conflict.map(|mut proof| {
+            proof.spent_outpoint = head_outpoint.to_owned();
+            proof.checked_blue_score = checked_blue_score;
+            proof
+        }),
+    })
+}
+
+struct ParsedConflictPage {
+    removed: Vec<String>,
+    blocks: Vec<(String, u64)>,
+    groups: Vec<Value>,
+    conflict: Option<SelectedConflict>,
+}
+
+fn parse_conflict_page(
+    value: &Value,
+    cursor: &str,
+    own_txid: &str,
+    head_id: &str,
+    head_index: u32,
+) -> Result<ParsedConflictPage> {
+    ensure!(
+        serde_json::to_vec(value)?.len() <= 32 * 1024 * 1024,
+        "selected conflict response too large"
+    );
+    let removed = hashes(&value["removedChainBlockHashes"])?;
+    let added = hashes(&value["addedChainBlockHashes"])?;
+    let groups = value["chainBlockAcceptedTransactions"]
+        .as_array()
+        .context("selected acceptance groups missing")?;
+    ensure!(
+        removed.len() <= MAX_BRANCH && added.len() <= MAX_BRANCH && groups.len() == added.len(),
+        "invalid selected conflict page length"
+    );
+    ensure!(
+        removed.first().is_none_or(|first| first == cursor),
+        "removed conflict path does not start at cursor"
+    );
+    let removed_set: BTreeSet<_> = removed.iter().collect();
+    let added_set: BTreeSet<_> = added.iter().collect();
+    ensure!(
+        removed_set.len() == removed.len()
+            && added_set.len() == added.len()
+            && removed_set.is_disjoint(&added_set)
+            && !added_set.contains(&cursor.to_owned()),
+        "invalid selected conflict branch"
+    );
+    let mut blocks = Vec::new();
+    let mut accepted_ids = BTreeSet::new();
+    let mut conflict = None;
+    for (hash, group) in added.iter().zip(groups).take(MAX_CONFLICT_PAGE_BLOCKS) {
+        ensure!(
+            group["chainBlockHeader"]["hash"] == *hash,
+            "selected acceptance group hash differs from chain"
+        );
+        let blue_score = decimal(&group["chainBlockHeader"]["blueScore"])?;
+        ensure!(
+            blocks.last().is_none_or(|(_, prior)| blue_score > *prior),
+            "selected chain blue scores do not advance"
+        );
+        blocks.push((hash.clone(), blue_score));
+        for tx in group["acceptedTransactions"]
+            .as_array()
+            .context("selected accepted transactions missing")?
+        {
+            let txid = tx["verboseData"]["transactionId"]
+                .as_str()
+                .context("selected accepted transaction ID missing")?;
+            ensure!(
+                hash32(txid) && accepted_ids.insert(txid.to_owned()),
+                "invalid or duplicate selected transaction ID"
+            );
+            ensure!(
+                !txid.eq_ignore_ascii_case(own_txid),
+                "own transaction is accepted; conflict proof unavailable"
+            );
+            for input in tx["inputs"]
+                .as_array()
+                .context("selected transaction inputs missing")?
+            {
+                let outpoint = &input["previousOutpoint"];
+                let input_id = outpoint["transactionId"]
+                    .as_str()
+                    .context("selected input outpoint transaction ID missing")?;
+                let input_index = decimal(&outpoint["index"])?;
+                ensure!(
+                    hash32(input_id) && input_index <= u32::MAX as u64,
+                    "invalid selected input outpoint"
+                );
+                if input_id.eq_ignore_ascii_case(head_id) && input_index == head_index as u64 {
+                    ensure!(conflict.is_none(), "multiple selected head spenders");
+                    conflict = Some(SelectedConflict {
+                        spender_txid: txid.to_owned(),
+                        spent_outpoint: String::new(),
+                        accepting_block: hash.clone(),
+                        acceptance_blue_score: blue_score,
+                        checked_blue_score: 0,
+                    });
+                }
+            }
+        }
+    }
+    Ok(ParsedConflictPage {
+        removed,
+        blocks,
+        groups: groups[..added.len().min(MAX_CONFLICT_PAGE_BLOCKS)].to_vec(),
+        conflict,
+    })
 }
 
 /// A missing match is unresolved, never proof that submission did not happen.
@@ -868,5 +1049,194 @@ mod tests {
         );
         assert_eq!(rpc.pages.load(Ordering::SeqCst), 5);
         assert_eq!(rpc.tip_reads.load(Ordering::SeqCst), 2);
+    }
+
+    struct ConflictPageRpc {
+        pages: Vec<Value>,
+        page_reads: AtomicUsize,
+        checked_blue_score: u64,
+        orphaned: bool,
+    }
+
+    impl Rpc for ConflictPageRpc {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            let accepting = "cc".repeat(32);
+            match method {
+                "getVirtualChainFromBlockV2" => {
+                    ensure!(request["startHash"] == "aa".repeat(32), "wrong start");
+                    ensure!(
+                        request["minConfirmationCount"] == CONFLICT_CONFIRMATIONS,
+                        "wrong confirmation depth"
+                    );
+                    let read = self.page_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(self.pages[read.min(self.pages.len() - 1)].clone())
+                }
+                "getSelectedTipHash" => Ok(json!({"selectedTipHash":"ff".repeat(32)})),
+                "getBlock" if request["hash"] == "ff".repeat(32) => Ok(json!({
+                    "block":{"header":{"blueScore":self.checked_blue_score}}
+                })),
+                "getVirtualChainFromBlock" if request["startHash"] == accepting => Ok(json!({
+                    "removedChainBlockHashes":if self.orphaned {vec![accepting]} else {vec![]},
+                    "addedChainBlockHashes":[]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    fn conflict_page(spender: &str, removed: Vec<String>) -> Value {
+        let accepting = "cc".repeat(32);
+        json!({
+            "removedChainBlockHashes":removed,
+            "addedChainBlockHashes":[accepting.clone()],
+            "chainBlockAcceptedTransactions":[{
+                "chainBlockHeader":{"hash":accepting,"blueScore":1000},
+                "acceptedTransactions":[{
+                    "verboseData":{"transactionId":spender},
+                    "inputs":[{"previousOutpoint":{
+                        "transactionId":"11".repeat(32),"index":0
+                    }}],
+                    "outputs":[]
+                }]
+            }]
+        })
+    }
+
+    #[test]
+    fn selected_conflict_proof_is_available_after_ten_blue_scores() {
+        let page = conflict_page(&"33".repeat(32), vec![]);
+        let rpc = ConflictPageRpc {
+            pages: vec![page.clone(), page],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1011,
+            orphaned: false,
+        };
+        let result = scan_selected_head_conflict(
+            &rpc,
+            &"aa".repeat(32),
+            &"22".repeat(32),
+            &format!("{}:0", "11".repeat(32)),
+        );
+        assert!(result.unwrap().conflict.is_some());
+    }
+
+    #[test]
+    fn selected_conflict_follows_replacement_branch_and_proves_other_spender() {
+        let page = conflict_page(&"33".repeat(32), vec!["aa".repeat(32)]);
+        let rpc = ConflictPageRpc {
+            pages: vec![page.clone(), page],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1001 + CONFLICT_CONFIRMATIONS,
+            orphaned: false,
+        };
+        let result = scan_selected_head_conflict(
+            &rpc,
+            &"aa".repeat(32),
+            &"22".repeat(32),
+            &format!("{}:0", "11".repeat(32)),
+        )
+        .unwrap();
+        assert_eq!(result.cursor, "cc".repeat(32));
+        let proof = result.conflict.unwrap();
+        assert_eq!(proof.spender_txid, "33".repeat(32));
+        assert_eq!(proof.spent_outpoint, format!("{}:0", "11".repeat(32)));
+        assert_eq!(proof.accepting_block, "cc".repeat(32));
+        assert_eq!(proof.acceptance_blue_score, 1000);
+        assert_eq!(proof.checked_blue_score, 1001 + CONFLICT_CONFIRMATIONS);
+        assert_eq!(rpc.page_reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn selected_conflict_rejects_shallow_or_changed_spend() {
+        let page = conflict_page(&"33".repeat(32), vec![]);
+        let depth = CONFLICT_CONFIRMATIONS;
+        let shallow = ConflictPageRpc {
+            pages: vec![page.clone(), page.clone()],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1000 + depth,
+            orphaned: false,
+        };
+        assert!(
+            scan_selected_head_conflict(
+                &shallow,
+                &"aa".repeat(32),
+                &"22".repeat(32),
+                &format!("{}:0", "11".repeat(32)),
+            )
+            .is_err()
+        );
+        let changed = ConflictPageRpc {
+            pages: vec![page, conflict_page(&"44".repeat(32), vec![])],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1001 + depth,
+            orphaned: false,
+        };
+        assert!(
+            scan_selected_head_conflict(
+                &changed,
+                &"aa".repeat(32),
+                &"22".repeat(32),
+                &format!("{}:0", "11".repeat(32)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn selected_conflict_allows_new_mature_blocks_after_first_view() {
+        let first = conflict_page(&"33".repeat(32), vec![]);
+        let mut second = first.clone();
+        second["addedChainBlockHashes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("dd".repeat(32)));
+        second["chainBlockAcceptedTransactions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "chainBlockHeader":{"hash":"dd".repeat(32),"blueScore":1001},
+                "acceptedTransactions":[]
+            }));
+        let rpc = ConflictPageRpc {
+            pages: vec![first, second],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1001 + CONFLICT_CONFIRMATIONS,
+            orphaned: false,
+        };
+        let page = scan_selected_head_conflict(
+            &rpc,
+            &"aa".repeat(32),
+            &"22".repeat(32),
+            &format!("{}:0", "11".repeat(32)),
+        )
+        .unwrap();
+        assert_eq!(page.cursor, "cc".repeat(32));
+        assert_eq!(page.conflict.unwrap().spender_txid, "33".repeat(32));
+    }
+
+    #[test]
+    fn selected_conflict_never_treats_own_tx_or_orphan_as_other_spend() {
+        let own = conflict_page(&"22".repeat(32), vec![]);
+        let score = 1001 + CONFLICT_CONFIRMATIONS;
+        for (page, orphaned) in [
+            (own, false),
+            (conflict_page(&"33".repeat(32), vec![]), true),
+        ] {
+            let rpc = ConflictPageRpc {
+                pages: vec![page.clone(), page],
+                page_reads: AtomicUsize::new(0),
+                checked_blue_score: score,
+                orphaned,
+            };
+            assert!(
+                scan_selected_head_conflict(
+                    &rpc,
+                    &"aa".repeat(32),
+                    &"22".repeat(32),
+                    &format!("{}:0", "11".repeat(32)),
+                )
+                .is_err()
+            );
+        }
     }
 }
