@@ -10,6 +10,20 @@ use std::{collections::HashSet, sync::Arc};
 
 const MAX_CURSOR_LAG: usize = 4096;
 const MAX_UTXOS_PER_ADDRESS: usize = 10_000;
+const MAX_CHAIN_RACE_RESTARTS: usize = 3;
+
+/// A selected-chain snapshot changed while its RPC pages were being read.
+/// Callers must defer job work and try again with a fresh Indexer cursor.
+#[derive(Debug)]
+pub struct SelectedChainRace;
+
+impl std::fmt::Display for SelectedChainRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("selected chain changed during verification")
+    }
+}
+
+impl std::error::Error for SelectedChainRace {}
 
 #[derive(Debug, Clone)]
 pub struct ChainHealth {
@@ -97,8 +111,28 @@ impl ChainVerifier {
         let added = chain["addedChainBlockHashes"]
             .as_array()
             .context("selected chain page missing")?;
+        if added.is_empty() {
+            let removed_page = chain["removedChainBlockHashes"]
+                .as_array()
+                .context("removed chain page missing")?;
+            let (removed, ancestor) = self.removed_ancestor(cursor, removed_page)?;
+            let fresh_tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+                .as_str()
+                .context("fresh selected tip missing")?
+                .to_owned();
+            ensure!(hex32(&fresh_tip), "invalid fresh selected tip");
+            if fresh_tip != ancestor {
+                return Err(SelectedChainRace.into());
+            }
+            return Ok(ChainPage {
+                reached_sampled_tip: true,
+                cursor: fresh_tip.clone(),
+                tip: fresh_tip,
+                removed,
+            });
+        }
         ensure!(
-            !added.is_empty() && added.len() <= MAX_CURSOR_LAG,
+            added.len() <= MAX_CURSOR_LAG,
             "invalid selected chain recovery page"
         );
         let mut seen = std::collections::BTreeSet::new();
@@ -120,19 +154,19 @@ impl ChainVerifier {
                 .to_owned()
         };
         ensure!(next != cursor, "selected chain recovery did not advance");
-        let mut removed = std::collections::BTreeSet::new();
         let removed_page = chain["removedChainBlockHashes"]
             .as_array()
             .context("removed chain page missing")?;
+        let (removed, ancestor) = self.removed_ancestor(cursor, removed_page)?;
+        let first = added[0].as_str().context("added block hash missing")?;
         ensure!(
-            removed_page.len() <= MAX_CURSOR_LAG,
-            "removed chain page exceeds bound"
+            !removed.contains(first) && first != ancestor,
+            "added path overlaps removed path or ancestor"
         );
-        for value in removed_page {
-            let hash = value.as_str().context("removed block hash missing")?;
-            ensure!(hex32(hash), "invalid removed block hash");
-            removed.insert(hash.to_owned());
-        }
+        ensure!(
+            self.selected_parent(first)? == ancestor,
+            "added path does not continue ancestor"
+        );
         Ok(ChainPage {
             reached_sampled_tip,
             cursor: next,
@@ -153,79 +187,109 @@ impl ChainVerifier {
                 && dag["networkName"] == "kaspa-mainnet",
             "synchronized indexed Kaspa mainnet node required"
         );
-        let sampled_tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
-            .as_str()
-            .context("selected tip missing")?
-            .to_owned();
-        ensure!(hex32(&sampled_tip), "invalid selected tip");
-        let mut current = cursor.to_owned();
-        let mut removed = std::collections::BTreeSet::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut lag: usize = 0;
-        while current != sampled_tip {
-            let chain = self.rpc.call(
-                "getVirtualChainFromBlock",
-                &json!({
-                    "startHash":current,"includeAcceptedTransactionIds":false
-                }),
-            )?;
-            ensure!(
-                serde_json::to_vec(&chain)?.len() <= 8 * 1024 * 1024,
-                "selected chain page exceeds size bound"
-            );
-            let removed_page = chain["removedChainBlockHashes"]
-                .as_array()
-                .context("removed chain path missing")?;
-            ensure!(
-                removed_page.len() <= MAX_CURSOR_LAG,
-                "removed chain page exceeds bound"
-            );
-            for block in removed_page {
-                let hash = block.as_str().context("removed block hash missing")?;
-                ensure!(
-                    hex32(hash) && removed.insert(hash.to_owned()),
-                    "invalid or duplicate removed block hash"
-                );
-            }
-            let added = chain["addedChainBlockHashes"]
-                .as_array()
-                .context("added chain path missing")?;
-            if added.is_empty() {
-                ensure!(removed.is_empty(), "selected chain did not advance to tip");
-                let fresh_tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
-                    .as_str()
-                    .context("fresh selected tip missing")?
-                    .to_owned();
-                ensure!(
-                    fresh_tip == current,
-                    "selected chain did not advance to tip"
-                );
-                break;
-            }
-            let mut reached = false;
-            for block in added {
-                let hash = block.as_str().context("added block hash missing")?;
-                ensure!(
-                    hex32(hash) && seen.insert(hash.to_owned()),
-                    "invalid or duplicate selected block hash"
-                );
-                reached |= hash == sampled_tip;
-            }
-            lag = lag
-                .checked_add(added.len())
-                .context("selected branch overflow")?;
-            ensure!(lag <= MAX_CURSOR_LAG, "Indexer cursor is too far behind");
-            current = added
-                .last()
-                .and_then(Value::as_str)
-                .context("selected chain page has no tail")?
+        'sample: for attempt in 0..=MAX_CHAIN_RACE_RESTARTS {
+            let sampled_tip = self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+                .as_str()
+                .context("selected tip missing")?
                 .to_owned();
-            if reached {
-                break;
+            ensure!(hex32(&sampled_tip), "invalid selected tip");
+            let mut current = cursor.to_owned();
+            let mut removed = std::collections::BTreeSet::new();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut lag: usize = 0;
+            let mut first_page = true;
+            while current != sampled_tip {
+                let chain = self.rpc.call(
+                    "getVirtualChainFromBlock",
+                    &json!({
+                        "startHash":current,"includeAcceptedTransactionIds":false
+                    }),
+                )?;
+                ensure!(
+                    serde_json::to_vec(&chain)?.len() <= 8 * 1024 * 1024,
+                    "selected chain page exceeds size bound"
+                );
+                let removed_page = chain["removedChainBlockHashes"]
+                    .as_array()
+                    .context("removed chain path missing")?;
+                ensure!(
+                    removed_page.len() <= MAX_CURSOR_LAG,
+                    "removed chain page exceeds bound"
+                );
+                let mut page_removed = std::collections::BTreeSet::new();
+                for block in removed_page {
+                    let hash = block.as_str().context("removed block hash missing")?;
+                    ensure!(
+                        hex32(hash) && page_removed.insert(hash.to_owned()),
+                        "invalid or duplicate removed block hash"
+                    );
+                }
+                // A later page may remove a block obtained on an earlier page.
+                // That says nothing about the original Indexer cursor. Restart
+                // from that cursor instead of treating the whole path as removed.
+                if !first_page && !page_removed.is_empty() {
+                    if attempt == MAX_CHAIN_RACE_RESTARTS {
+                        return Err(SelectedChainRace.into());
+                    }
+                    continue 'sample;
+                }
+                removed.extend(page_removed);
+                let added = chain["addedChainBlockHashes"]
+                    .as_array()
+                    .context("added chain path missing")?;
+                if added.is_empty() {
+                    let ancestor = if removed_page.is_empty() {
+                        current.clone()
+                    } else {
+                        // A removed-only page rolls the selected tip back to
+                        // the parent of the last removed block.
+                        self.removed_ancestor(&current, removed_page)?.1
+                    };
+                    let fresh_tip =
+                        self.rpc.call("getSelectedTipHash", &json!({}))?["selectedTipHash"]
+                            .as_str()
+                            .context("fresh selected tip missing")?
+                            .to_owned();
+                    ensure!(hex32(&fresh_tip), "invalid fresh selected tip");
+                    if fresh_tip != ancestor {
+                        if attempt == MAX_CHAIN_RACE_RESTARTS {
+                            return Err(SelectedChainRace.into());
+                        }
+                        continue 'sample;
+                    }
+                    current = ancestor;
+                    break;
+                }
+                let mut reached = false;
+                for block in added {
+                    let hash = block.as_str().context("added block hash missing")?;
+                    ensure!(
+                        hex32(hash) && seen.insert(hash.to_owned()),
+                        "invalid or duplicate selected block hash"
+                    );
+                    reached |= hash == sampled_tip;
+                }
+                lag = lag
+                    .checked_add(added.len())
+                    .context("selected branch overflow")?;
+                ensure!(lag <= MAX_CURSOR_LAG, "Indexer cursor is too far behind");
+                current = added
+                    .last()
+                    .and_then(Value::as_str)
+                    .context("selected chain page has no tail")?
+                    .to_owned();
+                first_page = false;
+                if reached {
+                    break;
+                }
             }
+            return Ok(ChainDelta {
+                tip: current,
+                lag,
+                removed,
+            });
         }
-        let tip = current;
-        Ok(ChainDelta { tip, lag, removed })
+        unreachable!("bounded selected-chain retry always returns")
     }
 
     /// Revalidate the authenticated Indexer record against unspent Kaspa cells.
@@ -309,6 +373,47 @@ impl ChainVerifier {
         }
         Ok(found)
     }
+
+    fn removed_ancestor(
+        &self,
+        cursor: &str,
+        removed: &[Value],
+    ) -> Result<(std::collections::BTreeSet<String>, String)> {
+        ensure!(
+            removed.len() <= MAX_CURSOR_LAG,
+            "removed chain page exceeds bound"
+        );
+        let mut ancestor = cursor.to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        for value in removed {
+            let hash = value.as_str().context("removed block hash missing")?;
+            ensure!(hex32(hash), "invalid removed block hash");
+            ensure!(hash == ancestor, "removed path does not continue cursor");
+            ensure!(seen.insert(hash.to_owned()), "duplicate removed block hash");
+            ancestor = self.selected_parent(hash)?;
+        }
+        ensure!(!seen.contains(&ancestor), "removed path is cyclic");
+        Ok((seen, ancestor))
+    }
+
+    fn selected_parent(&self, hash: &str) -> Result<String> {
+        let response = self.rpc.call(
+            "getBlock",
+            &json!({"hash":hash,"includeTransactions":false}),
+        )?;
+        ensure!(
+            serde_json::to_vec(&response)?.len() <= 8 * 1024 * 1024,
+            "selected block exceeds size bound"
+        );
+        let verbose = &response["block"]["verboseData"];
+        ensure!(verbose["hash"] == hash, "selected block identity differs");
+        let parent = verbose["selectedParentHash"]
+            .as_str()
+            .context("selected block parent missing")?
+            .to_owned();
+        ensure!(hex32(&parent), "invalid selected block parent");
+        Ok(parent)
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +441,9 @@ mod tests {
                     "removedChainBlockHashes":[],
                     "addedChainBlockHashes":[sampled_tip,newer_tip]
                 })),
+                "getBlock" if request["hash"] == sampled_tip => Ok(json!({
+                    "block":{"verboseData":{"hash":sampled_tip,"selectedParentHash":start}}
+                })),
                 "getVirtualChainFromBlock" => Ok(json!({
                     "removedChainBlockHashes":[],
                     "addedChainBlockHashes":[]
@@ -359,6 +467,96 @@ mod tests {
     }
 
     #[test]
+    fn recovery_page_accepts_empty_path_when_tip_moves_back_to_cursor() {
+        struct TipReturnsToCursor {
+            reads: AtomicUsize,
+        }
+        impl Rpc for TipReturnsToCursor {
+            fn call(&self, method: &str, _: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => {
+                        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                        Ok(
+                            json!({"selectedTipHash":if read == 0 {"bb".repeat(32)} else {"aa".repeat(32)}}),
+                        )
+                    }
+                    "getVirtualChainFromBlock" => Ok(json!({
+                        "removedChainBlockHashes":[],"addedChainBlockHashes":[]
+                    })),
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let page = ChainVerifier::new(Arc::new(TipReturnsToCursor {
+            reads: AtomicUsize::new(0),
+        }))
+        .selected_chain_page(&"aa".repeat(32))
+        .unwrap();
+        assert!(page.reached_sampled_tip);
+        assert_eq!(page.cursor, "aa".repeat(32));
+        assert!(page.removed.is_empty());
+    }
+
+    #[test]
+    fn recovery_page_rejects_removed_path_unrelated_to_durable_cursor() {
+        struct BadRemovedPath;
+        impl Rpc for BadRemovedPath {
+            fn call(&self, method: &str, _: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                    "getVirtualChainFromBlock" => Ok(json!({
+                        "removedChainBlockHashes":["cc".repeat(32)],
+                        "addedChainBlockHashes":["bb".repeat(32)]
+                    })),
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let error = ChainVerifier::new(Arc::new(BadRemovedPath))
+            .selected_chain_page(&"aa".repeat(32))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("removed path does not continue cursor")
+        );
+    }
+
+    #[test]
+    fn recovery_page_rejects_first_added_block_from_unrelated_ancestor() {
+        struct BadAddedParent;
+        impl Rpc for BadAddedParent {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                    "getVirtualChainFromBlock" => Ok(json!({
+                        "removedChainBlockHashes":[],
+                        "addedChainBlockHashes":["bb".repeat(32)]
+                    })),
+                    "getBlock" if request["hash"] == "bb".repeat(32) => Ok(json!({
+                        "block":{"verboseData":{"hash":"bb".repeat(32),"selectedParentHash":"cc".repeat(32)}}
+                    })),
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let error = ChainVerifier::new(Arc::new(BadAddedParent))
+            .selected_chain_page(&"aa".repeat(32))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("added path does not continue ancestor")
+        );
+    }
+
+    #[test]
     fn cursor_health_rejects_removed_cursor() {
         struct Removed;
         impl Rpc for Removed {
@@ -378,6 +576,73 @@ mod tests {
             ChainVerifier::new(Arc::new(Removed))
                 .cursor_health(&"aa".repeat(32))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn removed_only_reorg_to_ancestor_is_reported_without_added_blocks() {
+        struct RemovedOnly;
+        impl Rpc for RemovedOnly {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                    "getBlock" if request["hash"] == "aa".repeat(32) => Ok(json!({
+                        "block":{"verboseData":{"hash":"aa".repeat(32),"selectedParentHash":"bb".repeat(32)}}
+                    })),
+                    "getVirtualChainFromBlock" => Ok(json!({
+                        "removedChainBlockHashes":["aa".repeat(32)],
+                        "addedChainBlockHashes":[]
+                    })),
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let verifier = ChainVerifier::new(Arc::new(RemovedOnly));
+        let delta = verifier.selected_chain_delta(&"aa".repeat(32)).unwrap();
+        assert_eq!(delta.tip, "bb".repeat(32));
+        assert_eq!(delta.lag, 0);
+        assert!(delta.removed.contains(&"aa".repeat(32)));
+        let page = verifier.selected_chain_page(&"aa".repeat(32)).unwrap();
+        assert_eq!(page.cursor, "bb".repeat(32));
+        assert!(page.reached_sampled_tip);
+        assert!(page.removed.contains(&"aa".repeat(32)));
+        assert!(verifier.cursor_health(&"aa".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn removed_only_reorg_defers_if_fresh_tip_is_not_proven_ancestor() {
+        struct MismatchedTip;
+        impl Rpc for MismatchedTip {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"cc".repeat(32)})),
+                    "getVirtualChainFromBlock" => Ok(json!({
+                        "removedChainBlockHashes":["aa".repeat(32)],
+                        "addedChainBlockHashes":[]
+                    })),
+                    "getBlock" if request["hash"] == "aa".repeat(32) => Ok(json!({
+                        "block":{"verboseData":{"hash":"aa".repeat(32),"selectedParentHash":"bb".repeat(32)}}
+                    })),
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let verifier = ChainVerifier::new(Arc::new(MismatchedTip));
+        assert!(
+            verifier
+                .selected_chain_delta(&"aa".repeat(32))
+                .unwrap_err()
+                .is::<SelectedChainRace>()
+        );
+        assert!(
+            verifier
+                .selected_chain_page(&"aa".repeat(32))
+                .unwrap_err()
+                .is::<SelectedChainRace>()
         );
     }
 
@@ -463,6 +728,155 @@ mod tests {
             }));
             assert!(verifier.cursor_health(&"aa".repeat(32)).is_err());
         }
+    }
+
+    #[test]
+    fn cursor_health_restarts_when_sampled_tip_is_replaced_before_page() {
+        struct ReorgDuringPage {
+            reads: AtomicUsize,
+        }
+        impl Rpc for ReorgDuringPage {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => {
+                        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                        Ok(
+                            json!({"selectedTipHash":if read == 0 {"bb".repeat(32)} else {"cc".repeat(32)}}),
+                        )
+                    }
+                    "getVirtualChainFromBlock" if request["startHash"] == "aa".repeat(32) => {
+                        if self.reads.load(Ordering::SeqCst) == 1 {
+                            Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
+                        } else {
+                            Ok(
+                                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":["cc".repeat(32)]}),
+                            )
+                        }
+                    }
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let verifier = ChainVerifier::new(Arc::new(ReorgDuringPage {
+            reads: AtomicUsize::new(0),
+        }));
+        let health = verifier.cursor_health(&"aa".repeat(32)).unwrap();
+        assert_eq!(health.tip, "cc".repeat(32));
+        assert_eq!(health.lag, 1);
+    }
+
+    #[test]
+    fn selected_chain_delta_keeps_prior_removed_blocks_after_empty_final_page() {
+        struct RemovedOnFirstPage {
+            reads: AtomicUsize,
+        }
+        impl Rpc for RemovedOnFirstPage {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => {
+                        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+                        Ok(
+                            json!({"selectedTipHash":if read == 0 {"bb".repeat(32)} else {"cc".repeat(32)}}),
+                        )
+                    }
+                    "getVirtualChainFromBlock" if request["startHash"] == "aa".repeat(32) => {
+                        Ok(json!({
+                            "removedChainBlockHashes":["aa".repeat(32)],
+                            "addedChainBlockHashes":["cc".repeat(32)]
+                        }))
+                    }
+                    "getVirtualChainFromBlock" if request["startHash"] == "cc".repeat(32) => {
+                        Ok(json!({
+                            "removedChainBlockHashes":[],"addedChainBlockHashes":[]
+                        }))
+                    }
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let verifier = ChainVerifier::new(Arc::new(RemovedOnFirstPage {
+            reads: AtomicUsize::new(0),
+        }));
+        let delta = verifier.selected_chain_delta(&"aa".repeat(32)).unwrap();
+        assert_eq!(delta.tip, "cc".repeat(32));
+        assert!(delta.removed.contains(&"aa".repeat(32)));
+    }
+
+    #[test]
+    fn cursor_health_defers_when_bypassed_tip_cannot_be_verified() {
+        struct BypassedTip;
+        impl Rpc for BypassedTip {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"bb".repeat(32)})),
+                    "getVirtualChainFromBlock" if request["startHash"] == "aa".repeat(32) => {
+                        Ok(json!({
+                            "removedChainBlockHashes":[],"addedChainBlockHashes":["cc".repeat(32)]
+                        }))
+                    }
+                    "getVirtualChainFromBlock" if request["startHash"] == "cc".repeat(32) => {
+                        Ok(json!({
+                            "removedChainBlockHashes":[],"addedChainBlockHashes":[]
+                        }))
+                    }
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        // The sampled hash was never in the response; a fresh tip read is
+        // needed before the newer selected branch may be trusted.
+        assert!(
+            ChainVerifier::new(Arc::new(BypassedTip))
+                .cursor_health(&"aa".repeat(32))
+                .unwrap_err()
+                .is::<SelectedChainRace>()
+        );
+    }
+
+    #[test]
+    fn cursor_health_restarts_if_a_later_page_removes_its_pagination_cursor() {
+        struct PageReorg {
+            reads: AtomicUsize,
+        }
+        impl Rpc for PageReorg {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                    "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                    "getSelectedTipHash" => Ok(json!({"selectedTipHash":"dd".repeat(32)})),
+                    "getVirtualChainFromBlock" if request["startHash"] == "aa".repeat(32) => {
+                        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(
+                                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":["cc".repeat(32)]}),
+                            )
+                        } else {
+                            Ok(
+                                json!({"removedChainBlockHashes":[],"addedChainBlockHashes":["dd".repeat(32)]}),
+                            )
+                        }
+                    }
+                    "getVirtualChainFromBlock" if request["startHash"] == "cc".repeat(32) => {
+                        Ok(json!({
+                            "removedChainBlockHashes":["cc".repeat(32)],
+                            "addedChainBlockHashes":["dd".repeat(32)]
+                        }))
+                    }
+                    _ => anyhow::bail!("unexpected RPC method"),
+                }
+            }
+        }
+        let verifier = ChainVerifier::new(Arc::new(PageReorg {
+            reads: AtomicUsize::new(0),
+        }));
+        let health = verifier.cursor_health(&"aa".repeat(32)).unwrap();
+        assert_eq!(health.tip, "dd".repeat(32));
+        assert_eq!(health.lag, 1);
     }
 }
 

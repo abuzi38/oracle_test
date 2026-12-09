@@ -1,7 +1,7 @@
 //! Contract-specific checks used before recording an admission as earned.
 use crate::{
     acceptance::verify_signer_acceptance,
-    chain::ChainVerifier,
+    chain::{ChainPage, ChainVerifier, SelectedChainRace},
     config::Config,
     indexer::{IndexerReader, ProjectionVersion},
     preparation::{self, PreparedWork},
@@ -181,7 +181,9 @@ impl Worker {
             let mut cursor = cursor;
             let mut caught_up = false;
             for _ in 0..32 {
-                let page = self.chain.selected_chain_page(&cursor)?;
+                let Some(page) = selected_chain_page_or_defer(&self.chain, &cursor)? else {
+                    return Ok(Progress::CatchingUp);
+                };
                 if page.cursor != cursor {
                     self.store.apply_reorg(&page.removed, &page.cursor)?;
                     if !page.removed.is_empty() {
@@ -955,12 +957,31 @@ impl Worker {
     }
 }
 
+fn selected_chain_page_or_defer(chain: &ChainVerifier, cursor: &str) -> Result<Option<ChainPage>> {
+    match chain.selected_chain_page(cursor) {
+        Ok(page) => Ok(Some(page)),
+        Err(error) if error.is::<SelectedChainRace>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn indexer_cursor_gate(
     chain: &ChainVerifier,
     cursor: &str,
     completed_progress: Progress,
 ) -> Result<Option<Progress>> {
-    if chain.selected_chain_delta(cursor)?.removed.is_empty() {
+    let delta = match chain.selected_chain_delta(cursor) {
+        Ok(delta) => delta,
+        Err(error) if error.is::<SelectedChainRace>() => {
+            return Ok(Some(if completed_progress == Progress::Idle {
+                Progress::IndexerCatchingUp
+            } else {
+                completed_progress
+            }));
+        }
+        Err(error) => return Err(error),
+    };
+    if delta.removed.is_empty() {
         Ok(None)
     } else if completed_progress == Progress::Idle {
         Ok(Some(Progress::IndexerCatchingUp))
@@ -1169,6 +1190,52 @@ pub fn validate_admission_reward(
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    struct ContinuallyMovingTipRpc {
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Rpc for ContinuallyMovingTipRpc {
+        fn call(&self, method: &str, _: &Value) -> Result<Value> {
+            match method {
+                "getInfo" => Ok(json!({"isSynced":true,"isUtxoIndexed":true})),
+                "getBlockDagInfo" => Ok(json!({"networkName":"kaspa-mainnet"})),
+                "getSelectedTipHash" => {
+                    let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(
+                        json!({"selectedTipHash":if n % 2 == 0 {"bb".repeat(32)} else {"cc".repeat(32)}}),
+                    )
+                }
+                "getVirtualChainFromBlock" => Ok(json!({
+                    "removedChainBlockHashes":[],"addedChainBlockHashes":[]
+                })),
+                _ => anyhow::bail!("unexpected RPC method"),
+            }
+        }
+    }
+
+    #[test]
+    fn moving_selected_tip_defers_new_job_work_without_reporting_rpc_failure() {
+        let chain = ChainVerifier::new(Arc::new(ContinuallyMovingTipRpc {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }));
+        assert_eq!(
+            indexer_cursor_gate(&chain, &"aa".repeat(32), Progress::Idle).unwrap(),
+            Some(Progress::IndexerCatchingUp)
+        );
+    }
+
+    #[test]
+    fn moving_tip_during_recovery_defers_without_main_error() {
+        let chain = ChainVerifier::new(Arc::new(ContinuallyMovingTipRpc {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        }));
+        assert!(
+            selected_chain_page_or_defer(&chain, &"aa".repeat(32))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     struct IndexerCursorRpc {
         removed: bool,

@@ -18,10 +18,40 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
+
+/// A selected-chain change during capture is routine. Report it only if the
+/// observer cannot complete any capture for a sustained period.
+#[derive(Default)]
+struct CaptureRaceState {
+    first: Option<Instant>,
+    last_warning: Option<Instant>,
+    count: usize,
+}
+
+impl CaptureRaceState {
+    fn record(&mut self, now: Instant) -> Option<usize> {
+        let first = *self.first.get_or_insert(now);
+        self.count = self.count.saturating_add(1);
+        if now.duration_since(first) >= Duration::from_secs(30)
+            && self
+                .last_warning
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(30))
+        {
+            self.last_warning = Some(now);
+            Some(self.count)
+        } else {
+            None
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
 
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
@@ -102,6 +132,7 @@ fn run() -> Result<()> {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
     }
     let mut consecutive_races = 0;
+    let mut race_state = CaptureRaceState::default();
     loop {
         if STOP.load(Ordering::Relaxed) {
             break;
@@ -111,6 +142,7 @@ fn run() -> Result<()> {
         match result {
             Ok((anchors, changes, more)) => {
                 consecutive_races = 0;
+                race_state.clear();
                 if command == "once" {
                     println!(
                         "{}",
@@ -131,7 +163,16 @@ fn run() -> Result<()> {
                 if command == "once" {
                     return Err(error);
                 }
-                eprintln!("capture deferred; cursor retained: {error:#}");
+                if error.downcast_ref::<CaptureRace>().is_some() {
+                    if let Some(count) = race_state.record(Instant::now()) {
+                        eprintln!(
+                            "selected chain changed during {count} consecutive captures over at least 30s; cursor retained"
+                        );
+                    }
+                } else {
+                    race_state.clear();
+                    eprintln!("capture deferred; cursor retained: {error:#}");
+                }
                 let delay = retry_delay(&error, config.poll_ms, &mut consecutive_races);
                 if !delay.is_zero() {
                     thread::sleep(delay);
@@ -192,6 +233,20 @@ fn lock_database(path: &Path) -> Result<File> {
 mod tests {
     use super::*;
     use oracle_job_indexer::chain::CaptureRace;
+
+    #[test]
+    fn expected_branch_races_warn_only_after_continuous_stall() {
+        let start = std::time::Instant::now();
+        let mut races = CaptureRaceState::default();
+        assert_eq!(races.record(start), None);
+        assert_eq!(races.record(start + Duration::from_secs(29)), None);
+        assert_eq!(races.record(start + Duration::from_secs(30)), Some(3));
+        assert_eq!(races.record(start + Duration::from_secs(40)), None);
+        assert_eq!(races.record(start + Duration::from_secs(60)), Some(5));
+        races.clear();
+        assert_eq!(races.record(start + Duration::from_secs(61)), None);
+        assert_eq!(races.record(start + Duration::from_secs(90)), None);
+    }
 
     #[test]
     fn validation_races_retry_immediately_then_back_off_briefly() {

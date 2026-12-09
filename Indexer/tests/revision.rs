@@ -25,6 +25,44 @@ fn revision_tracks_effective_projection_and_rewind() {
 }
 
 #[test]
+fn job_activation_closure_and_reorganization_restore_availability() {
+    let mut store = Store::open_memory().unwrap();
+    let baseline = "0".repeat(64);
+    let created = "1".repeat(64);
+    let activated = "2".repeat(64);
+    let closed = "3".repeat(64);
+    store.initialize(&baseline).unwrap();
+    let row = |phase| JobUpdate::Upsert {
+        id: "job".into(),
+        value: json!({"id":"job","phase":phase}),
+    };
+
+    store.apply_anchor(&created, &[row(0)]).unwrap();
+    assert!(store.current_jobs().unwrap().is_empty());
+    store.apply_anchor(&activated, &[row(1)]).unwrap();
+    assert_eq!(
+        store.current_jobs().unwrap(),
+        vec![json!({"id":"job","phase":1})]
+    );
+    store
+        .apply_anchor(&closed, &[JobUpdate::Remove { id: "job".into() }])
+        .unwrap();
+    assert!(store.current_jobs().unwrap().is_empty());
+
+    store.rewind(&[closed.clone()], &activated).unwrap();
+    assert_eq!(
+        store.current_jobs().unwrap(),
+        vec![json!({"id":"job","phase":1})]
+    );
+    store.rewind(&[activated], &created).unwrap();
+    assert!(store.current_jobs().unwrap().is_empty());
+    assert_eq!(
+        store.tracked_jobs().unwrap(),
+        vec![json!({"id":"job","phase":0})]
+    );
+}
+
+#[test]
 fn outpoint_lookup_only_returns_matching_heads_at_scale() {
     use oracle_job_indexer::engine::HeadIndex;
     for count in [300, 1000] {
