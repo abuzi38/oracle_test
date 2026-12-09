@@ -71,6 +71,8 @@ fn exercise(job_count: usize) {
                     generation
                 },
                 row.phase,
+                row.first_seen_ms,
+                false,
                 Instant::now()
             ));
         }
@@ -108,6 +110,8 @@ fn exercise(job_count: usize) {
                     generation: 8
                 },
                 row.phase,
+                row.first_seen_ms,
+                false,
                 Instant::now()
             ));
             assert!(registry.len() <= 16);

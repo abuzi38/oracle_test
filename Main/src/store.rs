@@ -624,6 +624,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// Scheduling hint only; the live job and stake remain authoritative.
+    pub fn has_confirmed_receipt(&self, job_id: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND operation='receipt' AND status='confirmed')",
+                [job_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     /// Stable keyset page for bounded orphan auditing.
     pub fn confirmed_page(
         &self,
@@ -915,6 +926,35 @@ fn valid_hash(value: &str) -> bool {
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn confirmed_receipt_hint_follows_journal_confirmation_and_reorg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (intent, head) = conflict_intent();
+
+        assert!(!store.has_confirmed_receipt("job").unwrap());
+        assert!(store.reserve_intent(&intent, &[head]).unwrap());
+        assert!(!store.has_confirmed_receipt("job").unwrap());
+        store.mark_send_started(&intent.txid).unwrap();
+        assert!(!store.has_confirmed_receipt("job").unwrap());
+        store
+            .confirm(
+                &intent.txid,
+                &AcceptedProof {
+                    accepting_block: "ee".repeat(32),
+                    acceptance_daa_score: 300,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        assert!(store.has_confirmed_receipt("job").unwrap());
+        assert!(!store.has_confirmed_receipt("another-job").unwrap());
+        store
+            .rollback_confirmation(&intent.txid, &"ee".repeat(32))
+            .unwrap();
+        assert!(!store.has_confirmed_receipt("job").unwrap());
+    }
 
     fn conflict_intent() -> (PreparedIntent, String) {
         let head = format!("{}:0", "aa".repeat(32));

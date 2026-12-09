@@ -55,14 +55,41 @@ pub struct DueJob {
     pub phase: u8,
     pub head: String,
     pub query_at: u64,
+    /// First accepted observation in milliseconds; zero for legacy or malformed rows.
+    pub first_seen_ms: u64,
 }
 
 #[derive(Debug)]
 pub struct DuePage {
     pub version: ProjectionVersion,
     pub rows: Vec<DueJob>,
-    /// Pass this key to the next page; a final empty page may follow a full page.
+    /// Opaque `(first_seen_ms, id)` key for the next page.
     pub next: Option<String>,
+}
+
+fn parse_due_cursor(cursor: Option<&str>) -> Result<(u64, &str)> {
+    let Some(cursor) = cursor else {
+        return Ok((0, ""));
+    };
+    let (time, id) = cursor
+        .split_once(':')
+        .context("invalid Indexer due cursor")?;
+    ensure!(
+        time.len() == 20 && time.bytes().all(|byte| byte.is_ascii_digit()) && hex32(id),
+        "invalid Indexer due cursor"
+    );
+    let time = time
+        .parse::<u64>()
+        .context("invalid Indexer due cursor time")?;
+    ensure!(
+        time <= i64::MAX as u64,
+        "Indexer due cursor time exceeds SQLite range"
+    );
+    Ok((time, id))
+}
+
+pub(crate) fn due_cursor(row: &DueJob) -> String {
+    format!("{:020}:{}", row.first_seen_ms, row.id)
 }
 
 fn projection_version(db: &Connection) -> Result<ProjectionVersion> {
@@ -137,7 +164,7 @@ impl IndexerReader {
         Ok(ids)
     }
 
-    /// Reads one bounded page under one SQLite snapshot, with no network calls.
+    /// Reads one bounded page under one SQLite snapshot, ordered by first acceptance.
     pub fn due_page(
         &mut self,
         now: u64,
@@ -146,6 +173,7 @@ impl IndexerReader {
         expected: Option<&ProjectionVersion>,
     ) -> Result<DuePage> {
         ensure!((1..=1000).contains(&limit), "invalid Indexer page size");
+        let (after_time, after_id) = parse_due_cursor(after)?;
         let tx = self.db.transaction()?;
         let version = projection_version(&tx)?;
         if let Some(expected) = expected {
@@ -154,9 +182,9 @@ impl IndexerReader {
             }
         }
         let rows = {
-            let mut query = tx.prepare("SELECT id, phase, json_extract(value, '$.current_outpoint.transactionId'), json_extract(value, '$.current_outpoint.index'), json_extract(value, '$.manifest.query_at') FROM jobs WHERE id > ?1 AND json_type(value, '$.manifest.query_at')='integer' AND json_extract(value, '$.manifest.query_at') <= ?2 ORDER BY id LIMIT ?3")?;
+            let mut query = tx.prepare("WITH due AS (SELECT id, phase, json_extract(value, '$.current_outpoint.transactionId') AS transaction_id, json_extract(value, '$.current_outpoint.index') AS output_index, json_extract(value, '$.manifest.query_at') AS query_at, CASE WHEN json_type(value, '$.first_seen.accepted_at_ms')='integer' AND typeof(json_extract(value, '$.first_seen.accepted_at_ms'))='integer' AND json_extract(value, '$.first_seen.accepted_at_ms') >= 0 THEN json_extract(value, '$.first_seen.accepted_at_ms') ELSE 0 END AS first_seen_ms FROM jobs WHERE json_type(value, '$.manifest.query_at')='integer' AND json_extract(value, '$.manifest.query_at') <= ?2) SELECT id, phase, transaction_id, output_index, query_at, first_seen_ms FROM due WHERE first_seen_ms > ?3 OR (first_seen_ms = ?3 AND id > ?1) ORDER BY first_seen_ms, id LIMIT ?4")?;
             let mapped = query.query_map(
-                rusqlite::params![after.unwrap_or(""), now, limit as i64],
+                rusqlite::params![after_id, now, after_time, limit as i64],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -164,12 +192,13 @@ impl IndexerReader {
                         row.get::<_, String>(2)?,
                         row.get::<_, u32>(3)?,
                         row.get::<_, u64>(4)?,
+                        row.get::<_, u64>(5)?,
                     ))
                 },
             )?;
             let mut rows = Vec::new();
             for row in mapped {
-                let (id, phase, transaction, index, query_at) = row?;
+                let (id, phase, transaction, index, query_at, first_seen_ms) = row?;
                 ensure!(
                     hex32(&id) && hex32(&transaction) && matches!(phase, 0 | 1),
                     "invalid Indexer due projection"
@@ -179,12 +208,13 @@ impl IndexerReader {
                     phase: phase as u8,
                     head: format!("{transaction}:{index}"),
                     query_at,
+                    first_seen_ms,
                 });
             }
             rows
         };
         let next = if rows.len() == limit {
-            rows.last().map(|row| row.id.clone())
+            rows.last().map(due_cursor)
         } else {
             None
         };
@@ -356,6 +386,90 @@ fn hex32(value: &str) -> bool {
 #[cfg(test)]
 mod due_tests {
     use super::*;
+
+    #[test]
+    fn due_page_orders_by_first_seen_and_uses_legacy_fallback() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE jobs (id TEXT PRIMARY KEY, phase INTEGER, value TEXT);").unwrap();
+        db.execute("INSERT INTO meta VALUES ('cursor', ?1)", ["aa".repeat(32)])
+            .unwrap();
+        db.execute("INSERT INTO meta VALUES ('jobs_revision', '1')", [])
+            .unwrap();
+        for (number, first_seen) in [(1, Some(300)), (2, Some(100)), (3, None)] {
+            let id = format!("{number:064x}");
+            let mut body = serde_json::json!({
+                "manifest": {"query_at": 1},
+                "current_outpoint": {"transactionId": "bb".repeat(32), "index": number}
+            });
+            if let Some(first_seen) = first_seen {
+                body["first_seen"] = serde_json::json!({"accepted_at_ms": first_seen});
+            }
+            db.execute(
+                "INSERT INTO jobs VALUES (?1, 1, ?2)",
+                rusqlite::params![id, body.to_string()],
+            )
+            .unwrap();
+        }
+        let mut reader = IndexerReader { db };
+        let first = reader.due_page(1, None, 2, None).unwrap();
+        assert_eq!(first.rows.len(), 2);
+        assert_eq!(first.rows[0].id, format!("{:064x}", 3));
+        assert_eq!(first.rows[0].first_seen_ms, 0);
+        assert_eq!(first.rows[1].id, format!("{:064x}", 2));
+        assert_eq!(first.rows[1].first_seen_ms, 100);
+        let second = reader
+            .due_page(1, first.next.as_deref(), 2, Some(&first.version))
+            .unwrap();
+        assert_eq!(second.rows.len(), 1);
+        assert_eq!(second.rows[0].id, format!("{:064x}", 1));
+        assert_eq!(second.rows[0].first_seen_ms, 300);
+    }
+
+    #[test]
+    fn due_pages_visit_300_jobs_in_first_seen_order_with_reverse_ids() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE jobs (id TEXT PRIMARY KEY, phase INTEGER, value TEXT);").unwrap();
+        db.execute("INSERT INTO meta VALUES ('cursor', ?1)", ["aa".repeat(32)])
+            .unwrap();
+        db.execute("INSERT INTO meta VALUES ('jobs_revision', '1')", [])
+            .unwrap();
+        for number in 0..300u64 {
+            let id = format!("{number:064x}");
+            let body = serde_json::json!({
+                "manifest": {"query_at": 1},
+                "current_outpoint": {"transactionId": "bb".repeat(32), "index": number},
+                "first_seen": {"accepted_at_ms": 300 - number}
+            });
+            db.execute(
+                "INSERT INTO jobs VALUES (?1, 1, ?2)",
+                rusqlite::params![id, body.to_string()],
+            )
+            .unwrap();
+        }
+        let mut reader = IndexerReader { db };
+        let mut after = None;
+        let mut version = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = reader
+                .due_page(1, after.as_deref(), 17, version.as_ref())
+                .unwrap();
+            version.get_or_insert(page.version.clone());
+            ids.extend(page.rows.iter().map(|row| row.id.clone()));
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 300);
+        assert_eq!(
+            ids,
+            (0..300u64)
+                .rev()
+                .map(|n| format!("{n:064x}"))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn keyset_pages_are_bounded_and_reject_revision_changes() {

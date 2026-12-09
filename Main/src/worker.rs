@@ -3,7 +3,7 @@ use crate::{
     acceptance::verify_signer_acceptance,
     chain::{ChainPage, ChainVerifier, SelectedChainRace},
     config::Config,
-    indexer::{IndexerReader, ProjectionVersion},
+    indexer::{DueJob, IndexerReader, ProjectionVersion},
     preparation::{self, PreparedWork},
     reconcile_pool::{ReconcilePool, ReconcileRequest, ReconcileResult},
     recovery::ChainAcceptance,
@@ -199,6 +199,9 @@ impl Worker {
                     self.store.apply_reorg(&page.removed, &page.cursor)?;
                     if !page.removed.is_empty() {
                         self.confirmed_audit_safe.clear();
+                        self.registry.clear();
+                        self.scan_after = None;
+                        self.scan_version = None;
                         self.reorg_generation = self
                             .reorg_generation
                             .checked_add(1)
@@ -523,7 +526,7 @@ impl Worker {
     ) -> Result<()> {
         confirm_verified(&mut self.store, txid, operation, proof)?;
         self.own_accepted_conflict_last_warning.remove(txid);
-        stage(job, "journal_confirmed", Some(txid));
+        stage_action(job, "journal_confirmed", txid, operation);
         // A newly confirmed block needs its own orphan audit before compaction.
         self.confirmed_pass_done = false;
         self.confirmed_cursor = None;
@@ -563,7 +566,7 @@ impl Worker {
             match reply {
                 Ok((proof, generation)) if generation == self.reorg_generation => {
                     if let Some((job, operation, _)) = self.store.pending_identity(&txid)? {
-                        stage(&job, "signer_accepted", Some(&txid));
+                        stage_action(&job, "signer_accepted", &txid, &operation);
                         self.commit_acceptance(&txid, &job, &operation, proof)?;
                         progress = Progress::Reconciled(txid);
                     }
@@ -775,9 +778,9 @@ impl Worker {
                 }
                 continue;
             }
-            stage(&id, "prepared", Some(&work.txid));
+            stage_action(&id, "prepared", &work.txid, work.action_name());
             self.store.mark_send_started(&work.txid)?;
-            stage(&id, "send_started", Some(&work.txid));
+            stage_action(&id, "send_started", &work.txid, work.action_name());
             let request = work.signer_request();
             let txid = work.txid.clone();
             let socket = self.config.signer_socket.clone();
@@ -820,7 +823,7 @@ impl Worker {
         };
         let mut last_offered = self.scan_after.clone();
         for row in &page.rows {
-            last_offered = Some(row.id.clone());
+            last_offered = Some(crate::indexer::due_cursor(row));
             if pending_jobs.contains(&row.id) {
                 for detail in self.store.pending_detail(&row.id)? {
                     if detail.status != "send_started"
@@ -852,9 +855,6 @@ impl Worker {
                 }
                 continue;
             }
-            if !self.registry.has_capacity() {
-                break;
-            }
             if !head_available(&self.store, &pending_jobs, &row.id, &row.head)?
                 || self
                     .deferred
@@ -863,17 +863,20 @@ impl Worker {
             {
                 continue;
             }
-            let key = JobKey {
-                id: row.id.clone(),
-                head: row.head.clone(),
-                generation: self.reorg_generation,
-            };
-            if self.registry.offer(key, row.phase, Instant::now()) {
+            if offer_due_job(
+                &mut self.registry,
+                &self.store,
+                &self.config.node_key,
+                row,
+                self.reorg_generation,
+                Instant::now(),
+            )? {
                 stage(&row.id, "queued", None);
             }
         }
         self.scan_after = if page.rows.is_empty()
-            || (last_offered == page.rows.last().map(|row| row.id.clone()) && page.next.is_none())
+            || (last_offered == page.rows.last().map(crate::indexer::due_cursor)
+                && page.next.is_none())
         {
             None
         } else {
@@ -889,7 +892,12 @@ impl Worker {
         while dispatched < self.config.lanes.api + self.config.lanes.rpc
             && (self.collections.has_capacity() || self.preparations.has_capacity())
         {
-            let Some(key) = self.registry.dispatch(Instant::now()) else {
+            let key = if stake_busy || self.stake_preparing.is_some() {
+                self.registry.dispatch_without_stake(Instant::now())
+            } else {
+                self.registry.dispatch(Instant::now())
+            };
+            let Some(key) = key else {
                 break;
             };
             dispatched += 1;
@@ -940,9 +948,12 @@ impl Worker {
                 }
             };
             if let Some(frozen) = frozen {
-                if !self.preparations.has_capacity()
-                    || (record.phase == 1 && (stake_busy || self.stake_preparing.is_some()))
-                {
+                if record.phase == 1 && (stake_busy || self.stake_preparing.is_some()) {
+                    self.registry.set_stake_ready(&key, true);
+                    self.registry.requeue(&key);
+                    continue;
+                }
+                if !self.preparations.has_capacity() {
                     self.registry.finish(&key);
                     self.deferred
                         .insert(key.id.clone(), Instant::now() + Duration::from_millis(250));
@@ -1067,6 +1078,17 @@ fn stage(job_id: &str, stage: &str, txid: Option<&str>) {
     eprintln!(
         "{}",
         json!({"event":"oracle_job_stage", "job_id":job_id, "stage":stage, "timestamp_ms":timestamp_ms, "txid":txid})
+    );
+}
+
+fn stage_action(job_id: &str, stage: &str, txid: &str, action: &str) {
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    eprintln!(
+        "{}",
+        json!({"event":"oracle_job_stage", "job_id":job_id, "stage":stage, "timestamp_ms":timestamp_ms, "txid":txid, "action":action})
     );
 }
 
@@ -1214,6 +1236,32 @@ pub enum Action {
     Admit,
 }
 
+fn offer_due_job(
+    registry: &mut Registry,
+    store: &Store,
+    node_key: &str,
+    row: &DueJob,
+    generation: u64,
+    now: Instant,
+) -> Result<bool> {
+    let admission_hint = row.phase == 1 && store.has_confirmed_receipt(&row.id)?;
+    let key = JobKey {
+        id: row.id.clone(),
+        head: row.head.clone(),
+        generation,
+    };
+    let stake_ready = row.phase == 1 && store.frozen(&row.id, node_key)?.is_some();
+    let offered = registry.offer_with_stake_ready(
+        key.clone(),
+        row.phase,
+        row.first_seen_ms,
+        admission_hint,
+        stake_ready,
+        now,
+    );
+    Ok(offered)
+}
+
 fn head_available(
     store: &Store,
     pending_jobs: &BTreeSet<String>,
@@ -1290,6 +1338,121 @@ pub fn validate_admission_reward(
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    #[test]
+    fn confirmed_receipt_is_offered_for_admission_before_new_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let admitted_job = "bb".repeat(32);
+        let receipt_job = "aa".repeat(32);
+        let txid = "cc".repeat(32);
+        let intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id: admitted_job.clone(),
+            operation: "receipt".into(),
+            head_outpoint: format!("{}:0", "dd".repeat(32)),
+            pre_submit_anchor: "ee".repeat(32),
+            node_key: "ff".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        assert!(
+            store
+                .reserve_intent(&intent, &["receipt-input".into()])
+                .unwrap()
+        );
+        store.mark_send_started(&txid).unwrap();
+        store
+            .confirm(
+                &txid,
+                &AcceptedProof {
+                    accepting_block: "11".repeat(32),
+                    acceptance_daa_score: 100,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        let mut registry = Registry::new(4);
+        let now = Instant::now();
+        let make_row = |id: String, first_seen_ms: u64| crate::indexer::DueJob {
+            id,
+            phase: 1,
+            head: format!("{}:0", "22".repeat(32)),
+            query_at: 1,
+            first_seen_ms,
+        };
+        let new_receipt = make_row(receipt_job.clone(), 10);
+        let admission = make_row(admitted_job.clone(), 20);
+        assert!(
+            offer_due_job(
+                &mut registry,
+                &store,
+                &"ff".repeat(32),
+                &new_receipt,
+                1,
+                now
+            )
+            .unwrap()
+        );
+        assert!(
+            offer_due_job(&mut registry, &store, &"ff".repeat(32), &admission, 1, now).unwrap()
+        );
+        assert_eq!(registry.dispatch(now).unwrap().id, admitted_job);
+        assert_eq!(registry.dispatch(now).unwrap().id, receipt_job);
+    }
+
+    #[test]
+    fn stake_wait_keeps_frozen_admission_queued_but_allows_api_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let node_key = "ff".repeat(32);
+        let older = "bb".repeat(32);
+        let younger = "aa".repeat(32);
+        store
+            .freeze(
+                &older,
+                &node_key,
+                &json!({
+                    "manifest_hash":"cc".repeat(32), "query_at":1, "collected_at":1,
+                    "selected_source_index":0, "selected_value":"1"
+                }),
+            )
+            .unwrap();
+        let row = |id: String, first_seen_ms| DueJob {
+            id,
+            phase: 1,
+            head: format!("{}:0", "dd".repeat(32)),
+            query_at: 1,
+            first_seen_ms,
+        };
+        let mut registry = Registry::new(3);
+        let now = Instant::now();
+        assert!(
+            offer_due_job(
+                &mut registry,
+                &store,
+                &node_key,
+                &row(older.clone(), 10),
+                1,
+                now
+            )
+            .unwrap()
+        );
+        assert!(
+            offer_due_job(
+                &mut registry,
+                &store,
+                &node_key,
+                &row(younger.clone(), 20),
+                1,
+                now
+            )
+            .unwrap()
+        );
+        assert_eq!(registry.dispatch_without_stake(now).unwrap().id, younger);
+        assert_eq!(registry.dispatch_without_stake(now), None);
+        assert_eq!(registry.dispatch(now).unwrap().id, older);
+    }
 
     #[test]
     fn expected_projection_and_own_acceptance_races_are_not_errors() {
