@@ -25,6 +25,17 @@ impl std::fmt::Display for SelectedChainRace {
 
 impl std::error::Error for SelectedChainRace {}
 
+#[derive(Debug)]
+pub struct JobHeadNotLive;
+
+impl std::fmt::Display for JobHeadNotLive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("job head is no longer live")
+    }
+}
+
+impl std::error::Error for JobHeadNotLive {}
+
 #[derive(Debug, Clone)]
 pub struct ChainHealth {
     pub tip: String,
@@ -305,9 +316,7 @@ impl ChainVerifier {
             "Indexer manifest differs from covenant"
         );
         adapter.validate_job_origin(&record.cell, &record.origin)?;
-        let job = self
-            .live_cell(&record.cell)?
-            .context("job head is no longer live")?;
+        let job = self.live_cell(&record.cell)?.ok_or(JobHeadNotLive)?;
         if record.phase == 0 {
             let pledge = self
                 .live_cell(&record.pledge)?

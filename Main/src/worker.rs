@@ -78,6 +78,8 @@ pub struct Worker {
     pending_inflight: BTreeSet<String>,
     conflict_inflight: BTreeSet<String>,
     conflict_deferred: BTreeMap<String, Instant>,
+    own_accepted_conflict_last_warning: BTreeMap<String, Instant>,
+    next_own_conflict_cleanup_at: Instant,
     confirmed_inflight: BTreeSet<String>,
     confirmed_retry: BTreeSet<String>,
     confirmed_retry_overflow: bool,
@@ -147,6 +149,8 @@ impl Worker {
             pending_inflight: BTreeSet::new(),
             conflict_inflight: BTreeSet::new(),
             conflict_deferred: BTreeMap::new(),
+            own_accepted_conflict_last_warning: BTreeMap::new(),
+            next_own_conflict_cleanup_at: Instant::now() + Duration::from_secs(60),
             confirmed_inflight: BTreeSet::new(),
             confirmed_retry: BTreeSet::new(),
             confirmed_retry_overflow: false,
@@ -177,6 +181,13 @@ impl Worker {
 
     /// Resolve stored IDs first. A sent intent with no acceptance remains reserved.
     pub fn reconcile_pending(&mut self) -> Result<Progress> {
+        if Instant::now() >= self.next_own_conflict_cleanup_at {
+            retain_pending_conflict_warnings(
+                &self.store,
+                &mut self.own_accepted_conflict_last_warning,
+            )?;
+            self.next_own_conflict_cleanup_at = Instant::now() + Duration::from_secs(60);
+        }
         let durable_cursor = if let Some(cursor) = self.store.reorg_cursor()? {
             let mut cursor = cursor;
             let mut caught_up = false;
@@ -251,6 +262,7 @@ impl Worker {
                         continue;
                     }
                     let Some((job, _, anchor)) = self.store.pending_identity(&txid)? else {
+                        self.own_accepted_conflict_last_warning.remove(&txid);
                         continue;
                     };
                     let current = self.store.conflict_scan_cursor(&txid)?;
@@ -264,16 +276,19 @@ impl Worker {
                             && entry.head_outpoint == head
                     });
                     if !valid {
+                        self.own_accepted_conflict_last_warning.remove(&txid);
                         continue;
                     }
                     match scan {
                         Ok(page) if page.conflict.is_some() => {
+                            self.own_accepted_conflict_last_warning.remove(&txid);
                             let proof = page.conflict.expect("checked above");
                             self.store.mark_selected_conflict(&txid, &proof)?;
                             stage(&job, "foreign_head_spend_selected", Some(&txid));
                             self.conflict_deferred.remove(&txid);
                         }
                         Ok(page) if page.cursor != cursor => {
+                            self.own_accepted_conflict_last_warning.remove(&txid);
                             self.store.advance_conflict_scan(
                                 &txid,
                                 current.as_deref(),
@@ -282,14 +297,29 @@ impl Worker {
                             self.conflict_deferred.remove(&txid);
                         }
                         Ok(_) => {
+                            self.own_accepted_conflict_last_warning.remove(&txid);
                             self.conflict_deferred
                                 .insert(txid, Instant::now() + Duration::from_secs(5));
                         }
                         Err(error) => {
-                            eprintln!(
-                                "{}",
-                                json!({"event":"oracle_main_conflict_scan_error","txid":txid,"error":error.to_string()})
-                            );
+                            if is_expected_conflict_scan_race(&error) {
+                                if own_accepted_conflict_warning_due(
+                                    &mut self.own_accepted_conflict_last_warning,
+                                    &txid,
+                                    Instant::now(),
+                                ) {
+                                    eprintln!(
+                                        "{}",
+                                        json!({"event":"oracle_main_conflict_scan_stalled","txid":txid})
+                                    );
+                                }
+                            } else {
+                                self.own_accepted_conflict_last_warning.remove(&txid);
+                                eprintln!(
+                                    "{}",
+                                    json!({"event":"oracle_main_conflict_scan_error","txid":txid,"error":error.to_string()})
+                                );
+                            }
                             self.conflict_deferred
                                 .insert(txid, Instant::now() + Duration::from_secs(5));
                         }
@@ -492,6 +522,7 @@ impl Worker {
         proof: ChainAcceptance,
     ) -> Result<()> {
         confirm_verified(&mut self.store, txid, operation, proof)?;
+        self.own_accepted_conflict_last_warning.remove(txid);
         stage(job, "journal_confirmed", Some(txid));
         // A newly confirmed block needs its own orphan audit before compaction.
         self.confirmed_pass_done = false;
@@ -538,6 +569,12 @@ impl Worker {
                     }
                 }
                 Ok(_) => {}
+                Err(error) if error.is::<crate::acceptance::SignerAcceptanceRace>() => {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"oracle_main_signer_proof_race","txid":txid})
+                    );
+                }
                 Err(error) => eprintln!(
                     "{}",
                     json!({"event":"oracle_main_signer_error","txid":txid,"error":error.to_string()})
@@ -639,7 +676,17 @@ impl Worker {
             let Some(work) = (match result.work {
                 Ok(work) => work,
                 Err(error) => {
-                    report_job_error(&id, &error);
+                    if error.is::<crate::chain::JobHeadNotLive>() {
+                        match self.indexer.version().and_then(|latest| {
+                            self.indexer.read_job(&id, &result.key.head, &latest)
+                        }) {
+                            Ok(current) if is_stale_preparation(&error, current.is_some()) => {}
+                            Ok(_) => report_job_error(&id, &error),
+                            Err(read_error) => report_job_error(&id, &read_error),
+                        }
+                    } else {
+                        report_job_error(&id, &error);
+                    }
                     self.deferred
                         .insert(id, Instant::now() + Duration::from_secs(1));
                     continue;
@@ -762,10 +809,12 @@ impl Worker {
         {
             Ok(page) => page,
             Err(error) => {
-                eprintln!(
-                    "{}",
-                    json!({"event":"oracle_main_due_page_error","error":error.to_string()})
-                );
+                if !is_expected_due_page_race(&error) {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"oracle_main_due_page_error","error":error.to_string()})
+                    );
+                }
                 return Ok(progress);
             }
         };
@@ -1028,6 +1077,57 @@ fn report_job_error(job_id: &str, error: &dyn std::fmt::Display) {
     );
 }
 
+fn is_expected_due_page_race(error: &anyhow::Error) -> bool {
+    error.is::<crate::indexer::IndexerProjectionChanged>()
+}
+
+fn is_expected_conflict_scan_race(error: &anyhow::Error) -> bool {
+    error.is::<crate::recovery::OwnTransactionAccepted>()
+}
+
+fn is_stale_preparation(error: &anyhow::Error, indexer_head_still_current: bool) -> bool {
+    error.is::<crate::chain::JobHeadNotLive>() && !indexer_head_still_current
+}
+
+fn own_accepted_conflict_warning_due(
+    last_warning: &mut BTreeMap<String, Instant>,
+    txid: &str,
+    now: Instant,
+) -> bool {
+    match last_warning.get_mut(txid) {
+        Some(last) if now.duration_since(*last) >= Duration::from_secs(60) => {
+            *last = now;
+            true
+        }
+        Some(_) => false,
+        None => {
+            if last_warning.len() >= 1024 {
+                if let Some(oldest) = last_warning
+                    .iter()
+                    .min_by_key(|(_, last)| *last)
+                    .map(|(id, _)| id.clone())
+                {
+                    last_warning.remove(&oldest);
+                }
+            }
+            last_warning.insert(txid.to_owned(), now);
+            false
+        }
+    }
+}
+
+fn retain_pending_conflict_warnings(
+    store: &Store,
+    last_warning: &mut BTreeMap<String, Instant>,
+) -> Result<()> {
+    for txid in last_warning.keys().cloned().collect::<Vec<_>>() {
+        if store.pending_identity(&txid)?.is_none() {
+            last_warning.remove(&txid);
+        }
+    }
+    Ok(())
+}
+
 fn accepted_signer_reply(
     reply: SignerResponse,
     txid: &str,
@@ -1190,6 +1290,90 @@ pub fn validate_admission_reward(
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    #[test]
+    fn expected_projection_and_own_acceptance_races_are_not_errors() {
+        assert!(is_expected_due_page_race(&anyhow::Error::new(
+            crate::indexer::IndexerProjectionChanged
+        )));
+        assert!(!is_expected_due_page_race(&anyhow::anyhow!(
+            "Indexer jobs changed during pagination"
+        )));
+        assert!(is_expected_conflict_scan_race(&anyhow::Error::new(
+            crate::recovery::OwnTransactionAccepted
+        )));
+        assert!(!is_expected_conflict_scan_race(&anyhow::anyhow!(
+            "own transaction is accepted; conflict proof unavailable"
+        )));
+    }
+
+    #[test]
+    fn stale_head_is_discarded_only_after_indexer_head_changed() {
+        let stale = anyhow::Error::new(crate::chain::JobHeadNotLive);
+        assert!(is_stale_preparation(&stale, false));
+        assert!(!is_stale_preparation(&stale, true));
+        assert!(!is_stale_preparation(&anyhow::anyhow!("RPC failed"), false));
+    }
+
+    #[test]
+    fn own_accepted_conflict_only_warns_after_sustained_unresolved_status() {
+        let mut last = BTreeMap::new();
+        let now = Instant::now();
+        assert!(!own_accepted_conflict_warning_due(&mut last, "tx", now));
+        assert!(!own_accepted_conflict_warning_due(
+            &mut last,
+            "tx",
+            now + Duration::from_secs(59)
+        ));
+        assert!(own_accepted_conflict_warning_due(
+            &mut last,
+            "tx",
+            now + Duration::from_secs(60)
+        ));
+        assert!(!own_accepted_conflict_warning_due(
+            &mut last,
+            "tx",
+            now + Duration::from_secs(61)
+        ));
+        for i in 0..1024 {
+            own_accepted_conflict_warning_due(&mut last, &format!("tx{i}"), now);
+        }
+        assert!(last.len() <= 1024);
+    }
+
+    #[test]
+    fn own_accepted_conflict_warning_tracking_drops_resolved_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let txid = "11".repeat(32);
+        let intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id: "job".into(),
+            operation: "receipt".into(),
+            head_outpoint: "head".into(),
+            pre_submit_anchor: "aa".repeat(32),
+            node_key: "bb".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        store.reserve_intent(&intent, &["input".into()]).unwrap();
+        store.mark_send_started(&txid).unwrap();
+        let mut tracked = BTreeMap::from([(txid.clone(), Instant::now())]);
+        retain_pending_conflict_warnings(&store, &mut tracked).unwrap();
+        assert!(tracked.contains_key(&txid));
+        store
+            .confirm(
+                &txid,
+                &AcceptedProof {
+                    accepting_block: "cc".repeat(32),
+                    acceptance_daa_score: 10,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        retain_pending_conflict_warnings(&store, &mut tracked).unwrap();
+        assert!(tracked.is_empty());
+    }
 
     struct ContinuallyMovingTipRpc {
         reads: std::sync::atomic::AtomicUsize,

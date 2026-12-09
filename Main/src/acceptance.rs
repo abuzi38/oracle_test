@@ -8,6 +8,19 @@ use oracle_node::chain::rpc::Rpc;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+/// A block accepted by the Signer was demonstrably removed from the selected
+/// chain while Main checked its proof. The durable intent stays unresolved.
+#[derive(Debug)]
+pub struct SignerAcceptanceRace;
+
+impl std::fmt::Display for SignerAcceptanceRace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("accepting block left selected chain")
+    }
+}
+
+impl std::error::Error for SignerAcceptanceRace {}
+
 /// Errors leave the durable intent unresolved and must never trigger resubmission.
 pub fn verify_signer_acceptance(
     rpc: &dyn Rpc,
@@ -23,10 +36,9 @@ pub fn verify_signer_acceptance(
         hash(&signer_proof.accepting_block),
         "invalid accepting block hash"
     );
-    ensure!(
-        !accepting_block_orphaned(rpc, &signer_proof.accepting_block)?,
-        "accepting block left selected chain"
-    );
+    if accepting_block_orphaned(rpc, &signer_proof.accepting_block)? {
+        anyhow::bail!(SignerAcceptanceRace);
+    }
     let block = rpc.call(
         "getBlock",
         &json!({"hash":signer_proof.accepting_block,"includeTransactions":false}),
@@ -75,10 +87,14 @@ pub fn verify_signer_acceptance(
             "invalid removed block"
         );
     }
-    ensure!(
-        added.first().and_then(|v| v.as_str()) == Some(signer_proof.accepting_block.as_str()),
-        "accepting block is not on selected chain after its parent"
-    );
+    if added.first().and_then(|v| v.as_str()) != Some(signer_proof.accepting_block.as_str()) {
+        // The branch can change between the orphan check and the acceptance
+        // RPC. Classify it as a race only after the new branch proves removal.
+        if accepting_block_orphaned(rpc, &signer_proof.accepting_block)? {
+            anyhow::bail!(SignerAcceptanceRace);
+        }
+        anyhow::bail!("accepting block is not on selected chain after its parent");
+    }
     let mut seen_blocks = BTreeSet::new();
     let mut seen_txids = BTreeSet::new();
     let mut exact = false;
@@ -114,10 +130,9 @@ pub fn verify_signer_acceptance(
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
         .context("accepted block DAA missing")?;
     ensure!(daa > 0, "accepted block DAA missing");
-    ensure!(
-        !accepting_block_orphaned(rpc, &signer_proof.accepting_block)?,
-        "accepting block left selected chain"
-    );
+    if accepting_block_orphaned(rpc, &signer_proof.accepting_block)? {
+        anyhow::bail!(SignerAcceptanceRace);
+    }
     Ok(ChainAcceptance {
         accepting_block: signer_proof.accepting_block.clone(),
         acceptance_daa_score: daa,
@@ -202,7 +217,39 @@ mod tests {
                 }
             }
         }
-        assert!(verify_signer_acceptance(&WrongBlock, &"aa".repeat(32), &proof()).is_err());
+        let error = verify_signer_acceptance(&WrongBlock, &"aa".repeat(32), &proof()).unwrap_err();
+        assert!(!error.is::<SignerAcceptanceRace>(), "{error}");
+    }
+
+    #[test]
+    fn branch_change_between_proof_calls_is_a_transient_race_when_orphaned() {
+        struct BranchChanged(AtomicUsize);
+        impl Rpc for BranchChanged {
+            fn call(&self, method: &str, request: &Value) -> Result<Value> {
+                match method {
+                    "getBlock" => Ok(
+                        json!({"block":{"header":{"daaScore":"42"},"verboseData":{"selectedParentHash":"dd".repeat(32)}}}),
+                    ),
+                    "getVirtualChainFromBlock"
+                        if request["includeAcceptedTransactionIds"] == true =>
+                    {
+                        Ok(
+                            json!({"removedChainBlockHashes":[],"addedChainBlockHashes":["ee".repeat(32)],"acceptedTransactionIds":[{"acceptingBlockHash":"ee".repeat(32),"acceptedTransactionIds":[]}]}),
+                        )
+                    }
+                    "getVirtualChainFromBlock" => {
+                        let call = self.0.fetch_add(1, Ordering::SeqCst);
+                        Ok(
+                            json!({"removedChainBlockHashes":if call == 0 { vec![] } else { vec!["bb".repeat(32)] },"addedChainBlockHashes":[]}),
+                        )
+                    }
+                    _ => anyhow::bail!("unexpected RPC"),
+                }
+            }
+        }
+        let rpc = BranchChanged(AtomicUsize::new(0));
+        let error = verify_signer_acceptance(&rpc, &"aa".repeat(32), &proof()).unwrap_err();
+        assert!(error.is::<SignerAcceptanceRace>(), "{error}");
     }
 
     #[test]
@@ -215,5 +262,29 @@ mod tests {
             };
             assert!(verify_signer_acceptance(&rpc, &"aa".repeat(32), &proof()).is_err());
         }
+    }
+
+    #[test]
+    fn observed_orphaning_is_a_transient_proof_race() {
+        for orphan_at in [0, 1] {
+            let rpc = RpcFixture {
+                orphan_at,
+                calls: AtomicUsize::new(0),
+                timeout: false,
+            };
+            let error = verify_signer_acceptance(&rpc, &"aa".repeat(32), &proof()).unwrap_err();
+            assert!(error.is::<SignerAcceptanceRace>(), "{error}");
+        }
+    }
+
+    #[test]
+    fn rpc_failure_is_not_a_proof_race() {
+        let rpc = RpcFixture {
+            orphan_at: usize::MAX,
+            calls: AtomicUsize::new(0),
+            timeout: true,
+        };
+        let error = verify_signer_acceptance(&rpc, &"aa".repeat(32), &proof()).unwrap_err();
+        assert!(!error.is::<SignerAcceptanceRace>(), "{error}");
     }
 }

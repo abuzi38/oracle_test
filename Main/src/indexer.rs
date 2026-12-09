@@ -6,6 +6,17 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
+#[derive(Debug)]
+pub struct IndexerProjectionChanged;
+
+impl std::fmt::Display for IndexerProjectionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Indexer jobs changed during pagination")
+    }
+}
+
+impl std::error::Error for IndexerProjectionChanged {}
+
 const MAX_JOBS: usize = 100_000;
 const DUE_SQL: &str = "SELECT id,phase,value FROM jobs WHERE json_extract(value, '$.manifest.query_at') <= ?1 ORDER BY id";
 const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
@@ -138,10 +149,9 @@ impl IndexerReader {
         let tx = self.db.transaction()?;
         let version = projection_version(&tx)?;
         if let Some(expected) = expected {
-            ensure!(
-                expected.same_jobs(&version),
-                "Indexer jobs changed during pagination"
-            );
+            if !expected.same_jobs(&version) {
+                return Err(IndexerProjectionChanged.into());
+            }
         }
         let rows = {
             let mut query = tx.prepare("SELECT id, phase, json_extract(value, '$.current_outpoint.transactionId'), json_extract(value, '$.current_outpoint.index'), json_extract(value, '$.manifest.query_at') FROM jobs WHERE id > ?1 AND json_type(value, '$.manifest.query_at')='integer' AND json_extract(value, '$.manifest.query_at') <= ?2 ORDER BY id LIMIT ?3")?;
@@ -383,7 +393,10 @@ mod due_tests {
             .db
             .execute("UPDATE meta SET value='2' WHERE key='jobs_revision'", [])
             .unwrap();
-        assert!(reader.due_page(1, None, 17, Some(&first.version)).is_err());
+        let changed = reader
+            .due_page(1, None, 17, Some(&first.version))
+            .unwrap_err();
+        assert!(changed.is::<IndexerProjectionChanged>());
     }
 
     #[test]

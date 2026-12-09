@@ -10,6 +10,18 @@ const MAX_BATCHES: usize = 4096;
 const MAX_EMPTY_PAGES: usize = 2;
 const MAX_SCAN_TIME: Duration = Duration::from_secs(300);
 const MAX_CONFLICT_PAGE_BLOCKS: usize = 32;
+
+#[derive(Debug)]
+pub struct OwnTransactionAccepted;
+
+impl std::fmt::Display for OwnTransactionAccepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("own transaction is accepted; conflict proof unavailable")
+    }
+}
+
+impl std::error::Error for OwnTransactionAccepted {}
+
 /// A provisional selected-chain proof. Its marker must be revoked on reorg.
 pub const CONFLICT_CONFIRMATIONS: u64 = 10;
 
@@ -159,10 +171,9 @@ fn parse_conflict_page(
                 hash32(txid) && accepted_ids.insert(txid.to_owned()),
                 "invalid or duplicate selected transaction ID"
             );
-            ensure!(
-                !txid.eq_ignore_ascii_case(own_txid),
-                "own transaction is accepted; conflict proof unavailable"
-            );
+            if txid.eq_ignore_ascii_case(own_txid) {
+                return Err(OwnTransactionAccepted.into());
+            }
             for input in tx["inputs"]
                 .as_array()
                 .context("selected transaction inputs missing")?
@@ -1218,9 +1229,9 @@ mod tests {
     fn selected_conflict_never_treats_own_tx_or_orphan_as_other_spend() {
         let own = conflict_page(&"22".repeat(32), vec![]);
         let score = 1001 + CONFLICT_CONFIRMATIONS;
-        for (page, orphaned) in [
-            (own, false),
-            (conflict_page(&"33".repeat(32), vec![]), true),
+        for (page, orphaned, own_spend) in [
+            (own, false, true),
+            (conflict_page(&"33".repeat(32), vec![]), true, false),
         ] {
             let rpc = ConflictPageRpc {
                 pages: vec![page.clone(), page],
@@ -1228,15 +1239,14 @@ mod tests {
                 checked_blue_score: score,
                 orphaned,
             };
-            assert!(
-                scan_selected_head_conflict(
-                    &rpc,
-                    &"aa".repeat(32),
-                    &"22".repeat(32),
-                    &format!("{}:0", "11".repeat(32)),
-                )
-                .is_err()
-            );
+            let error = scan_selected_head_conflict(
+                &rpc,
+                &"aa".repeat(32),
+                &"22".repeat(32),
+                &format!("{}:0", "11".repeat(32)),
+            )
+            .unwrap_err();
+            assert_eq!(error.is::<OwnTransactionAccepted>(), own_spend);
         }
     }
 }
