@@ -11,7 +11,7 @@ use crate::{
     scheduler::{JobKey, Lane, Registry},
     signer_ipc::{SignerClient, SignerResponse},
     sources,
-    store::{AcceptedProof, PreparedIntent, Store},
+    store::{AcceptedProof, PendingIntent, PreparedIntent, Store},
 };
 use anyhow::Context;
 use anyhow::{Result, ensure};
@@ -40,6 +40,11 @@ pub enum Progress {
     Unresolved(String),
 }
 
+enum SubmissionOutcome {
+    Accepted(ChainAcceptance, u64),
+    NotSubmitted(String),
+}
+
 struct CollectionResult {
     key: JobKey,
     manifest: Value,
@@ -62,8 +67,8 @@ pub struct Worker {
     http: HttpWorker,
     collections: Lane<CollectionResult>,
     preparations: Lane<PreparationResult>,
-    submissions: Lane<Result<(ChainAcceptance, u64)>>,
-    completed_submissions: VecDeque<(String, Result<(ChainAcceptance, u64)>)>,
+    submissions: Lane<Result<SubmissionOutcome>>,
+    completed_submissions: VecDeque<(String, Result<SubmissionOutcome>)>,
     completed_collections: VecDeque<(String, CollectionResult)>,
     completed_preparations: VecDeque<(String, PreparationResult)>,
     registry: Registry,
@@ -78,6 +83,7 @@ pub struct Worker {
     pending_inflight: BTreeSet<String>,
     conflict_inflight: BTreeSet<String>,
     conflict_deferred: BTreeMap<String, Instant>,
+    next_conflict_offer_at: Instant,
     own_accepted_conflict_last_warning: BTreeMap<String, Instant>,
     next_own_conflict_cleanup_at: Instant,
     confirmed_inflight: BTreeSet<String>,
@@ -149,6 +155,7 @@ impl Worker {
             pending_inflight: BTreeSet::new(),
             conflict_inflight: BTreeSet::new(),
             conflict_deferred: BTreeMap::new(),
+            next_conflict_offer_at: Instant::now(),
             own_accepted_conflict_last_warning: BTreeMap::new(),
             next_own_conflict_cleanup_at: Instant::now() + Duration::from_secs(60),
             confirmed_inflight: BTreeSet::new(),
@@ -256,6 +263,7 @@ impl Worker {
                 ReconcileResult::Conflict {
                     txid,
                     head,
+                    inputs,
                     cursor,
                     generation,
                     scan,
@@ -277,7 +285,7 @@ impl Worker {
                             && entry.status == "send_started"
                             && !entry.selected_conflict_observed
                             && entry.head_outpoint == head
-                    });
+                    }) && self.store.reserved_inputs_for_intent(&txid)? == inputs;
                     if !valid {
                         self.own_accepted_conflict_last_warning.remove(&txid);
                         continue;
@@ -287,7 +295,7 @@ impl Worker {
                             self.own_accepted_conflict_last_warning.remove(&txid);
                             let proof = page.conflict.expect("checked above");
                             self.store.mark_selected_conflict(&txid, &proof)?;
-                            stage(&job, "foreign_head_spend_selected", Some(&txid));
+                            stage(&job, "foreign_input_spend_selected", Some(&txid));
                             self.conflict_deferred.remove(&txid);
                         }
                         Ok(page) if page.cursor != cursor => {
@@ -454,13 +462,14 @@ impl Worker {
                     self.pending_cursor = None;
                 }
                 for entry in page {
-                    let txid = entry.intent.txid;
+                    let conflict_inputs = conflict_scan_inputs_for_pending(&self.store, &entry)?;
+                    let txid = entry.intent.txid.clone();
                     if entry.status == "prepared" {
                         self.store.cancel_prepared(&txid)?;
                     } else if !self.pending_inflight.contains(&txid) {
                         let request = ReconcileRequest::Pending {
                             txid: txid.clone(),
-                            anchor: entry.intent.pre_submit_anchor,
+                            anchor: entry.intent.pre_submit_anchor.clone(),
                             cursor: durable_cursor.clone(),
                             generation: self.reorg_generation,
                         };
@@ -468,6 +477,34 @@ impl Worker {
                             break;
                         }
                         self.pending_inflight.insert(txid.clone());
+                    }
+                    if let Some(inputs) = conflict_inputs {
+                        if !self.conflict_inflight.contains(&txid)
+                            && !self
+                                .conflict_deferred
+                                .get(&txid)
+                                .is_some_and(|until| *until > Instant::now())
+                        {
+                            let cursor = self
+                                .store
+                                .conflict_scan_cursor(&txid)?
+                                .unwrap_or_else(|| entry.intent.pre_submit_anchor.clone());
+                            if submit_paced_conflict_scan(
+                                &mut self.next_conflict_offer_at,
+                                Instant::now(),
+                                || {
+                                    self.proofs.submit(ReconcileRequest::Conflict {
+                                        txid: txid.clone(),
+                                        head: entry.intent.head_outpoint,
+                                        inputs,
+                                        cursor,
+                                        generation: self.reorg_generation,
+                                    })
+                                },
+                            ) {
+                                self.conflict_inflight.insert(txid.clone());
+                            }
+                        }
                     }
                     self.pending_cursor = Some(txid);
                 }
@@ -564,10 +601,22 @@ impl Worker {
         let mut progress = Progress::Idle;
         while let Some((txid, reply)) = self.completed_submissions.pop_front() {
             match reply {
-                Ok((proof, generation)) if generation == self.reorg_generation => {
+                Ok(SubmissionOutcome::Accepted(proof, generation))
+                    if generation == self.reorg_generation =>
+                {
                     if let Some((job, operation, _)) = self.store.pending_identity(&txid)? {
                         stage_action(&job, "signer_accepted", &txid, &operation);
                         self.commit_acceptance(&txid, &job, &operation, proof)?;
+                        progress = Progress::Reconciled(txid);
+                    }
+                }
+                Ok(SubmissionOutcome::NotSubmitted(message)) => {
+                    if let Some((job, operation, _)) = self.store.pending_identity(&txid)? {
+                        commit_not_submitted(&mut self.store, &txid, &job, &operation)?;
+                        eprintln!(
+                            "{}",
+                            json!({"event":"oracle_main_signer_not_submitted","txid":txid,"job_id":job,"operation":operation,"reason":message})
+                        );
                         progress = Progress::Reconciled(txid);
                     }
                 }
@@ -793,9 +842,20 @@ impl Worker {
             if !self.submissions.start(txid.clone(), move || {
                 let signer = SignerClient::new(socket, Duration::from_secs(130), 4 * 1024 * 1024)?;
                 let reply = signer.submit_oracle(&request, &txid)?;
+                if let SignerResponse::NotSubmitted {
+                    txid: returned,
+                    message,
+                } = reply
+                {
+                    ensure!(
+                        returned == txid,
+                        "Signer non-submission ID differs from durable intent"
+                    );
+                    return Ok(SubmissionOutcome::NotSubmitted(message));
+                }
                 let proof = accepted_signer_reply(reply, &txid, max_fee)?;
                 let verified = verify_signer_acceptance(rpc.as_ref(), &txid, &proof)?;
-                Ok((verified, generation))
+                Ok(SubmissionOutcome::Accepted(verified, generation))
             }) {
                 eprintln!(
                     "{}",
@@ -828,34 +888,6 @@ impl Worker {
         for row in &page.rows {
             last_offered = Some(crate::indexer::due_cursor(row));
             if pending_jobs.contains(&row.id) {
-                for detail in self.store.pending_detail(&row.id)? {
-                    if detail.status != "send_started"
-                        || detail.selected_conflict_observed
-                        || detail.head_outpoint == row.head
-                        || self.conflict_inflight.contains(&detail.txid)
-                        || self
-                            .conflict_deferred
-                            .get(&detail.txid)
-                            .is_some_and(|until| *until > Instant::now())
-                    {
-                        continue;
-                    }
-                    let Some((_, _, anchor)) = self.store.pending_identity(&detail.txid)? else {
-                        continue;
-                    };
-                    let cursor = self
-                        .store
-                        .conflict_scan_cursor(&detail.txid)?
-                        .unwrap_or(anchor);
-                    if self.proofs.submit(ReconcileRequest::Conflict {
-                        txid: detail.txid.clone(),
-                        head: detail.head_outpoint.clone(),
-                        cursor,
-                        generation: self.reorg_generation,
-                    }) {
-                        self.conflict_inflight.insert(detail.txid);
-                    }
-                }
                 continue;
             }
             if !head_available(&self.store, &pending_jobs, &row.id, &row.head)?
@@ -1173,7 +1205,16 @@ fn accepted_signer_reply(
         SignerResponse::NodeRejected { message } => {
             anyhow::bail!("Signer node_rejected: {message}")
         }
+        SignerResponse::NotSubmitted { .. } => {
+            anyhow::bail!("Signer non-submission must be handled before acceptance")
+        }
     }
+}
+
+fn commit_not_submitted(store: &mut Store, txid: &str, job: &str, operation: &str) -> Result<()> {
+    store.mark_not_submitted(txid)?;
+    stage_action(job, "signer_not_submitted", txid, operation);
+    Ok(())
 }
 
 fn transient_acceptance_scan(error: &anyhow::Error) -> bool {
@@ -1285,6 +1326,29 @@ fn head_operation_available(
 ) -> Result<bool> {
     Ok(!store.has_confirmed_admit(job_id)?
         && !store.has_operation_attempt_for_head(job_id, head, operation)?)
+}
+
+fn conflict_scan_inputs_for_pending(
+    store: &Store,
+    entry: &PendingIntent,
+) -> Result<Option<Vec<String>>> {
+    if entry.status != "send_started" {
+        return Ok(None);
+    }
+    let inputs = store.reserved_inputs_for_intent(&entry.intent.txid)?;
+    Ok(Some(inputs))
+}
+
+fn submit_paced_conflict_scan(
+    next_at: &mut Instant,
+    now: Instant,
+    submit: impl FnOnce() -> bool,
+) -> bool {
+    if now < *next_at || !submit() {
+        return false;
+    }
+    *next_at = now + Duration::from_millis(100);
+    true
 }
 
 pub fn choose_action(state: &Eligibility) -> Result<Option<Action>> {
@@ -1506,6 +1570,93 @@ mod immediate_tests {
             .rollback_confirmation(&txid, &accepting_block)
             .unwrap();
         assert!(offer_due_job(&mut registry, &store, &"ff".repeat(32), &row, 2, now).unwrap());
+    }
+
+    #[test]
+    fn receipt_conflict_scan_uses_reserved_inputs_without_job_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let head = format!("{}:0", "aa".repeat(32));
+        let intent = PreparedIntent {
+            txid: "bb".repeat(32),
+            job_id: "cc".repeat(32),
+            operation: "receipt".into(),
+            head_outpoint: head.clone(),
+            pre_submit_anchor: "dd".repeat(32),
+            node_key: "ee".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        let mut inputs = vec![
+            format!("{}:0", "ff".repeat(32)),
+            format!("{}:1", "11".repeat(32)),
+        ];
+        inputs.sort();
+        assert!(store.reserve_intent(&intent, &inputs).unwrap());
+        store.mark_send_started(&intent.txid).unwrap();
+        let pending = store.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            conflict_scan_inputs_for_pending(&store, &pending[0]).unwrap(),
+            Some(inputs)
+        );
+        assert!(
+            !conflict_scan_inputs_for_pending(&store, &pending[0])
+                .unwrap()
+                .unwrap()
+                .contains(&head)
+        );
+    }
+
+    #[test]
+    fn conflict_scan_pacer_caps_offers_and_retries_after_full_pool() {
+        let now = Instant::now();
+        let mut next = now;
+        assert!(!submit_paced_conflict_scan(&mut next, now, || false));
+        assert_eq!(next, now);
+        assert!(submit_paced_conflict_scan(&mut next, now, || true));
+        assert_eq!(next, now + Duration::from_millis(100));
+        for _ in 0..300 {
+            assert!(!submit_paced_conflict_scan(&mut next, now, || true));
+        }
+        assert!(!submit_paced_conflict_scan(
+            &mut next,
+            now + Duration::from_millis(99),
+            || true
+        ));
+        assert!(submit_paced_conflict_scan(
+            &mut next,
+            now + Duration::from_millis(100),
+            || true
+        ));
+        assert_eq!(next, now + Duration::from_millis(200));
+    }
+
+    #[test]
+    fn authenticated_not_submitted_receipt_becomes_terminal_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let head = format!("{}:0", "aa".repeat(32));
+        let intent = PreparedIntent {
+            txid: "bb".repeat(32),
+            job_id: "cc".repeat(32),
+            operation: "receipt".into(),
+            head_outpoint: head.clone(),
+            pre_submit_anchor: "dd".repeat(32),
+            node_key: "ee".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        assert!(
+            store
+                .reserve_intent(&intent, &["receipt-input".into()])
+                .unwrap()
+        );
+        store.mark_send_started(&intent.txid).unwrap();
+        commit_not_submitted(&mut store, &intent.txid, &intent.job_id, "receipt").unwrap();
+        assert!(store.pending().unwrap().is_empty());
+        assert!(!head_available(&store, &BTreeSet::new(), &intent.job_id, &head).unwrap());
+        assert!(!head_operation_available(&store, &intent.job_id, &head, "receipt").unwrap());
     }
 
     #[test]

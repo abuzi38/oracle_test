@@ -46,30 +46,51 @@ pub struct SelectedConflictPage {
     pub conflict: Option<SelectedConflict>,
 }
 
-/// Observe one bounded page of selected-chain spends past a short confirmation window.
+/// Observe one bounded page of selected-chain spends of exact transaction inputs.
 pub fn scan_selected_head_conflict(
     rpc: &dyn Rpc,
     cursor: &str,
     own_txid: &str,
     head_outpoint: &str,
 ) -> Result<SelectedConflictPage> {
+    scan_selected_input_conflict(rpc, cursor, own_txid, &[head_outpoint.to_owned()])
+}
+
+/// A changed job head alone is not a conflict for a receipt, which never spends it.
+pub fn scan_selected_input_conflict(
+    rpc: &dyn Rpc,
+    cursor: &str,
+    own_txid: &str,
+    input_outpoints: &[String],
+) -> Result<SelectedConflictPage> {
     ensure!(
         hash32(cursor) && hash32(own_txid),
         "invalid conflict scan hash"
     );
-    let (head_id, head_index) = head_outpoint
-        .split_once(':')
-        .context("invalid conflict outpoint")?;
-    ensure!(hash32(head_id), "invalid conflict outpoint transaction ID");
-    let head_index: u32 = head_index
-        .parse()
-        .context("invalid conflict outpoint index")?;
+    ensure!(
+        !input_outpoints.is_empty() && input_outpoints.len() <= 69,
+        "invalid conflict input count"
+    );
+    let mut inputs = BTreeMap::new();
+    for outpoint in input_outpoints {
+        let (id, index) = outpoint
+            .split_once(':')
+            .context("invalid conflict outpoint")?;
+        ensure!(hash32(id), "invalid conflict outpoint transaction ID");
+        let index: u32 = index.parse().context("invalid conflict outpoint index")?;
+        ensure!(
+            inputs
+                .insert((id.to_ascii_lowercase(), index), outpoint.clone())
+                .is_none(),
+            "duplicate conflict input"
+        );
+    }
     let depth = CONFLICT_CONFIRMATIONS;
     let request = json!({"startHash":cursor,"minConfirmationCount":depth});
     let first = rpc.call("getVirtualChainFromBlockV2", &request)?;
-    let first_page = parse_conflict_page(&first, cursor, own_txid, head_id, head_index)?;
+    let first_page = parse_conflict_page(&first, cursor, own_txid, &inputs)?;
     let second = rpc.call("getVirtualChainFromBlockV2", &request)?;
-    let second_page = parse_conflict_page(&second, cursor, own_txid, head_id, head_index)?;
+    let second_page = parse_conflict_page(&second, cursor, own_txid, &inputs)?;
     ensure!(
         first_page.removed == second_page.removed
             && second_page.blocks.starts_with(&first_page.blocks)
@@ -99,7 +120,6 @@ pub fn scan_selected_head_conflict(
     Ok(SelectedConflictPage {
         cursor: next.clone(),
         conflict: first_page.conflict.map(|mut proof| {
-            proof.spent_outpoint = head_outpoint.to_owned();
             proof.checked_blue_score = checked_blue_score;
             proof
         }),
@@ -117,8 +137,7 @@ fn parse_conflict_page(
     value: &Value,
     cursor: &str,
     own_txid: &str,
-    head_id: &str,
-    head_index: u32,
+    input_outpoints: &BTreeMap<(String, u32), String>,
 ) -> Result<ParsedConflictPage> {
     ensure!(
         serde_json::to_vec(value)?.len() <= 32 * 1024 * 1024,
@@ -148,6 +167,7 @@ fn parse_conflict_page(
     );
     let mut blocks = Vec::new();
     let mut accepted_ids = BTreeSet::new();
+    let mut matched_spends = BTreeMap::new();
     let mut conflict = None;
     for (hash, group) in added.iter().zip(groups).take(MAX_CONFLICT_PAGE_BLOCKS) {
         ensure!(
@@ -187,15 +207,21 @@ fn parse_conflict_page(
                     hash32(input_id) && input_index <= u32::MAX as u64,
                     "invalid selected input outpoint"
                 );
-                if input_id.eq_ignore_ascii_case(head_id) && input_index == head_index as u64 {
-                    ensure!(conflict.is_none(), "multiple selected head spenders");
-                    conflict = Some(SelectedConflict {
-                        spender_txid: txid.to_owned(),
-                        spent_outpoint: String::new(),
-                        accepting_block: hash.clone(),
-                        acceptance_blue_score: blue_score,
-                        checked_blue_score: 0,
-                    });
+                let key = (input_id.to_ascii_lowercase(), input_index as u32);
+                if let Some(target) = input_outpoints.get(&key) {
+                    ensure!(
+                        matched_spends.insert(key, txid).is_none(),
+                        "multiple selected spenders of one input"
+                    );
+                    if conflict.is_none() {
+                        conflict = Some(SelectedConflict {
+                            spender_txid: txid.to_owned(),
+                            spent_outpoint: target.clone(),
+                            accepting_block: hash.clone(),
+                            acceptance_blue_score: blue_score,
+                            checked_blue_score: 0,
+                        });
+                    }
                 }
             }
         }
@@ -1248,5 +1274,58 @@ mod tests {
             .unwrap_err();
             assert_eq!(error.is::<OwnTransactionAccepted>(), own_spend);
         }
+    }
+
+    #[test]
+    fn receipt_conflict_requires_an_actual_input_and_accepts_multiple_spends_by_one_tx() {
+        let mut page = conflict_page(&"33".repeat(32), vec![]);
+        let inputs = page["chainBlockAcceptedTransactions"][0]["acceptedTransactions"][0]["inputs"]
+            .as_array_mut()
+            .unwrap();
+        inputs.push(json!({"previousOutpoint":{"transactionId":"44".repeat(32),"index":1}}));
+        let rpc = ConflictPageRpc {
+            pages: vec![page.clone(), page],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1011,
+            orphaned: false,
+        };
+        let actual = vec![
+            format!("{}:0", "11".repeat(32)),
+            format!("{}:1", "44".repeat(32)),
+        ];
+        let proof = scan_selected_input_conflict(&rpc, &"aa".repeat(32), &"22".repeat(32), &actual)
+            .unwrap()
+            .conflict
+            .unwrap();
+        assert_eq!(proof.spent_outpoint, actual[0]);
+        let unrelated = vec![format!("{}:0", "55".repeat(32))];
+        assert!(
+            scan_selected_input_conflict(&rpc, &"aa".repeat(32), &"22".repeat(32), &unrelated)
+                .unwrap()
+                .conflict
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn receipt_conflict_detects_non_head_token_input() {
+        let mut page = conflict_page(&"33".repeat(32), vec![]);
+        page["chainBlockAcceptedTransactions"][0]["acceptedTransactions"][0]["inputs"][0]["previousOutpoint"] =
+            json!({"transactionId":"44".repeat(32),"index":1});
+        let rpc = ConflictPageRpc {
+            pages: vec![page.clone(), page],
+            page_reads: AtomicUsize::new(0),
+            checked_blue_score: 1011,
+            orphaned: false,
+        };
+        let actual = vec![
+            format!("{}:0", "11".repeat(32)),
+            format!("{}:1", "44".repeat(32)),
+        ];
+        let proof = scan_selected_input_conflict(&rpc, &"aa".repeat(32), &"22".repeat(32), &actual)
+            .unwrap()
+            .conflict
+            .unwrap();
+        assert_eq!(proof.spent_outpoint, actual[1]);
     }
 }

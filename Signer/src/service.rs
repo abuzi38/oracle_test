@@ -29,14 +29,7 @@ impl Service {
     pub fn handle(&self, uid: u32, request: Value) -> Value {
         match self.dispatch(uid, &request) {
             Ok(value) => json!({"ok": true, "result": value}),
-            Err(error) => {
-                let code = match error.downcast_ref::<ChainError>() {
-                    Some(ChainError::Rejected(_)) => "node_rejected",
-                    Some(ChainError::Technical(_)) => "technical_error",
-                    None => "request_failed",
-                };
-                json!({"ok": false, "error": {"code": code, "message": error.to_string()}})
-            }
+            Err(error) => error_reply(error),
         }
     }
 
@@ -264,5 +257,40 @@ impl Service {
             .to_string()
         );
         Ok(json!({"stake_descriptor": resolved}))
+    }
+}
+
+fn error_reply(error: anyhow::Error) -> Value {
+    if let Some(pre_submit) = error.downcast_ref::<crate::oracle::PreSubmitFailure>() {
+        return json!({"ok": false, "error": {
+            "code": "not_submitted",
+            "message": pre_submit.message,
+            "txid": pre_submit.txid
+        }});
+    }
+    let code = match error.downcast_ref::<ChainError>() {
+        Some(ChainError::Rejected(_)) => "node_rejected",
+        Some(ChainError::Technical(_)) => "technical_error",
+        None => "request_failed",
+    };
+    json!({"ok": false, "error": {"code": code, "message": error.to_string()}})
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pre_submit_failure_reports_definite_non_submission() {
+        let txid = "ab".repeat(32);
+        let response = error_reply(anyhow::Error::new(crate::oracle::PreSubmitFailure {
+            txid: txid.clone(),
+            message: "input unavailable".into(),
+        }));
+        assert_eq!(response["error"]["code"], "not_submitted");
+        assert_eq!(response["error"]["txid"], txid);
+        let technical = error_reply(anyhow::Error::new(ChainError::Technical("unknown".into())));
+        assert_eq!(technical["error"]["code"], "technical_error");
+        assert!(technical["error"]["txid"].is_null());
     }
 }

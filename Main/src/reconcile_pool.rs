@@ -15,6 +15,7 @@ pub enum ReconcileRequest {
     Conflict {
         txid: String,
         head: String,
+        inputs: Vec<String>,
         cursor: String,
         generation: u64,
     },
@@ -37,6 +38,7 @@ pub enum ReconcileResult {
     Conflict {
         txid: String,
         head: String,
+        inputs: Vec<String>,
         cursor: String,
         generation: u64,
         scan: Result<SelectedConflictPage>,
@@ -121,18 +123,20 @@ impl ReconcilePool {
                             ReconcileRequest::Conflict {
                                 txid,
                                 head,
+                                inputs,
                                 cursor,
                                 generation,
                             } => {
-                                let scan = recovery::scan_selected_head_conflict(
+                                let scan = recovery::scan_selected_input_conflict(
                                     rpc.as_ref(),
                                     &cursor,
                                     &txid,
-                                    &head,
+                                    &inputs,
                                 );
                                 ReconcileResult::Conflict {
                                     txid,
                                     head,
+                                    inputs,
                                     cursor,
                                     generation,
                                     scan,
@@ -211,6 +215,7 @@ mod tests {
         assert!(pool.submit(ReconcileRequest::Conflict {
             txid: txid.clone(),
             head: head.clone(),
+            inputs: vec![head.clone()],
             cursor: cursor.clone(),
             generation: 7,
         }));
@@ -219,11 +224,13 @@ mod tests {
             if let Some(ReconcileResult::Conflict {
                 txid: found_txid,
                 head: found_head,
+                inputs: found_inputs,
                 cursor: found_cursor,
                 generation,
                 ..
             }) = pool.try_recv()
             {
+                assert_eq!(found_inputs, vec![head.clone()]);
                 assert_eq!(
                     (found_txid, found_head, found_cursor, generation),
                     (txid, head, cursor, 7)

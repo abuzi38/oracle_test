@@ -22,6 +22,11 @@ pub struct AcceptedProof {
 #[derive(Debug, Clone)]
 pub enum SignerResponse {
     Accepted(AcceptedProof),
+    /// The Signer bound this exact ID to a failure before submitTransaction.
+    NotSubmitted {
+        txid: String,
+        message: String,
+    },
     /// The RPC peer rejected the exact submission. This is not a global
     /// non-acceptance proof and cannot release a durable send intent.
     NodeRejected {
@@ -204,7 +209,19 @@ fn parse_reply(data: &[u8], expected_txid: &str) -> Result<SignerResponse> {
                 !code.is_empty() && code.len() <= 64 && message.len() <= 1024,
                 "Signer error fields invalid"
             );
-            if code == "node_rejected" {
+            if code == "not_submitted" {
+                let txid = reply["error"]["txid"]
+                    .as_str()
+                    .context("Signer non-submission transaction ID missing")?;
+                ensure!(
+                    txid == expected_txid,
+                    "Signer non-submission transaction ID differs from durable intent"
+                );
+                Ok(SignerResponse::NotSubmitted {
+                    txid: txid.into(),
+                    message: message.into(),
+                })
+            } else if code == "node_rejected" {
                 Ok(SignerResponse::NodeRejected {
                     message: message.into(),
                 })
@@ -261,5 +278,19 @@ mod tests {
             SignerResponse::Failed { code, message }
                 if code == "technical_error" && message == "observation deadline elapsed"
         ));
+    }
+
+    #[test]
+    fn non_submission_requires_exact_durable_transaction_id() {
+        let txid = "ab".repeat(32);
+        let response = format!(
+            "{{\"ok\":false,\"error\":{{\"code\":\"not_submitted\",\"txid\":\"{txid}\",\"message\":\"preflight failed\"}}}}\n"
+        );
+        assert!(matches!(
+            parse_reply(response.as_bytes(), &txid).unwrap(),
+            SignerResponse::NotSubmitted { txid: found, message }
+                if found == txid && message == "preflight failed"
+        ));
+        assert!(parse_reply(response.as_bytes(), &"cd".repeat(32)).is_err());
     }
 }
