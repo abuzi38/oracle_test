@@ -746,6 +746,9 @@ impl Worker {
                 admission_previous_pool_sompi: work.admission_previous_pool_sompi,
                 unsigned_transaction: work.preview["transaction"].clone(),
             };
+            if !head_operation_available(&self.store, &id, &result.key.head, work.action_name())? {
+                continue;
+            }
             if !self.store.reserve_intent(&durable, &input_ids)? {
                 self.deferred
                     .insert(id, Instant::now() + Duration::from_millis(250));
@@ -1244,6 +1247,9 @@ fn offer_due_job(
     generation: u64,
     now: Instant,
 ) -> Result<bool> {
+    if store.has_confirmed_admit(&row.id)? {
+        return Ok(false);
+    }
     let admission_hint = row.phase == 1 && store.has_confirmed_receipt(&row.id)?;
     let key = JobKey {
         id: row.id.clone(),
@@ -1269,6 +1275,16 @@ fn head_available(
     head: &str,
 ) -> Result<bool> {
     Ok(!pending_jobs.contains(job_id) && !store.has_attempt_for_head(job_id, head)?)
+}
+
+fn head_operation_available(
+    store: &Store,
+    job_id: &str,
+    head: &str,
+    operation: &str,
+) -> Result<bool> {
+    Ok(!store.has_confirmed_admit(job_id)?
+        && !store.has_operation_attempt_for_head(job_id, head, operation)?)
 }
 
 pub fn choose_action(state: &Eligibility) -> Result<Option<Action>> {
@@ -1399,6 +1415,97 @@ mod immediate_tests {
         );
         assert_eq!(registry.dispatch(now).unwrap().id, admitted_job);
         assert_eq!(registry.dispatch(now).unwrap().id, receipt_job);
+    }
+
+    #[test]
+    fn confirmed_receipt_on_same_head_allows_admit_but_blocks_another_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let job_id = "aa".repeat(32);
+        let head = format!("{}:0", "bb".repeat(32));
+        let txid = "cc".repeat(32);
+        let intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id: job_id.clone(),
+            operation: "receipt".into(),
+            head_outpoint: head.clone(),
+            pre_submit_anchor: "dd".repeat(32),
+            node_key: "ee".repeat(32),
+            admission_previous_pool_sompi: None,
+            unsigned_transaction: json!({}),
+        };
+        assert!(
+            store
+                .reserve_intent(&intent, &["receipt-input".into()])
+                .unwrap()
+        );
+        store.mark_send_started(&txid).unwrap();
+        store
+            .confirm(
+                &txid,
+                &AcceptedProof {
+                    accepting_block: "ff".repeat(32),
+                    acceptance_daa_score: 100,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        assert!(head_available(&store, &BTreeSet::new(), &job_id, &head).unwrap());
+        assert!(!head_operation_available(&store, &job_id, &head, "receipt").unwrap());
+        assert!(head_operation_available(&store, &job_id, &head, "admit").unwrap());
+    }
+
+    #[test]
+    fn confirmed_admit_is_not_queued_again_and_reorg_reopens_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let job_id = "aa".repeat(32);
+        let txid = "bb".repeat(32);
+        let accepting_block = "cc".repeat(32);
+        let intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id: job_id.clone(),
+            operation: "admit".into(),
+            head_outpoint: format!("{}:0", "dd".repeat(32)),
+            pre_submit_anchor: "ee".repeat(32),
+            node_key: "ff".repeat(32),
+            admission_previous_pool_sompi: Some(1_000_000_000),
+            unsigned_transaction: json!({"outputs":[null,null,{"amount":"800000000"},null,{
+                "amount":REWARD.to_string(),
+                "scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{}ac", "ff".repeat(32))}
+            }]}),
+        };
+        assert!(
+            store
+                .reserve_intent(&intent, &["admit-input".into()])
+                .unwrap()
+        );
+        store.mark_send_started(&txid).unwrap();
+        store
+            .confirm(
+                &txid,
+                &AcceptedProof {
+                    accepting_block: accepting_block.clone(),
+                    acceptance_daa_score: 100,
+                    reward_sompi: REWARD,
+                },
+            )
+            .unwrap();
+        let row = DueJob {
+            id: job_id,
+            phase: 1,
+            head: format!("{}:0", "11".repeat(32)),
+            query_at: 1,
+            first_seen_ms: 10,
+        };
+        let mut registry = Registry::new(4);
+        let now = Instant::now();
+        assert!(!offer_due_job(&mut registry, &store, &"ff".repeat(32), &row, 1, now).unwrap());
+        assert!(!head_operation_available(&store, &row.id, &row.head, "admit").unwrap());
+        store
+            .rollback_confirmation(&txid, &accepting_block)
+            .unwrap();
+        assert!(offer_due_job(&mut registry, &store, &"ff".repeat(32), &row, 2, now).unwrap());
     }
 
     #[test]

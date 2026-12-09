@@ -389,12 +389,29 @@ impl Store {
         Ok((jobs, stake_busy))
     }
 
-    /// An observed selected-DAG conflict can unblock a newer head, never another attempt on this head.
+    /// A confirmed receipt does not spend the job head, so admission may use
+    /// that same head. Every other durable attempt continues to block it.
     pub fn has_attempt_for_head(&self, job_id: &str, head_outpoint: &str) -> Result<bool> {
         self.db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND head_outpoint=?)",
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND head_outpoint=? AND NOT (operation='receipt' AND status='confirmed'))",
                 params![job_id, head_outpoint],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Preserve a one-shot guard for each operation even after confirmation.
+    pub fn has_operation_attempt_for_head(
+        &self,
+        job_id: &str,
+        head_outpoint: &str,
+        operation: &str,
+    ) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND head_outpoint=? AND operation=?)",
+                params![job_id, head_outpoint, operation],
                 |row| row.get(0),
             )
             .map_err(Into::into)
@@ -629,6 +646,17 @@ impl Store {
         self.db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND operation='receipt' AND status='confirmed')",
+                [job_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    /// Scheduling hint only; a reorg changes confirmed status back to sent.
+    pub fn has_confirmed_admit(&self, job_id: &str) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE job_id=? AND operation='admit' AND status='confirmed')",
                 [job_id],
                 |row| row.get(0),
             )
@@ -954,6 +982,122 @@ mod page_tests {
             .rollback_confirmation(&intent.txid, &"ee".repeat(32))
             .unwrap();
         assert!(!store.has_confirmed_receipt("job").unwrap());
+    }
+
+    #[test]
+    fn confirmed_receipt_alone_does_not_block_same_head_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (receipt, head) = conflict_intent();
+        assert!(
+            store
+                .reserve_intent(&receipt, &["receipt-input".into()])
+                .unwrap()
+        );
+        assert!(store.has_attempt_for_head("job", &head).unwrap());
+        store.mark_send_started(&receipt.txid).unwrap();
+        assert!(store.has_attempt_for_head("job", &head).unwrap());
+        store
+            .confirm(
+                &receipt.txid,
+                &AcceptedProof {
+                    accepting_block: "ee".repeat(32),
+                    acceptance_daa_score: 300,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        assert!(!store.has_attempt_for_head("job", &head).unwrap());
+        assert!(!store.has_attempt_for_head("another-job", &head).unwrap());
+        store
+            .rollback_confirmation(&receipt.txid, &"ee".repeat(32))
+            .unwrap();
+        assert!(store.has_attempt_for_head("job", &head).unwrap());
+    }
+
+    #[test]
+    fn confirmed_admit_hint_follows_journal_confirmation_and_reorg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (mut admit, head) = conflict_intent();
+        admit.operation = "admit".into();
+        admit.admission_previous_pool_sompi = Some(0);
+        assert!(!store.has_confirmed_admit("job").unwrap());
+        assert!(store.reserve_intent(&admit, &[head]).unwrap());
+        assert!(!store.has_confirmed_admit("job").unwrap());
+        store.mark_send_started(&admit.txid).unwrap();
+        assert!(!store.has_confirmed_admit("job").unwrap());
+        // The confirmation method validates the full admission transaction;
+        // use the journal row to model an already validated accepted intent.
+        store
+            .db
+            .execute(
+                "UPDATE intents SET status='confirmed',accepting_block=?,acceptance_daa=?,reward_sompi=? WHERE txid=?",
+                params!["ee".repeat(32), 300, REWARD_SOMPI, admit.txid],
+            )
+            .unwrap();
+        assert!(store.has_confirmed_admit("job").unwrap());
+        assert!(!store.has_confirmed_admit("another-job").unwrap());
+        store
+            .rollback_confirmation(&admit.txid, &"ee".repeat(32))
+            .unwrap();
+        assert!(!store.has_confirmed_admit("job").unwrap());
+    }
+
+    #[test]
+    fn operation_attempt_query_preserves_duplicate_guards_on_same_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("journal.db")).unwrap();
+        let (receipt, head) = conflict_intent();
+        assert!(
+            store
+                .reserve_intent(&receipt, &["receipt-input".into()])
+                .unwrap()
+        );
+        store.mark_send_started(&receipt.txid).unwrap();
+        store
+            .confirm(
+                &receipt.txid,
+                &AcceptedProof {
+                    accepting_block: "ee".repeat(32),
+                    acceptance_daa_score: 300,
+                    reward_sompi: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .has_operation_attempt_for_head("job", &head, "receipt")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_operation_attempt_for_head("job", &head, "admit")
+                .unwrap()
+        );
+
+        let mut admit = receipt.clone();
+        admit.txid = "33".repeat(32);
+        admit.operation = "admit".into();
+        admit.admission_previous_pool_sompi = Some(0);
+        assert!(
+            store
+                .reserve_intent(&admit, &["admit-input".into()])
+                .unwrap()
+        );
+        assert!(store.has_attempt_for_head("job", &head).unwrap());
+        assert!(
+            store
+                .has_operation_attempt_for_head("job", &head, "admit")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_operation_attempt_for_head("another-job", &head, "admit")
+                .unwrap()
+        );
+        store.cancel_prepared(&admit.txid).unwrap();
+        assert!(!store.has_attempt_for_head("job", &head).unwrap());
     }
 
     fn conflict_intent() -> (PreparedIntent, String) {

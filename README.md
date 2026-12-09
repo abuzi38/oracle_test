@@ -8,7 +8,7 @@ Obtain `bin/orakel-final` and the Ed25519 release public key from a trusted
 source independently of the archive. Run as root:
 
 ```sh
-./bin/orakel-final install --release /path/to/orakel-final-2.0-v2.0.12-linux-x86_64.tar.gz --public-key /path/to/trusted-release.pub
+./bin/orakel-final install --release /path/to/orakel-final-2.0-v2.0.13-linux-x86_64.tar.gz --public-key /path/to/trusted-release.pub
 ./bin/orakel-final status
 ```
 
