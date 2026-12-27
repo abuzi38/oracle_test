@@ -2908,6 +2908,7 @@ dependencies = [
  "num-traits",
  "oracle-node",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

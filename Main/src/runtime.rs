@@ -26,10 +26,13 @@ pub fn run(config: Config) -> Result<()> {
     let rpc = rpc::shared_with_response_limit(&config.rpc_address, 32 * 1024 * 1024)?;
     let mut worker = Worker::new(config.clone(), rpc.clone())?;
     let chain_wake = crate::chain_wake::ChainWake::new(rpc.clone())?;
+    let index_wake = crate::index_wake::IndexWake::new(&config.indexer_db)?;
     let mut off_chain_since = None;
     while !stop.load(Ordering::SeqCst) {
         let observed = rpc.chain_event_cursor();
-        let made_progress = match worker.step() {
+        let outcome = worker.step();
+        let catching_up = matches!(outcome, Ok(Progress::IndexerCatchingUp));
+        let made_progress = match outcome {
             Ok(Progress::IndexerCatchingUp) => {
                 if off_chain_warning_due(
                     &mut off_chain_since,
@@ -65,13 +68,20 @@ pub fn run(config: Config) -> Result<()> {
             }
         };
         if !made_progress {
-            if matches!(worker.has_unresolved(), Ok(true)) {
+            let pending = matches!(worker.has_unresolved(), Ok(true));
+            if pending || catching_up {
+                index_wake.arm(worker.last_index_version(), catching_up);
+            }
+            if pending {
                 chain_wake.arm(observed);
             }
             wait_or_stop(
                 &stop,
                 Duration::from_millis(config.poll_interval_ms.min(250)),
             );
+            if pending || catching_up {
+                index_wake.arm(None, false);
+            }
         }
     }
     worker.cancel();
@@ -203,5 +213,33 @@ mod liveness_tests {
             start + Duration::from_secs(61),
             threshold
         ));
+    }
+
+    #[test]
+    fn reorg_commit_during_step_wakes_before_idle_fallback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("jobs.sqlite3");
+        let writer = rusqlite::Connection::open(&path)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO meta VALUES('schema_version','1'),('jobs_revision','1');",
+        )?;
+        writer.execute("INSERT INTO meta VALUES('cursor',?1)", ["aa".repeat(32)])?;
+        let mut db = crate::indexer::IndexerReader::open(&path)?;
+        let wake = crate::index_wake::IndexWake::new(&path)?;
+        let observed = db.version()?;
+        // Simulate a replacement cursor committed during live validation.
+        writer.execute(
+            "UPDATE meta SET value=?1 WHERE key='cursor'",
+            ["bb".repeat(32)],
+        )?;
+        assert_eq!(observed.revision, db.version()?.revision);
+        let before = Instant::now();
+        wake.arm(Some(&observed), true);
+        wait_or_stop(&AtomicBool::new(false), Duration::from_millis(250));
+        eprintln!("commit to wake {} us", before.elapsed().as_micros());
+        assert!(before.elapsed() < Duration::from_millis(180));
+        Ok(())
     }
 }

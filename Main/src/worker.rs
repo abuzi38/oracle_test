@@ -74,6 +74,7 @@ pub struct Worker {
     registry: Registry,
     scan_after: Option<String>,
     scan_version: Option<ProjectionVersion>,
+    last_index_version: Option<ProjectionVersion>,
     retention_version: Option<ProjectionVersion>,
     next_retention_at: Instant,
     deferred: BTreeMap<String, Instant>,
@@ -147,6 +148,7 @@ impl Worker {
             registry: Registry::new(ready_limit),
             scan_after: None,
             scan_version: None,
+            last_index_version: None,
             retention_version: None,
             next_retention_at: Instant::now(),
             deferred: BTreeMap::new(),
@@ -178,6 +180,10 @@ impl Worker {
 
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    pub(crate) fn last_index_version(&self) -> Option<&ProjectionVersion> {
+        self.last_index_version.as_ref()
     }
 
     pub(crate) fn has_unresolved(&self) -> Result<bool> {
@@ -618,8 +624,31 @@ impl Worker {
         Ok(())
     }
 
+    // Retain only the unsigned candidate. The next step checks the generation,
+    // job head, manifest and both input snapshots again, including a new anchor.
+    fn retry_cursor(
+        &mut self,
+        id: String,
+        result: PreparationResult,
+        progress: Progress,
+        phase: &str,
+    ) -> Progress {
+        eprintln!(
+            "{}",
+            json!({"event":"oracle_main_cursor_retry","job_id":id,"phase":phase,
+                "timestamp_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()})
+        );
+        self.completed_preparations.push_front((id, result));
+        if progress == Progress::Idle {
+            Progress::IndexerCatchingUp
+        } else {
+            progress
+        }
+    }
+
     /// Poll independent lanes, then dispatch a bounded number of due jobs.
     pub fn step(&mut self) -> Result<Progress> {
+        self.last_index_version = None;
         self.completed_submissions.extend(self.submissions.poll());
         self.completed_submissions.retain(|(txid, reply)| {
             if matches!(reply, Err(e) if e.is::<crate::acceptance::SignerAcceptanceRace>()) {
@@ -691,6 +720,7 @@ impl Worker {
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let version = self.indexer.version()?;
+        self.last_index_version = Some(version.clone());
         if let Some(wait) = indexer_cursor_gate(&self.chain, &version.cursor, progress.clone())? {
             // The Indexer keeps its last committed cursor while it validates a
             // replacement branch. Wait for its next atomic projection update,
@@ -830,12 +860,37 @@ impl Worker {
                 .chain
                 .validate_before_submit(&version.cursor, &work.inputs)
             {
+                if cursor_changed(&error) {
+                    return Ok(self.retry_cursor(
+                        id,
+                        PreparationResult {
+                            work: Ok(Some(work)),
+                            ..result
+                        },
+                        progress,
+                        "before_reservation",
+                    ));
+                }
                 report_job_error(&id, &error);
                 self.deferred
                     .insert(id, Instant::now() + Duration::from_millis(250));
                 continue;
             }
-            let anchor = self.chain.cursor_health(&version.cursor)?.tip;
+            let anchor = match self.chain.cursor_health(&version.cursor) {
+                Ok(health) => health.tip,
+                Err(error) if cursor_changed(&error) => {
+                    return Ok(self.retry_cursor(
+                        id,
+                        PreparationResult {
+                            work: Ok(Some(work)),
+                            ..result
+                        },
+                        progress,
+                        "anchor",
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
             let input_ids: Vec<String> = work
                 .inputs
                 .iter()
@@ -864,6 +919,17 @@ impl Worker {
                 .validate_before_submit(&version.cursor, &work.inputs)
             {
                 self.store.cancel_prepared(&work.txid)?;
+                if cursor_changed(&error) {
+                    return Ok(self.retry_cursor(
+                        id,
+                        PreparationResult {
+                            work: Ok(Some(work)),
+                            ..result
+                        },
+                        progress,
+                        "after_reservation",
+                    ));
+                }
                 report_job_error(&id, &error);
                 continue;
             }
@@ -1120,6 +1186,10 @@ fn selected_chain_page_or_defer(chain: &ChainVerifier, cursor: &str) -> Result<O
         Err(error) if error.is::<SelectedChainRace>() => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn cursor_changed(error: &anyhow::Error) -> bool {
+    error.is::<crate::chain::RemovedIndexerCursor>() || error.is::<SelectedChainRace>()
 }
 
 fn indexer_cursor_gate(
@@ -2041,3 +2111,7 @@ mod immediate_tests {
 #[cfg(test)]
 #[path = "signer_race_tests.rs"]
 mod signer_race_tests;
+
+#[cfg(test)]
+#[path = "cursor_retry_tests.rs"]
+mod cursor_retry_tests;

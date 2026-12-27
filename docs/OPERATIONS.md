@@ -17,7 +17,7 @@ history.
 
 ```sh
 sudo ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -28,7 +28,7 @@ On a new host, import the existing wallet from an inherited file descriptor:
 
 ```sh
 ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem \
   --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
 ```
@@ -86,7 +86,7 @@ this operation.
 
 ```sh
 sudo ./bin/orakel-final adopt \
-  --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -101,7 +101,7 @@ journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u ora
 ## Manual update and rollback
 
 ```sh
-sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz
 sudo ./bin/orakel-final status
 ```
 
@@ -136,3 +136,17 @@ transaction. An event alone cannot confirm a transaction or authorize
 another spend. Main still requires selected-chain evidence before releasing
 a reservation. A confirmed conflict can trigger a new attempt on a new job
 head while the job remains eligible.
+
+## Indexer updates during preparation
+
+Version 2.0.16 watches for committed Indexer changes while a transaction is
+pending or Main needs a replacement cursor. On Linux, a WAL notification
+triggers a read of the Indexer version. A bounded timer covers missed events,
+unsupported filesystems and writes that precede the commit. The Indexer
+database remains read-only in Main.
+
+If the cursor leaves the selected chain during preparation, Main stops work
+on that snapshot. It cancels any unsent reservation before rechecking the
+job. Main queries all distinct input addresses together for each of the two
+live checks. Each check independently verifies every input against a new
+response.

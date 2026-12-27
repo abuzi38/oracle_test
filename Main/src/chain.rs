@@ -6,7 +6,10 @@ use oracle_node::{
     fifty::{self, ChainCell},
 };
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 const MAX_CURSOR_LAG: usize = 4096;
 const MAX_UTXOS_PER_ADDRESS: usize = 10_000;
@@ -64,6 +67,17 @@ pub struct LiveJob {
     pub token: Option<ChainCell>,
 }
 
+#[derive(Debug)]
+pub struct RemovedIndexerCursor;
+
+impl std::fmt::Display for RemovedIndexerCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Indexer cursor left selected chain")
+    }
+}
+
+impl std::error::Error for RemovedIndexerCursor {}
+
 pub struct ChainVerifier {
     rpc: Arc<dyn Rpc>,
 }
@@ -76,10 +90,9 @@ impl ChainVerifier {
     /// A cursor may lag the tip, but it must remain on the selected chain.
     pub fn cursor_health(&self, cursor: &str) -> Result<ChainHealth> {
         let delta = self.selected_chain_delta(cursor)?;
-        ensure!(
-            delta.removed.is_empty(),
-            "Indexer cursor left selected chain"
-        );
+        if !delta.removed.is_empty() {
+            anyhow::bail!(RemovedIndexerCursor);
+        }
         Ok(ChainHealth {
             tip: delta.tip,
             lag: delta.lag,
@@ -341,14 +354,66 @@ impl ChainVerifier {
     /// Every input to a prepared transaction must still match its exact live UTXO.
     pub fn validate_inputs(&self, inputs: &[ChainCell]) -> Result<()> {
         ensure!(!inputs.is_empty(), "prepared transaction has no inputs");
-        let mut seen = HashSet::new();
-        for input in inputs {
-            ensure!(seen.insert(input.outpoint), "duplicate prepared input");
+        let mut addresses = Vec::new();
+        let mut counts = HashMap::new();
+        let mut expected = HashMap::new();
+        let txids: Vec<_> = inputs
+            .iter()
+            .map(|i| i.outpoint.transaction_id.to_string())
+            .collect();
+        for (input, txid) in inputs.iter().zip(&txids) {
+            let key = (txid.as_str(), input.outpoint.index);
             ensure!(
-                self.live_cell(input)?.is_some(),
-                "prepared input was spent or changed"
+                expected.insert(key, input).is_none(),
+                "duplicate prepared input"
             );
+            let script = input.utxo.script_public_key.script();
+            // Supported P2PK and P2SH scripts map one-to-one to addresses.
+            if counts.insert(hex::encode(script), 0usize).is_none() {
+                addresses.push(address(script)?);
+            }
         }
+        // Each pass needs its own snapshot, including the pass after reservation.
+        let response = self
+            .rpc
+            .call("getUtxosByAddresses", &json!({"addresses":addresses}))?;
+        let entries = response["entries"]
+            .as_array()
+            .context("live UTXO list missing")?;
+        ensure!(
+            entries.len() <= MAX_UTXOS_PER_ADDRESS.saturating_mul(addresses.len()),
+            "live UTXO list exceeds capacity"
+        );
+        let mut found = HashSet::new();
+        for row in entries {
+            // Larger combined responses must also respect each address's limit.
+            if entries.len() > MAX_UTXOS_PER_ADDRESS {
+                let count = row["utxoEntry"]["scriptPublicKey"]["scriptPublicKey"]
+                    .as_str()
+                    .and_then(|script| counts.get_mut(script))
+                    .context("unexpected live UTXO script")?;
+                *count += 1;
+                ensure!(
+                    *count <= MAX_UTXOS_PER_ADDRESS,
+                    "live UTXO list exceeds capacity"
+                );
+            }
+            let point = &row["outpoint"];
+            let Some(txid) = point["transactionId"].as_str() else {
+                continue;
+            };
+            let Some(index) = point["index"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                continue;
+            };
+            if let Some(input) = expected.get(&(txid, index)) {
+                ensure!(found.insert(input.outpoint), "duplicate live UTXO proof");
+                ensure!(same_utxo(row, input), "live UTXO identity changed");
+            }
+        }
+        ensure!(
+            found.len() == inputs.len(),
+            "prepared input was spent or changed"
+        );
         Ok(())
     }
 
@@ -915,3 +980,7 @@ fn same_utxo(row: &Value, expected: &ChainCell) -> bool {
 fn hex32(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
+
+#[cfg(test)]
+#[path = "chain_input_tests.rs"]
+mod input_tests;

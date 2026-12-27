@@ -3,6 +3,7 @@ pub mod chain;
 mod chain_wake;
 pub mod config;
 mod conflict_retry;
+mod index_wake;
 pub mod indexer;
 pub mod preparation;
 pub mod reconcile_pool;
