@@ -68,7 +68,7 @@ pub struct Worker {
     collections: Lane<CollectionResult>,
     preparations: Lane<PreparationResult>,
     preview: successor::Preview,
-    preview_rpc: Arc<dyn Rpc>,
+    preview_rpc: Arc<LimitedRpc>,
     submissions: Lane<Result<SubmissionOutcome>>,
     completed_submissions: VecDeque<(String, Result<SubmissionOutcome>)>,
     completed_collections: VecDeque<(String, CollectionResult)>,
@@ -116,9 +116,9 @@ impl Worker {
         audit_rpc: Arc<dyn Rpc>,
     ) -> Result<Self> {
         let live = LimitedRpc::new(rpc, config.lanes.rpc)?;
-        let preview_rpc = live.preview();
-        let audit = Arc::new(live.sibling(audit_rpc));
-        let rpc: Arc<dyn Rpc> = Arc::new(live);
+        let preview_rpc = Arc::new(live);
+        let audit = Arc::new(preview_rpc.sibling(audit_rpc));
+        let rpc: Arc<dyn Rpc> = preview_rpc.clone();
         let indexer = IndexerReader::open(&config.indexer_db)?;
         let store = Store::open(&config.journal_db)?;
         let proof_workers = (config.lanes.rpc - 1).min(16);

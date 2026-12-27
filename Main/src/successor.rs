@@ -169,7 +169,7 @@ impl Worker {
         }
         let reserved = self.store.reserved_outpoints()?;
         let config = self.config.clone();
-        let rpc = self.preview_rpc.clone();
+        let rpc = self.preview_rpc.preview();
         let candidate = Candidate {
             key,
             previous: old.txid.clone(),
@@ -178,13 +178,27 @@ impl Worker {
             started: Instant::now(),
             proven: false,
         };
+        let txid = old.txid.clone();
+        let id = row.id.clone();
         if self.preview.lane.start(row.id.clone(), move || {
-            let state = rpc.call("getBlockDagInfo", &json!({})).ok()?;
-            let daa = decimal(&state["virtualDaaScore"]).ok()?;
-            let median = decimal(&state["pastMedianTime"]).ok()?;
+            let start=Instant::now();
+            let result=(|| -> Result<Option<PreparedWork>> {
+            let state = rpc.call("getBlockDagInfo", &json!({}))?;
+            let daa = decimal(&state["virtualDaaScore"])?;
+            let median = decimal(&state["pastMedianTime"])?;
             preparation::prepare(&config, rpc, record, frozen, daa, median, reserved)
-                .ok()
-                .flatten()
+            })();
+            let reason=match &result {
+                Ok(Some(work)) if work.action==Action::Admit=>"ready",
+                Ok(Some(_))=>"not_admit",
+                Ok(None)=>"ineligible",
+                Err(e) if e.is::<crate::chain::JobHeadNotLive>()=>"head_changed",
+                Err(e) if e.chain().any(|cause|cause.to_string()=="no spare preview capacity")=>"capacity",
+                Err(e) if e.chain().any(|cause|cause.to_string()=="insufficient unreserved KAS funding")=>"funding",
+                Err(_)=>"preparation_error"
+            };
+            eprintln!("{}",json!({"event":"oracle_main_preview_result","job_id":id,"txid":txid,"reason":reason,"elapsed_ms":start.elapsed().as_millis()}));
+            result.ok().flatten()
         }) {
             self.preview.ready = None;
             self.preview.candidate = Some(candidate);

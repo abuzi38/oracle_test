@@ -16,6 +16,7 @@ struct Budget {
     limit: usize,
     active: Mutex<usize>,
     available: Condvar,
+    spare: Condvar,
 }
 
 impl LimitedRpc {
@@ -27,12 +28,16 @@ impl LimitedRpc {
                 limit,
                 active: Mutex::new(0),
                 available: Condvar::new(),
+                spare: Condvar::new(),
             }),
         })
     }
 
     pub(crate) fn preview(&self) -> Arc<dyn Rpc> {
-        Arc::new(PreviewRpc(self.sibling(self.inner.clone())))
+        Arc::new(PreviewRpc(
+            self.sibling(self.inner.clone()),
+            Mutex::new(Duration::from_millis(120)),
+        ))
     }
 
     pub(crate) fn sibling(&self, inner: Arc<dyn Rpc>) -> Self {
@@ -43,14 +48,24 @@ impl LimitedRpc {
     }
 }
 // Optional work must never queue for the last available live RPC permit.
-struct PreviewRpc(LimitedRpc);
+struct PreviewRpc(LimitedRpc, Mutex<Duration>);
 impl Rpc for PreviewRpc {
     fn call(&self, method: &str, request: &Value) -> Result<Value> {
         let budget = &self.0.budget;
-        let mut active = budget
+        let active = budget
             .active
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // The entire background preview shares one contention allowance.
+        // Never block the dispatcher or consume the last live permit.
+        let mut remaining = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        let (mut active, _) = budget
+            .spare
+            .wait_timeout_while(active, *remaining, |n| *n + 1 >= budget.limit)
+            .unwrap_or_else(|e| e.into_inner());
+        *remaining = remaining.saturating_sub(start.elapsed());
+        drop(remaining);
         ensure!(*active + 1 < budget.limit, "no spare preview capacity");
         *active += 1;
         let _permit = Permit { owner: budget };
@@ -88,6 +103,9 @@ impl Drop for Permit<'_> {
             .unwrap_or_else(|error| error.into_inner());
         *active -= 1;
         self.owner.available.notify_one();
+        if *active + 1 < self.owner.limit {
+            self.owner.spare.notify_one();
+        }
     }
 }
 
@@ -136,6 +154,26 @@ mod tests {
         fn wait_for_chain_change(&self, observed: u64, _: Duration) -> bool {
             observed == 12
         }
+    }
+
+    #[test]
+    fn short_contention_does_not_destroy_a_preview() {
+        let fake = Arc::new(Fake {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let rpc = LimitedRpc::new(fake.clone(), 4).unwrap();
+        let _one = rpc.budget.acquire();
+        let _two = rpc.budget.acquire();
+        let third = rpc.budget.acquire();
+        let preview = rpc.preview();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(12));
+                drop(third);
+            });
+            assert!(preview.call("ok", &Value::Null).is_ok());
+        });
     }
 
     #[test]

@@ -17,7 +17,7 @@ history.
 
 ```sh
 sudo ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -28,7 +28,7 @@ On a new host, import the existing wallet from an inherited file descriptor:
 
 ```sh
 ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem \
   --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
 ```
@@ -86,7 +86,7 @@ this operation.
 
 ```sh
 sudo ./bin/orakel-final adopt \
-  --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -101,7 +101,7 @@ journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u ora
 ## Manual update and rollback
 
 ```sh
-sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz
 sudo ./bin/orakel-final status
 ```
 
@@ -176,3 +176,8 @@ The stages `preview_started`, `preview_ready` and `preview_miss` reference
 the earlier attempt. `preview_reused` identifies the new unsigned candidate
 entering the standard checks. Late or invalid previews fall back to normal
 preparation. A preview expires after five seconds without delaying a retry.
+
+The optional background task can wait up to 120 ms in total for spare RPC
+capacity. It always leaves a permit for live checks. Main never waits for a
+preview to finish. The event `oracle_main_preview_result` records the task
+duration and a fixed result category without transaction payloads.
