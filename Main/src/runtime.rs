@@ -24,9 +24,11 @@ pub fn run(config: Config) -> Result<()> {
     // V2 accepted-transaction pages can exceed the generic 8 MiB RPC default.
     // Proof workers remain bounded by the shared RPC lane limit.
     let rpc = rpc::shared_with_response_limit(&config.rpc_address, 32 * 1024 * 1024)?;
-    let mut worker = Worker::new(config.clone(), rpc)?;
+    let mut worker = Worker::new(config.clone(), rpc.clone())?;
+    let chain_wake = crate::chain_wake::ChainWake::new(rpc.clone())?;
     let mut off_chain_since = None;
     while !stop.load(Ordering::SeqCst) {
+        let observed = rpc.chain_event_cursor();
         let made_progress = match worker.step() {
             Ok(Progress::IndexerCatchingUp) => {
                 if off_chain_warning_due(
@@ -63,6 +65,9 @@ pub fn run(config: Config) -> Result<()> {
             }
         };
         if !made_progress {
+            if matches!(worker.has_unresolved(), Ok(true)) {
+                chain_wake.arm(observed);
+            }
             wait_or_stop(
                 &stop,
                 Duration::from_millis(config.poll_interval_ms.min(250)),
@@ -96,19 +101,75 @@ pub fn status(journal: &Path) -> Result<serde_json::Value> {
     }))
 }
 
-pub fn wait_or_stop(stop: &AtomicBool, duration: Duration) {
-    let mut remaining = duration;
-    while !stop.load(Ordering::SeqCst) && !remaining.is_zero() {
-        let slice = remaining.min(Duration::from_millis(100));
-        thread::sleep(slice);
-        remaining = remaining.saturating_sub(slice);
+thread_local! {
+    static READY: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+}
+
+/// A separate readiness bit survives unrelated park calls on the dispatch thread.
+pub(crate) struct Dispatcher {
+    owner: thread::Thread,
+    ready: Arc<AtomicBool>,
+}
+
+impl Dispatcher {
+    pub(crate) fn current() -> Self {
+        Self {
+            owner: thread::current(),
+            ready: READY.with(Arc::clone),
+        }
     }
+
+    pub(crate) fn notify(&self) {
+        if !self.ready.swap(true, Ordering::Release) {
+            self.owner.unpark();
+        }
+    }
+}
+
+pub fn wait_or_stop(stop: &AtomicBool, duration: Duration) {
+    let start = Instant::now();
+    READY.with(|ready| {
+        while !stop.load(Ordering::SeqCst) && !ready.swap(false, Ordering::Acquire) {
+            let remaining = duration.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            // Preserve shutdown responsiveness and ignore stale or spurious tokens.
+            thread::park_timeout(remaining.min(Duration::from_millis(100)));
+        }
+    });
 }
 
 #[cfg(test)]
 mod liveness_tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn idle_wake_survives_consumed_token_and_coalesces() {
+        let stop = AtomicBool::new(false);
+        let mut lane = crate::scheduler::Lane::new_notifying(1);
+        assert!(lane.start("job".into(), || 1));
+        // Simulate unrelated blocking code consuming the thread's park token.
+        thread::park_timeout(Duration::from_millis(250));
+        assert_eq!(lane.poll(), vec![("job".into(), 1)]);
+        let start = Instant::now();
+        wait_or_stop(&stop, Duration::from_millis(250));
+        assert!(start.elapsed() < Duration::from_millis(200));
+        let mut collection = crate::scheduler::Lane::new(1);
+        assert!(collection.start("api".into(), || 2));
+        thread::current().unpark();
+        let start = Instant::now();
+        wait_or_stop(&stop, Duration::from_millis(40));
+        assert!(start.elapsed() >= Duration::from_millis(35));
+        assert_eq!(collection.poll(), vec![("api".into(), 2)]);
+
+        let notify = Dispatcher::current();
+        notify.notify();
+        notify.notify();
+        wait_or_stop(&stop, Duration::from_millis(250));
+        assert!(!READY.with(|ready| ready.load(Ordering::Acquire)));
+    }
 
     #[test]
     fn off_chain_warning_is_delayed_and_rate_limited() {

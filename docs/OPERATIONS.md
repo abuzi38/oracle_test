@@ -17,7 +17,7 @@ history.
 
 ```sh
 sudo ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.14-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -28,7 +28,7 @@ On a new host, import the existing wallet from an inherited file descriptor:
 
 ```sh
 ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.14-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem \
   --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
 ```
@@ -86,7 +86,7 @@ this operation.
 
 ```sh
 sudo ./bin/orakel-final adopt \
-  --release /path/to/orakel-final-2.0-v2.0.14-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -101,7 +101,7 @@ journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u ora
 ## Manual update and rollback
 
 ```sh
-sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.14-linux-x86_64.tar.gz
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.15-linux-x86_64.tar.gz
 sudo ./bin/orakel-final status
 ```
 
@@ -121,3 +121,18 @@ migration before installation.
 This repository contains installation tooling and disposable tests. No live
 adoption, funded transaction, or release publication is performed by building
 or testing it.
+
+## Receipt confirmation and conflict retries
+
+Version 2.0.15 gives pending transactions and conflict checks priority over
+background audits. With at least two proof workers, one stays available for
+this work. A change to the virtual chain wakes pending checks. The Signer
+retains a 200 ms fallback and Main retains a 250 ms idle fallback if events
+are unavailable. RPC latency and changes to the selected chain still affect
+confirmation times.
+
+A discarded Signer proof triggers a new acceptance check of the same
+transaction. An event alone cannot confirm a transaction or authorize
+another spend. Main still requires selected-chain evidence before releasing
+a reservation. A confirmed conflict can trigger a new attempt on a new job
+head while the job remains eligible.

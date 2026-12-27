@@ -9,15 +9,25 @@ pub struct Lane<T> {
     capacity: usize,
     active: BTreeMap<String, Receiver<T>>,
     disconnected: Vec<String>,
+    notify_dispatcher: bool,
 }
 
 impl<T: Send + 'static> Lane<T> {
+    /// Wake the dispatching thread for preparation and submission results.
+    pub fn new_notifying(capacity: usize) -> Self {
+        Self {
+            notify_dispatcher: true,
+            ..Self::new(capacity)
+        }
+    }
+
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
         Self {
             capacity,
             active: BTreeMap::new(),
             disconnected: Vec::new(),
+            notify_dispatcher: false,
         }
     }
 
@@ -38,10 +48,17 @@ impl<T: Send + 'static> Lane<T> {
             return false;
         }
         let (sender, receiver) = mpsc::sync_channel(1);
+        let dispatcher = self
+            .notify_dispatcher
+            .then(crate::runtime::Dispatcher::current);
         if std::thread::Builder::new()
             .name("oracle-collection".into())
             .spawn(move || {
-                let _ = sender.send(work());
+                if sender.send(work()).is_ok()
+                    && let Some(dispatcher) = dispatcher
+                {
+                    dispatcher.notify();
+                }
             })
             .is_err()
         {
@@ -363,6 +380,19 @@ mod tests {
         sync::{Arc, Barrier},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn idle_wake_publishes_lane_result_to_dispatcher() {
+        let mut lane = Lane::new_notifying(1);
+        assert!(lane.start("job".into(), || 42));
+        let start = Instant::now();
+        crate::runtime::wait_or_stop(
+            &std::sync::atomic::AtomicBool::new(false),
+            Duration::from_millis(250),
+        );
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(lane.poll(), vec![("job".into(), 42)]);
+    }
 
     #[test]
     fn three_hundred_tasks_complete_with_a_fixed_lane_capacity() {

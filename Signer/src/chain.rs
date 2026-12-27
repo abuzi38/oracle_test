@@ -100,6 +100,8 @@ impl Chain {
                     "accepted-DAG observation deadline elapsed after submission".into(),
                 ));
             }
+            // Observe before reading so a change during the scan cannot be lost.
+            let observed = self.rpc.chain_event_cursor();
             let first = self.accepted_block(&cursor, txid)?;
             if let Some(block) = first.accepted_block {
                 // A fresh view must still contain the same acceptance. This
@@ -126,7 +128,12 @@ impl Chain {
                     "accepted-DAG observation deadline elapsed after submission".into(),
                 ));
             }
-            std::thread::sleep(remaining.min(POLL_INTERVAL));
+            let timeout = remaining.min(POLL_INTERVAL);
+            if let Some(observed) = observed {
+                self.rpc.wait_for_chain_change(observed, timeout);
+            } else {
+                std::thread::sleep(timeout);
+            }
         }
     }
 
@@ -233,6 +240,75 @@ mod tests {
     struct RemovedAnchorRpc {
         scans: AtomicUsize,
         submits: AtomicUsize,
+    }
+
+    struct EventRpc {
+        chain: RemovedAnchorRpc,
+        waits: AtomicUsize,
+        signal: bool,
+    }
+
+    impl EventRpc {
+        fn new(signal: bool) -> Self {
+            Self {
+                chain: RemovedAnchorRpc {
+                    scans: AtomicUsize::new(0),
+                    submits: AtomicUsize::new(0),
+                },
+                waits: AtomicUsize::new(0),
+                signal,
+            }
+        }
+    }
+
+    impl Rpc for EventRpc {
+        fn call(&self, method: &str, request: &Value) -> Result<Value> {
+            self.chain.call(method, request)
+        }
+
+        fn chain_event_cursor(&self) -> Option<u64> {
+            // The first scan races a change to the selected chain.
+            Some(self.chain.scans.load(Ordering::SeqCst) as u64)
+        }
+
+        fn wait_for_chain_change(&self, observed: u64, timeout: Duration) -> bool {
+            assert_eq!(observed, 0, "capture the event generation before scanning");
+            assert_eq!(self.chain.scans.load(Ordering::SeqCst), 1);
+            assert!(timeout <= POLL_INTERVAL);
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            if !self.signal {
+                std::thread::sleep(timeout);
+            }
+            self.signal
+        }
+    }
+
+    #[test]
+    fn event_during_scan_and_timer_fallback_both_require_two_fresh_reads() {
+        for signal in [true, false] {
+            let rpc = Arc::new(EventRpc::new(signal));
+            let proof = Chain::new(rpc.clone())
+                .submit_and_observe(&json!({}), &"cc".repeat(32), Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(proof.accepting_block, "bb".repeat(32));
+            assert_eq!(rpc.waits.load(Ordering::SeqCst), 1);
+            assert_eq!(rpc.chain.submits.load(Ordering::SeqCst), 1);
+            assert_eq!(rpc.chain.scans.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[test]
+    fn missing_event_never_extends_deadline_or_resubmits() {
+        let rpc = Arc::new(EventRpc::new(false));
+        let result = Chain::new(rpc.clone()).submit_and_observe(
+            &json!({}),
+            &"cc".repeat(32),
+            Duration::from_millis(50),
+        );
+        assert!(matches!(result, Err(ChainError::Technical(_))));
+        assert_eq!(rpc.waits.load(Ordering::SeqCst), 1);
+        assert_eq!(rpc.chain.submits.load(Ordering::SeqCst), 1);
+        assert_eq!(rpc.chain.scans.load(Ordering::SeqCst), 1);
     }
 
     impl Rpc for RemovedAnchorRpc {

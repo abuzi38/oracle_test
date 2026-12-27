@@ -80,9 +80,10 @@ pub struct Worker {
     stake_preparing: Option<String>,
     cancel: Cancellation,
     proofs: ReconcilePool,
-    pending_inflight: BTreeSet<String>,
+    pending_inflight: BTreeMap<String, Instant>,
+    race_rechecks: BTreeMap<String, Instant>,
     conflict_inflight: BTreeSet<String>,
-    conflict_deferred: BTreeMap<String, Instant>,
+    conflict_deferred: BTreeMap<String, crate::conflict_retry::Retry>,
     next_conflict_offer_at: Instant,
     own_accepted_conflict_last_warning: BTreeMap<String, Instant>,
     next_own_conflict_cleanup_at: Instant,
@@ -138,8 +139,8 @@ impl Worker {
             chain,
             http,
             collections: Lane::new(api_limit),
-            preparations: Lane::new(rpc_limit),
-            submissions: Lane::new(signer_limit),
+            preparations: Lane::new_notifying(rpc_limit),
+            submissions: Lane::new_notifying(signer_limit),
             completed_submissions: VecDeque::new(),
             completed_collections: VecDeque::new(),
             completed_preparations: VecDeque::new(),
@@ -152,7 +153,8 @@ impl Worker {
             stake_preparing: None,
             cancel: Cancellation::default(),
             proofs,
-            pending_inflight: BTreeSet::new(),
+            pending_inflight: BTreeMap::new(),
+            race_rechecks: BTreeMap::new(),
             conflict_inflight: BTreeSet::new(),
             conflict_deferred: BTreeMap::new(),
             next_conflict_offer_at: Instant::now(),
@@ -176,6 +178,10 @@ impl Worker {
 
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    pub(crate) fn has_unresolved(&self) -> Result<bool> {
+        self.store.has_unresolved()
     }
 
     pub fn status(&self) -> Result<Value> {
@@ -207,6 +213,7 @@ impl Worker {
                     if !page.removed.is_empty() {
                         self.confirmed_audit_safe.clear();
                         self.registry.clear();
+                        self.conflict_deferred.clear();
                         self.scan_after = None;
                         self.scan_version = None;
                         self.reorg_generation = self
@@ -244,7 +251,7 @@ impl Worker {
                     acceptance,
                     ..
                 } => {
-                    self.pending_inflight.remove(&txid);
+                    let started = self.pending_inflight.remove(&txid);
                     if generation != self.reorg_generation {
                         continue;
                     }
@@ -256,6 +263,12 @@ impl Worker {
                         }
                         if let Some(proof) = pending_lookup_or_unresolved(&txid, acceptance) {
                             self.commit_acceptance(&txid, &job, &operation, proof)?;
+                            eprintln!(
+                                "{}",
+                                json!({"event":"oracle_main_pending_confirmed",
+                                "txid":txid,"operation":operation,
+                                "enqueue_to_commit_ms":started.map(|t|t.elapsed().as_millis())})
+                            );
                             progress = Some(Progress::Reconciled(txid));
                         }
                     }
@@ -310,7 +323,9 @@ impl Worker {
                         Ok(_) => {
                             self.own_accepted_conflict_last_warning.remove(&txid);
                             self.conflict_deferred
-                                .insert(txid, Instant::now() + Duration::from_secs(5));
+                                .entry(txid)
+                                .or_insert_with(|| crate::conflict_retry::Retry::new(&job, &head))
+                                .defer(Instant::now(), Some(&durable_cursor), false);
                         }
                         Err(error) => {
                             if is_expected_conflict_scan_race(&error) {
@@ -332,7 +347,13 @@ impl Worker {
                                 );
                             }
                             self.conflict_deferred
-                                .insert(txid, Instant::now() + Duration::from_secs(5));
+                                .entry(txid)
+                                .or_insert_with(|| crate::conflict_retry::Retry::new(&job, &head))
+                                .defer(
+                                    Instant::now(),
+                                    None,
+                                    is_expected_conflict_scan_race(&error),
+                                );
                         }
                     }
                 }
@@ -396,6 +417,30 @@ impl Worker {
             self.confirmed_unanchored.clear();
             self.unanchored_cursor = None;
         }
+        // A removed Signer proof requests one fresh read, never another send.
+        // Leave the hint queued while an older read is running or capacity is full.
+        for txid in self.race_rechecks.keys().cloned().collect::<Vec<_>>() {
+            if self.pending_inflight.contains_key(&txid) {
+                continue;
+            }
+            if let Some((_, _, anchor)) = self.store.pending_identity(&txid)? {
+                if !self.proofs.submit(ReconcileRequest::Pending {
+                    txid: txid.clone(),
+                    anchor,
+                    cursor: durable_cursor.clone(),
+                    generation: self.reorg_generation,
+                }) {
+                    break;
+                }
+                self.pending_inflight.insert(txid.clone(), Instant::now());
+                eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_proof_recheck","txid":txid,
+                    "race_to_enqueue_ms":self.race_rechecks[&txid].elapsed().as_millis()})
+                );
+            }
+            self.race_rechecks.remove(&txid);
+        }
         // Each turn offers one page of each kind; saturated candidates remain discoverable.
         let mut cursor_daa = None;
         let first = self.next_confirmed;
@@ -458,6 +503,8 @@ impl Worker {
                 }
             } else {
                 let page = self.store.pending_page(self.pending_cursor.as_deref(), 8)?;
+                // Do not spend a worker turn reading an empty second page for a single intent.
+                let single = self.pending_cursor.is_none() && page.len() == 1;
                 if page.is_empty() {
                     self.pending_cursor = None;
                 }
@@ -466,7 +513,7 @@ impl Worker {
                     let txid = entry.intent.txid.clone();
                     if entry.status == "prepared" {
                         self.store.cancel_prepared(&txid)?;
-                    } else if !self.pending_inflight.contains(&txid) {
+                    } else if !self.pending_inflight.contains_key(&txid) {
                         let request = ReconcileRequest::Pending {
                             txid: txid.clone(),
                             anchor: entry.intent.pre_submit_anchor.clone(),
@@ -476,14 +523,14 @@ impl Worker {
                         if !self.proofs.submit(request) {
                             break;
                         }
-                        self.pending_inflight.insert(txid.clone());
+                        self.pending_inflight.insert(txid.clone(), Instant::now());
                     }
                     if let Some(inputs) = conflict_inputs {
                         if !self.conflict_inflight.contains(&txid)
                             && !self
                                 .conflict_deferred
                                 .get(&txid)
-                                .is_some_and(|until| *until > Instant::now())
+                                .is_some_and(|retry| !retry.ready(Instant::now(), &durable_cursor))
                         {
                             let cursor = self
                                 .store
@@ -506,7 +553,7 @@ impl Worker {
                             }
                         }
                     }
-                    self.pending_cursor = Some(txid);
+                    self.pending_cursor = (!single).then_some(txid);
                 }
             }
         }
@@ -563,6 +610,7 @@ impl Worker {
     ) -> Result<()> {
         confirm_verified(&mut self.store, txid, operation, proof)?;
         self.own_accepted_conflict_last_warning.remove(txid);
+        self.conflict_deferred.remove(txid);
         stage_action(job, "journal_confirmed", txid, operation);
         // A newly confirmed block needs its own orphan audit before compaction.
         self.confirmed_pass_done = false;
@@ -572,8 +620,21 @@ impl Worker {
 
     /// Poll independent lanes, then dispatch a bounded number of due jobs.
     pub fn step(&mut self) -> Result<Progress> {
-        let reconciled = self.reconcile_pending()?;
         self.completed_submissions.extend(self.submissions.poll());
+        self.completed_submissions.retain(|(txid, reply)| {
+            if matches!(reply, Err(e) if e.is::<crate::acceptance::SignerAcceptanceRace>()) {
+                self.race_rechecks
+                    .entry(txid.clone())
+                    .or_insert_with(Instant::now);
+                eprintln!(
+                    "{}",
+                    json!({"event":"oracle_main_signer_proof_race","txid":txid})
+                );
+                return false;
+            }
+            true
+        });
+        let reconciled = self.reconcile_pending()?;
         self.completed_collections.extend(self.collections.poll());
         let prepared = self.preparations.poll();
         self.completed_preparations.extend(prepared);
@@ -613,6 +674,7 @@ impl Worker {
                 Ok(SubmissionOutcome::NotSubmitted(message)) => {
                     if let Some((job, operation, _)) = self.store.pending_identity(&txid)? {
                         commit_not_submitted(&mut self.store, &txid, &job, &operation)?;
+                        self.conflict_deferred.remove(&txid);
                         eprintln!(
                             "{}",
                             json!({"event":"oracle_main_signer_not_submitted","txid":txid,"job_id":job,"operation":operation,"reason":message})
@@ -621,12 +683,6 @@ impl Worker {
                     }
                 }
                 Ok(_) => {}
-                Err(error) if error.is::<crate::acceptance::SignerAcceptanceRace>() => {
-                    eprintln!(
-                        "{}",
-                        json!({"event":"oracle_main_signer_proof_race","txid":txid})
-                    );
-                }
                 Err(error) => eprintln!(
                     "{}",
                     json!({"event":"oracle_main_signer_error","txid":txid,"error":error.to_string()})
@@ -888,6 +944,12 @@ impl Worker {
         for row in &page.rows {
             last_offered = Some(crate::indexer::due_cursor(row));
             if pending_jobs.contains(&row.id) {
+                for (txid, retry) in &mut self.conflict_deferred {
+                    if retry.hint(Instant::now(), &row.id, &row.head) {
+                        stage(&row.id, "successor_seen", Some(txid));
+                        crate::runtime::Dispatcher::current().notify();
+                    }
+                }
                 continue;
             }
             if !head_available(&self.store, &pending_jobs, &row.id, &row.head)?
@@ -1975,3 +2037,7 @@ mod immediate_tests {
         assert!(store.mark_send_started(&txid).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "signer_race_tests.rs"]
+mod signer_race_tests;

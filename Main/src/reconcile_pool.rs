@@ -2,7 +2,10 @@
 use crate::recovery::{self, ChainAcceptance, SelectedConflictPage};
 use anyhow::{Result, ensure};
 use oracle_node::chain::rpc::Rpc;
-use std::sync::{Arc, Mutex, mpsc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, mpsc},
+};
 
 #[derive(Debug)]
 pub enum ReconcileRequest {
@@ -51,13 +54,85 @@ pub enum ReconcileResult {
     },
 }
 
+const MAX_PRIORITY_BURST: usize = 3;
+
+#[derive(Default)]
+struct Queue {
+    active: VecDeque<ReconcileRequest>,
+    audits: VecDeque<ReconcileRequest>,
+    burst: usize,
+    closed: bool,
+}
+
+impl Queue {
+    fn next(&mut self, active_only: bool) -> Option<ReconcileRequest> {
+        if active_only {
+            return self.active.pop_front();
+        }
+        // Shared workers alternate after a bounded burst. Each class stays FIFO.
+        if !self.audits.is_empty() && (self.active.is_empty() || self.burst >= MAX_PRIORITY_BURST) {
+            self.burst = 0;
+            return self.audits.pop_front();
+        }
+        let request = self.active.pop_front()?;
+        if !self.audits.is_empty() {
+            self.burst += 1;
+        }
+        Some(request)
+    }
+}
+
+#[derive(Default)]
+struct Requests {
+    queue: Mutex<Queue>,
+    shared: Condvar,
+    priority: Condvar,
+}
+
+impl Requests {
+    fn recv(&self, active_only: bool) -> Option<ReconcileRequest> {
+        let available = if active_only {
+            &self.priority
+        } else {
+            &self.shared
+        };
+        let mut queue = self.queue.lock().ok()?;
+        while !queue.closed {
+            if let Some(request) = queue.next(active_only) {
+                return Some(request);
+            }
+            queue = available.wait(queue).ok()?;
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Pending,
+    Conflict,
+    Audit,
+}
+
 /// The coordinator owns all journal writes. Results carry their original generation;
 /// callers must discard stale results and verify the journal identity before applying them.
 pub struct ReconcilePool {
-    requests: mpsc::SyncSender<ReconcileRequest>,
+    requests: Arc<Requests>,
     results: mpsc::Receiver<ReconcileResult>,
     capacity: usize,
-    inflight: usize,
+    inflight: [usize; 3],
+}
+
+impl Drop for ReconcilePool {
+    fn drop(&mut self) {
+        self.requests
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.requests.shared.notify_all();
+        self.requests.priority.notify_all();
+    }
 }
 
 impl ReconcilePool {
@@ -69,22 +144,24 @@ impl ReconcilePool {
             capacity >= workers && capacity <= 4096,
             "invalid reconciliation capacity"
         );
-        let (sender, receiver) = mpsc::sync_channel::<ReconcileRequest>(capacity);
-        let receiver = Arc::new(Mutex::new(receiver));
-        let (result_sender, results) = mpsc::channel();
+        let (result_sender, results) = mpsc::sync_channel(capacity);
+        // Construct before spawning so a partial startup also closes the queue.
+        let pool = Self {
+            requests: Arc::new(Requests::default()),
+            results,
+            capacity,
+            inflight: [0; 3],
+        };
         for index in 0..workers {
-            let receiver = Arc::clone(&receiver);
+            let receiver = Arc::clone(&pool.requests);
+            let active_only = workers > 1 && index == 0;
             let result_sender = result_sender.clone();
+            let dispatcher = crate::runtime::Dispatcher::current();
             let rpc = Arc::clone(&rpc);
             std::thread::Builder::new()
                 .name(format!("proof-{index}"))
                 .spawn(move || {
-                    loop {
-                        let request = match receiver.lock() {
-                            Ok(queue) => queue.recv(),
-                            Err(_) => return,
-                        };
-                        let Ok(request) = request else { return };
+                    while let Some(request) = receiver.recv(active_only) {
                         let result = match request {
                             ReconcileRequest::Pending {
                                 txid,
@@ -143,202 +220,81 @@ impl ReconcilePool {
                                 }
                             }
                         };
+                        // Routine audits can immediately enqueue more audits.
+                        let wake = matches!(
+                            result,
+                            ReconcileResult::Conflict { .. }
+                                | ReconcileResult::Pending {
+                                    acceptance: Ok(Some(_)),
+                                    ..
+                                }
+                        );
                         if result_sender.send(result).is_err() {
                             return;
+                        }
+                        if wake {
+                            dispatcher.notify();
                         }
                     }
                 })?;
         }
-        Ok(Self {
-            requests: sender,
-            results,
-            capacity,
-            inflight: 0,
-        })
+        Ok(pool)
     }
 
     /// False leaves the candidate with the caller for a later scheduling pass.
     pub fn submit(&mut self, request: ReconcileRequest) -> bool {
-        if self.inflight >= self.capacity {
+        let kind = match request {
+            ReconcileRequest::Pending { .. } => Kind::Pending,
+            ReconcileRequest::Conflict { .. } => Kind::Conflict,
+            ReconcileRequest::Confirmed { .. } => Kind::Audit,
+        };
+        // Include queued, executing and published results in the same bound.
+        // Leave one slot per class, with remaining slots shared. A two-slot
+        // pool reserves only Pending, and a single slot accepts any request.
+        let mut counts = self.inflight;
+        counts[kind as usize] += 1;
+        let reserved = match self.capacity {
+            1 => 0,
+            2 => usize::from(counts[Kind::Pending as usize] == 0),
+            _ => counts.iter().filter(|&&n| n == 0).count(),
+        };
+        if counts.iter().sum::<usize>() + reserved > self.capacity {
             return false;
         }
-        match self.requests.try_send(request) {
-            Ok(()) => {
-                self.inflight += 1;
-                true
-            }
-            Err(_) => false,
+        let Ok(mut queue) = self.requests.queue.lock() else {
+            return false;
+        };
+        if matches!(kind, Kind::Audit) {
+            queue.audits.push_back(request);
+        } else {
+            queue.active.push_back(request);
         }
+        self.inflight = counts;
+        drop(queue);
+        // An audit can only run on a shared worker.
+        if !matches!(kind, Kind::Audit) {
+            self.requests.priority.notify_one();
+        }
+        self.requests.shared.notify_one();
+        true
     }
+
     pub fn try_recv(&mut self) -> Option<ReconcileResult> {
         let result = self.results.try_recv().ok()?;
-        self.inflight -= 1;
+        let kind = match result {
+            ReconcileResult::Pending { .. } => Kind::Pending,
+            ReconcileResult::Conflict { .. } => Kind::Conflict,
+            ReconcileResult::Confirmed { .. } => Kind::Audit,
+        };
+        self.inflight[kind as usize] -= 1;
         Some(result)
     }
+
     pub fn inflight(&self) -> usize {
-        self.inflight
+        self.inflight.iter().sum()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rpc_limit::LimitedRpc;
-    use serde_json::{Value, json};
-    use std::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        time::{Duration, Instant},
-    };
-    struct Fast {
-        active: AtomicUsize,
-        peak: AtomicUsize,
-    }
-    impl Rpc for Fast {
-        fn call(&self, _: &str, _: &Value) -> Result<Value> {
-            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak.fetch_max(active, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(1));
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
-        }
-    }
-    #[test]
-    fn conflict_request_returns_original_identity_and_generation() {
-        let rpc = Arc::new(Fast {
-            active: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        });
-        let mut pool = ReconcilePool::new(rpc, 2, 1).unwrap();
-        let txid = "11".repeat(32);
-        let head = format!("{}:0", "22".repeat(32));
-        let cursor = "33".repeat(32);
-        assert!(pool.submit(ReconcileRequest::Conflict {
-            txid: txid.clone(),
-            head: head.clone(),
-            inputs: vec![head.clone()],
-            cursor: cursor.clone(),
-            generation: 7,
-        }));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(ReconcileResult::Conflict {
-                txid: found_txid,
-                head: found_head,
-                inputs: found_inputs,
-                cursor: found_cursor,
-                generation,
-                ..
-            }) = pool.try_recv()
-            {
-                assert_eq!(found_inputs, vec![head.clone()]);
-                assert_eq!(
-                    (found_txid, found_head, found_cursor, generation),
-                    (txid, head, cursor, 7)
-                );
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "conflict request did not complete"
-            );
-            std::thread::yield_now();
-        }
-    }
-
-    #[test]
-    fn completes_300_checks_with_bounded_work_and_preserved_generation() {
-        let rpc = Arc::new(Fast {
-            active: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        });
-        let mut pool = ReconcilePool::new(rpc.clone(), 4, 12).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let (mut sent, mut received) = (0, 0);
-        while received < 300 && Instant::now() < deadline {
-            while sent < 300
-                && pool.submit(ReconcileRequest::Confirmed {
-                    txid: format!("{sent:064x}"),
-                    block: "aa".repeat(32),
-                    generation: 7,
-                })
-            {
-                sent += 1;
-            }
-            assert!(pool.inflight() <= 12);
-            if let Some(result) = pool.try_recv() {
-                match result {
-                    ReconcileResult::Confirmed {
-                        generation,
-                        orphaned,
-                        ..
-                    } => {
-                        assert_eq!(generation, 7);
-                        assert!(!orphaned.unwrap());
-                    }
-                    _ => panic!("wrong result"),
-                }
-                received += 1;
-            } else {
-                std::thread::yield_now();
-            }
-        }
-        assert_eq!(received, 300);
-        assert!(rpc.peak.load(Ordering::SeqCst) <= 4);
-    }
-
-    struct HeldProof {
-        active: AtomicUsize,
-        release: AtomicBool,
-    }
-
-    impl Rpc for HeldProof {
-        fn call(&self, method: &str, _: &Value) -> Result<Value> {
-            match method {
-                "getVirtualChainFromBlock" => {
-                    self.active.fetch_add(1, Ordering::SeqCst);
-                    while !self.release.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Ok(json!({"removedChainBlockHashes":[],"addedChainBlockHashes":[]}))
-                }
-                "getSelectedTipHash" => Ok(json!({"selectedTipHash":"aa".repeat(32)})),
-                _ => anyhow::bail!("unexpected RPC method: {method}"),
-            }
-        }
-    }
-
-    #[test]
-    fn unresolved_proofs_leave_rpc_capacity_for_new_jobs() {
-        let held = Arc::new(HeldProof {
-            active: AtomicUsize::new(0),
-            release: AtomicBool::new(false),
-        });
-        let shared: Arc<dyn Rpc> = Arc::new(LimitedRpc::new(held.clone(), 4).unwrap());
-        let mut pool = ReconcilePool::new(Arc::clone(&shared), 4, 16).unwrap();
-        for i in 0..4 {
-            assert!(pool.submit(ReconcileRequest::Confirmed {
-                txid: format!("{i:064x}"),
-                block: "bb".repeat(32),
-                generation: 1,
-            }));
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while held.active.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(held.active.load(Ordering::SeqCst) >= 3);
-        // The fourth proof can enter only if the proof pool consumes every shared permit.
-        let fourth_deadline = Instant::now() + Duration::from_millis(100);
-        while held.active.load(Ordering::SeqCst) < 4 && Instant::now() < fourth_deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let coordinator = std::thread::spawn(move || {
-            let _ = sender.send(shared.call("getSelectedTipHash", &json!({})));
-        });
-        let live_result = receiver.recv_timeout(Duration::from_millis(100));
-        held.release.store(true, Ordering::SeqCst);
-        coordinator.join().unwrap();
-        assert!(live_result.is_ok(), "proof scans blocked the live RPC path");
-    }
-}
+#[path = "reconcile_pool_tests.rs"]
+mod tests;
