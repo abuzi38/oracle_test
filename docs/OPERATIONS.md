@@ -17,7 +17,7 @@ history.
 
 ```sh
 sudo ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -28,7 +28,7 @@ On a new host, import the existing wallet from an inherited file descriptor:
 
 ```sh
 ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem \
   --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
 ```
@@ -86,7 +86,7 @@ this operation.
 
 ```sh
 sudo ./bin/orakel-final adopt \
-  --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -101,7 +101,7 @@ journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u ora
 ## Manual update and rollback
 
 ```sh
-sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.16-linux-x86_64.tar.gz
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz
 sudo ./bin/orakel-final status
 ```
 
@@ -150,3 +150,14 @@ on that snapshot. It cancels any unsent reservation before rechecking the
 job. Main queries all distinct input addresses together for each of the two
 live checks. Each check independently verifies every input against a new
 response.
+
+## Background confirmation audits
+
+Version 2.0.17 uses a separate, persistent Kaspa RPC connection for historical
+confirmation checks. Both connections share Main's configured concurrency
+limit. Current receipts still require selected-chain evidence. A scan bounded
+by the durable cursor skips the redundant initial tip lookup.
+
+The Main event `oracle_main_pending_confirmed` records queue, scan, dispatch
+and commit durations in microseconds for the successful pass. These timings
+exclude earlier scans and the network wait for transaction acceptance.

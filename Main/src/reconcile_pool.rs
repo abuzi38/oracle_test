@@ -5,6 +5,7 @@ use oracle_node::chain::rpc::Rpc;
 use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, mpsc},
+    time::Instant,
 };
 
 #[derive(Debug)]
@@ -36,6 +37,8 @@ pub enum ReconcileResult {
         anchor: String,
         cursor: String,
         generation: u64,
+        scan_started: Instant,
+        scan_finished: Instant,
         acceptance: Result<Option<ChainAcceptance>>,
     },
     Conflict {
@@ -138,6 +141,17 @@ impl Drop for ReconcilePool {
 impl ReconcilePool {
     /// Proof workers stay below the shared RPC limit so live job work retains a permit.
     pub fn new(rpc: Arc<dyn Rpc>, rpc_limit: usize, capacity: usize) -> Result<Self> {
+        Self::with_audit_rpc(Arc::clone(&rpc), rpc, rpc_limit, capacity)
+    }
+
+    /// The caller shares one concurrency budget across both transports.
+    /// Only historical confirmation checks use the audit connection.
+    pub(crate) fn with_audit_rpc(
+        rpc: Arc<dyn Rpc>,
+        audit_rpc: Arc<dyn Rpc>,
+        rpc_limit: usize,
+        capacity: usize,
+    ) -> Result<Self> {
         ensure!((2..=32).contains(&rpc_limit), "invalid shared RPC capacity");
         let workers = (rpc_limit - 1).min(16);
         ensure!(
@@ -158,6 +172,7 @@ impl ReconcilePool {
             let result_sender = result_sender.clone();
             let dispatcher = crate::runtime::Dispatcher::current();
             let rpc = Arc::clone(&rpc);
+            let audit_rpc = Arc::clone(&audit_rpc);
             std::thread::Builder::new()
                 .name(format!("proof-{index}"))
                 .spawn(move || {
@@ -169,6 +184,7 @@ impl ReconcilePool {
                                 cursor,
                                 generation,
                             } => {
+                                let scan_started = Instant::now();
                                 let acceptance = recovery::find_accepted_through_cursor(
                                     rpc.as_ref(),
                                     &anchor,
@@ -180,6 +196,8 @@ impl ReconcilePool {
                                     anchor,
                                     cursor,
                                     generation,
+                                    scan_started,
+                                    scan_finished: Instant::now(),
                                     acceptance,
                                 }
                             }
@@ -189,7 +207,7 @@ impl ReconcilePool {
                                 generation,
                             } => {
                                 let orphaned =
-                                    recovery::accepting_block_orphaned(rpc.as_ref(), &block);
+                                    recovery::accepting_block_orphaned(audit_rpc.as_ref(), &block);
                                 ReconcileResult::Confirmed {
                                     txid,
                                     block,

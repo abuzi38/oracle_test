@@ -9,6 +9,10 @@ use std::{
 
 pub struct LimitedRpc {
     inner: Arc<dyn Rpc>,
+    budget: Arc<Budget>,
+}
+
+struct Budget {
     limit: usize,
     active: Mutex<usize>,
     available: Condvar,
@@ -19,12 +23,22 @@ impl LimitedRpc {
         ensure!((1..=32).contains(&limit), "invalid RPC concurrency limit");
         Ok(Self {
             inner,
-            limit,
-            active: Mutex::new(0),
-            available: Condvar::new(),
+            budget: Arc::new(Budget {
+                limit,
+                active: Mutex::new(0),
+                available: Condvar::new(),
+            }),
         })
     }
 
+    pub(crate) fn sibling(&self, inner: Arc<dyn Rpc>) -> Self {
+        Self {
+            inner,
+            budget: Arc::clone(&self.budget),
+        }
+    }
+}
+impl Budget {
     fn acquire(&self) -> Permit<'_> {
         let mut active = self
             .active
@@ -42,7 +56,7 @@ impl LimitedRpc {
 }
 
 struct Permit<'a> {
-    owner: &'a LimitedRpc,
+    owner: &'a Budget,
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
@@ -58,7 +72,7 @@ impl Drop for Permit<'_> {
 
 impl Rpc for LimitedRpc {
     fn call(&self, method: &str, request: &Value) -> Result<Value> {
-        let _permit = self.acquire();
+        let _permit = self.budget.acquire();
         self.inner.call(method, request)
     }
     fn chain_event_cursor(&self) -> Option<u64> {
@@ -110,10 +124,11 @@ mod tests {
             peak: AtomicUsize::new(0),
         });
         let rpc = Arc::new(LimitedRpc::new(fake.clone(), 3).unwrap());
+        let audit = Arc::new(rpc.sibling(fake.clone()));
         let barrier = Arc::new(Barrier::new(13));
         let threads: Vec<_> = (0..12)
             .map(|i| {
-                let rpc = Arc::clone(&rpc);
+                let rpc = Arc::clone(if i % 2 == 0 { &rpc } else { &audit });
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();

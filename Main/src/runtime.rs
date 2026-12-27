@@ -24,7 +24,10 @@ pub fn run(config: Config) -> Result<()> {
     // V2 accepted-transaction pages can exceed the generic 8 MiB RPC default.
     // Proof workers remain bounded by the shared RPC lane limit.
     let rpc = rpc::shared_with_response_limit(&config.rpc_address, 32 * 1024 * 1024)?;
-    let mut worker = Worker::new(config.clone(), rpc.clone())?;
+    // A long historical chain query can occupy the per-connection handler
+    // for the same RPC that verifies new receipts. Keep one stream for audits.
+    let audit = rpc::shared_with_response_limit(&config.rpc_address, 32 * 1024 * 1024)?;
+    let mut worker = Worker::with_audit_rpc(config.clone(), rpc.clone(), audit)?;
     let chain_wake = crate::chain_wake::ChainWake::new(rpc.clone())?;
     let index_wake = crate::index_wake::IndexWake::new(&config.indexer_db)?;
     let mut off_chain_since = None;

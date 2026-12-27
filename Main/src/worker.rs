@@ -105,11 +105,26 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(config: Config, rpc: Arc<dyn Rpc>) -> Result<Self> {
-        let rpc: Arc<dyn Rpc> = Arc::new(LimitedRpc::new(rpc, config.lanes.rpc)?);
+        Self::with_audit_rpc(config, rpc.clone(), rpc)
+    }
+
+    pub(crate) fn with_audit_rpc(
+        config: Config,
+        rpc: Arc<dyn Rpc>,
+        audit_rpc: Arc<dyn Rpc>,
+    ) -> Result<Self> {
+        let live = LimitedRpc::new(rpc, config.lanes.rpc)?;
+        let audit = Arc::new(live.sibling(audit_rpc));
+        let rpc: Arc<dyn Rpc> = Arc::new(live);
         let indexer = IndexerReader::open(&config.indexer_db)?;
         let store = Store::open(&config.journal_db)?;
         let proof_workers = (config.lanes.rpc - 1).min(16);
-        let proofs = ReconcilePool::new(Arc::clone(&rpc), config.lanes.rpc, proof_workers * 4)?;
+        let proofs = ReconcilePool::with_audit_rpc(
+            Arc::clone(&rpc),
+            audit,
+            config.lanes.rpc,
+            proof_workers * 4,
+        )?;
         let api_limit = config.lanes.api;
         let rpc_limit = config.lanes.rpc;
         let signer_limit = config.lanes.signer;
@@ -254,9 +269,12 @@ impl Worker {
                     txid,
                     anchor,
                     generation,
+                    scan_started,
+                    scan_finished,
                     acceptance,
                     ..
                 } => {
+                    let received = Instant::now();
                     let started = self.pending_inflight.remove(&txid);
                     if generation != self.reorg_generation {
                         continue;
@@ -273,6 +291,10 @@ impl Worker {
                                 "{}",
                                 json!({"event":"oracle_main_pending_confirmed",
                                 "txid":txid,"operation":operation,
+                                "queue_us":started.map(|t|scan_started.saturating_duration_since(t).as_micros()),
+                                "scan_us":scan_finished.duration_since(scan_started).as_micros(),
+                                "dispatch_us":received.duration_since(scan_finished).as_micros(),
+                                "commit_us":received.elapsed().as_micros(),
                                 "enqueue_to_commit_ms":started.map(|t|t.elapsed().as_millis())})
                             );
                             progress = Some(Progress::Reconciled(txid));

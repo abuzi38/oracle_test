@@ -34,7 +34,8 @@ fn idle_wake_for_conflict_but_not_unresolved_or_audit() {
         generation: 1,
     }));
     assert!(pool.submit(ReconcileRequest::Pending {
-        txid: txid.clone(),
+        // Force a lookup error independently of any optional tip reads.
+        txid: "invalid".into(),
         anchor: anchor.clone(),
         cursor: anchor.clone(),
         generation: 1,
@@ -389,4 +390,123 @@ fn pending_overtakes_queued_audits_without_starvation() {
         }
     }
     assert_eq!(order, [0, 3, 4, 5, 1, 6, 7, 8, 2]);
+}
+
+/// Hold the historical response inside a synthetic serialized transport.
+/// Only release the transport after the live requests have had a chance to finish.
+struct SerializedSession {
+    stream: Mutex<()>,
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Rpc for SerializedSession {
+    fn call(&self, method: &str, request: &Value) -> Result<Value> {
+        let _stream = self.stream.lock().unwrap();
+        if method == "getVirtualChainFromBlock" && request["startHash"] == "bb".repeat(32) {
+            self.entered.send(())?;
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))?;
+        } else if method == "getVirtualChainFromBlockV2" {
+            return Ok(
+                json!({"removedChainBlockHashes": [], "addedChainBlockHashes": [],
+                "chainBlockAcceptedTransactions": []}),
+            );
+        }
+        Accepted.call(method, request)
+    }
+}
+
+fn session() -> (Arc<SerializedSession>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, observed) = mpsc::channel();
+    let (release, blocker) = mpsc::channel();
+    (
+        Arc::new(SerializedSession {
+            stream: Mutex::new(()),
+            entered,
+            release: Mutex::new(blocker),
+        }),
+        observed,
+        release,
+    )
+}
+
+#[test]
+fn separate_audit_stream_keeps_pending_and_conflict_live_until_audit_resumes() {
+    let (live, live_entered, live_release) = session();
+    let (historical, historical_entered, historical_release) = session();
+    let mut pool = ReconcilePool::with_audit_rpc(live, historical, 3, 8).unwrap();
+    assert!(pool.submit(audit(1)));
+    // Wait for the audit to hold a stream, even if it is misrouted.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let used_audit = loop {
+        if historical_entered.try_recv().is_ok() {
+            break true;
+        }
+        if live_entered.try_recv().is_ok() {
+            break false;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert!(pool.submit(pending(2)));
+    let head = format!("{}:0", "44".repeat(32));
+    assert!(pool.submit(ReconcileRequest::Conflict {
+        txid: "11".repeat(32),
+        head: head.clone(),
+        inputs: vec![head],
+        cursor: "aa".repeat(32),
+        generation: 3
+    }));
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while received.len() < 2 && Instant::now() < deadline {
+        if let Some(result) = pool.try_recv() {
+            received.push(result);
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    let release = if used_audit {
+        historical_release
+    } else {
+        live_release
+    };
+    release.send(()).unwrap();
+    assert!(
+        matches!(
+            received.as_slice(),
+            [
+                ReconcileResult::Pending {
+                    generation: 2,
+                    acceptance: Ok(Some(_)),
+                    ..
+                },
+                ReconcileResult::Conflict {
+                    generation: 3,
+                    scan: Ok(_),
+                    ..
+                }
+            ]
+        ),
+        "live proofs were blocked by the audit: {received:?}"
+    );
+    assert!(used_audit);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while pool.inflight() > 0 {
+        assert!(Instant::now() < deadline);
+        if let Some(result) = pool.try_recv() {
+            assert!(matches!(
+                result,
+                ReconcileResult::Confirmed {
+                    generation: 1,
+                    orphaned: Ok(false),
+                    ..
+                }
+            ));
+        }
+        std::thread::yield_now();
+    }
 }

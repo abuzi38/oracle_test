@@ -340,7 +340,12 @@ fn scan_with_budget(
 ) -> Result<Option<String>> {
     let started = Instant::now();
     ensure!(started.elapsed() < budget, "accepted chain scan timed out");
-    let mut tip = selected_tip(rpc)?;
+    // A durable cursor already fixes the boundary. Empty pages still need
+    // a fresh tip below to distinguish a stalled scan from a reached tip.
+    let mut tip = match required_cursor {
+        Some(cursor) => cursor.to_owned(),
+        None => selected_tip(rpc)?,
+    };
     ensure!(started.elapsed() < budget, "accepted chain scan timed out");
     let mut cursor = anchor.to_owned();
     let mut found = None;
@@ -625,6 +630,8 @@ mod tests {
 
     struct CursorPastSampledTip {
         tip_reads: AtomicUsize,
+        scans: AtomicUsize,
+        orphan_checks: AtomicUsize,
     }
 
     impl Rpc for CursorPastSampledTip {
@@ -634,30 +641,24 @@ mod tests {
             let cursor = "cc".repeat(32);
             match method {
                 "getSelectedTipHash" => {
-                    let tip = if self.tip_reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                        accepting
-                    } else {
-                        cursor
-                    };
-                    Ok(json!({"selectedTipHash":tip}))
+                    self.tip_reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"selectedTipHash":cursor}))
                 }
                 "getVirtualChainFromBlock"
                     if request["startHash"] == anchor
                         && request["includeAcceptedTransactionIds"] == true =>
                 {
-                    Ok(json!({
-                        "addedChainBlockHashes":[accepting.clone(),cursor.clone()],
-                        "removedChainBlockHashes":[],
-                        "acceptedTransactionIds":[
-                            {"acceptingBlockHash":accepting,"acceptedTransactionIds":["ee".repeat(32)]},
-                            {"acceptingBlockHash":cursor,"acceptedTransactionIds":[]}
-                        ]
-                    }))
+                    let mut blocks = vec![accepting, cursor];
+                    if self.scans.fetch_add(1, Ordering::SeqCst) > 0 {
+                        blocks.push("dd".repeat(32));
+                    }
+                    Ok(cursor_page(blocks))
                 }
                 "getVirtualChainFromBlock"
                     if request["startHash"] == cursor
                         && request["includeAcceptedTransactionIds"] == false =>
                 {
+                    self.orphan_checks.fetch_add(1, Ordering::SeqCst);
                     Ok(json!({"addedChainBlockHashes":[],"removedChainBlockHashes":[]}))
                 }
                 "getBlock" if request["hash"] == accepting => {
@@ -672,6 +673,8 @@ mod tests {
     fn cursor_proof_accepts_same_block_when_tip_moves_past_cursor() {
         let rpc = CursorPastSampledTip {
             tip_reads: AtomicUsize::new(0),
+            scans: AtomicUsize::new(0),
+            orphan_checks: AtomicUsize::new(0),
         };
         let proof = find_accepted_through_cursor(
             &rpc,
@@ -683,7 +686,9 @@ mod tests {
         .unwrap();
         assert_eq!(proof.accepting_block, "bb".repeat(32));
         assert_eq!(proof.acceptance_daa_score, 42);
-        assert_eq!(rpc.tip_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(rpc.scans.load(Ordering::SeqCst), 2);
+        assert_eq!(rpc.orphan_checks.load(Ordering::SeqCst), 2);
+        assert_eq!(rpc.tip_reads.load(Ordering::SeqCst), 0);
     }
 
     #[test]
