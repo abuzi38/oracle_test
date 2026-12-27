@@ -67,6 +67,8 @@ pub struct Worker {
     http: HttpWorker,
     collections: Lane<CollectionResult>,
     preparations: Lane<PreparationResult>,
+    preview: successor::Preview,
+    preview_rpc: Arc<dyn Rpc>,
     submissions: Lane<Result<SubmissionOutcome>>,
     completed_submissions: VecDeque<(String, Result<SubmissionOutcome>)>,
     completed_collections: VecDeque<(String, CollectionResult)>,
@@ -114,6 +116,7 @@ impl Worker {
         audit_rpc: Arc<dyn Rpc>,
     ) -> Result<Self> {
         let live = LimitedRpc::new(rpc, config.lanes.rpc)?;
+        let preview_rpc = live.preview();
         let audit = Arc::new(live.sibling(audit_rpc));
         let rpc: Arc<dyn Rpc> = Arc::new(live);
         let indexer = IndexerReader::open(&config.indexer_db)?;
@@ -156,6 +159,8 @@ impl Worker {
             http,
             collections: Lane::new(api_limit),
             preparations: Lane::new_notifying(rpc_limit),
+            preview: successor::Preview::new(),
+            preview_rpc,
             submissions: Lane::new_notifying(signer_limit),
             completed_submissions: VecDeque::new(),
             completed_collections: VecDeque::new(),
@@ -235,6 +240,7 @@ impl Worker {
                         self.confirmed_audit_safe.clear();
                         self.registry.clear();
                         self.conflict_deferred.clear();
+                        self.preview.clear();
                         self.scan_after = None;
                         self.scan_version = None;
                         self.reorg_generation = self
@@ -336,6 +342,7 @@ impl Worker {
                             self.own_accepted_conflict_last_warning.remove(&txid);
                             let proof = page.conflict.expect("checked above");
                             self.store.mark_selected_conflict(&txid, &proof)?;
+                            self.preview.observe(&txid, &proof);
                             stage(&job, "foreign_input_spend_selected", Some(&txid));
                             self.conflict_deferred.remove(&txid);
                         }
@@ -578,6 +585,9 @@ impl Worker {
                                 },
                             ) {
                                 self.conflict_inflight.insert(txid.clone());
+                                if let Some(retry) = self.conflict_deferred.get_mut(&txid) {
+                                    retry.scan_started();
+                                }
                             }
                         }
                     }
@@ -637,6 +647,7 @@ impl Worker {
         proof: ChainAcceptance,
     ) -> Result<()> {
         confirm_verified(&mut self.store, txid, operation, proof)?;
+        self.preview.discard(txid);
         self.own_accepted_conflict_last_warning.remove(txid);
         self.conflict_deferred.remove(txid);
         stage_action(job, "journal_confirmed", txid, operation);
@@ -725,6 +736,7 @@ impl Worker {
                 Ok(SubmissionOutcome::NotSubmitted(message)) => {
                     if let Some((job, operation, _)) = self.store.pending_identity(&txid)? {
                         commit_not_submitted(&mut self.store, &txid, &job, &operation)?;
+                        self.preview.discard(&txid);
                         self.conflict_deferred.remove(&txid);
                         eprintln!(
                             "{}",
@@ -840,7 +852,10 @@ impl Worker {
                         match self.indexer.version().and_then(|latest| {
                             self.indexer.read_job(&id, &result.key.head, &latest)
                         }) {
-                            Ok(current) if is_stale_preparation(&error, current.is_some()) => {}
+                            Ok(current) if is_stale_preparation(&error, current.is_some()) => {
+                                // A stale head must not delay the next open projection.
+                                continue;
+                            }
                             Ok(_) => report_job_error(&id, &error),
                             Err(read_error) => report_job_error(&id, &read_error),
                         }
@@ -1038,6 +1053,8 @@ impl Worker {
                         crate::runtime::Dispatcher::current().notify();
                     }
                 }
+                // A failed preview is a cache miss, never a recovery failure.
+                let _ = self.preview_successor(row, &version);
                 continue;
             }
             if !head_available(&self.store, &pending_jobs, &row.id, &row.head)?
@@ -1136,6 +1153,27 @@ impl Worker {
                 if record.phase == 1 && (stake_busy || self.stake_preparing.is_some()) {
                     self.registry.set_stake_ready(&key, true);
                     self.registry.requeue(&key);
+                    continue;
+                }
+                if record.phase == 1
+                    && self.store.has_confirmed_receipt(&key.id)?
+                    && let Some(work) = self.preview.take(&key, &frozen)
+                    && work.intent["admission"]["current_daa"]
+                        .as_u64()
+                        .is_some_and(|at| at <= daa)
+                {
+                    stage(&key.id, "preview_reused", Some(&work.txid));
+                    self.stake_preparing = Some(key.id.clone());
+                    self.completed_preparations.push_back((
+                        key.id.clone(),
+                        PreparationResult {
+                            key,
+                            phase: 1,
+                            manifest_hash: frozen.manifest_hash,
+                            work: Ok(Some(work)),
+                        },
+                    ));
+                    crate::runtime::Dispatcher::current().notify();
                     continue;
                 }
                 if !self.preparations.has_capacity() {
@@ -2137,3 +2175,6 @@ mod signer_race_tests;
 #[cfg(test)]
 #[path = "cursor_retry_tests.rs"]
 mod cursor_retry_tests;
+
+#[path = "successor.rs"]
+mod successor;

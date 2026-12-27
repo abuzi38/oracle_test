@@ -17,7 +17,7 @@ history.
 
 ```sh
 sudo ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -28,7 +28,7 @@ On a new host, import the existing wallet from an inherited file descriptor:
 
 ```sh
 ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem \
   --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
 ```
@@ -86,7 +86,7 @@ this operation.
 
 ```sh
 sudo ./bin/orakel-final adopt \
-  --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -101,7 +101,7 @@ journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u ora
 ## Manual update and rollback
 
 ```sh
-sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.17-linux-x86_64.tar.gz
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.18-linux-x86_64.tar.gz
 sudo ./bin/orakel-final status
 ```
 
@@ -161,3 +161,18 @@ by the durable cursor skips the redundant initial tip lookup.
 The Main event `oracle_main_pending_confirmed` records queue, scan, dispatch
 and commit durations in microseconds for the successful pass. These timings
 exclude earlier scans and the network wait for transaction acceptance.
+
+## Admission retries
+
+Main can build one unsigned admission in memory while it verifies a competing
+spend. It uses the frozen observation and an existing receipt. The preview
+does not release reservations, write an intent or contact the Signer.
+A confirmed competing spend must match the old job output and the exact
+successor. Main still requires a blue score difference greater than ten.
+Both live input checks, the journal reservation and Signer validation apply
+to every submission.
+
+The stages `preview_started`, `preview_ready` and `preview_miss` reference
+the earlier attempt. `preview_reused` identifies the new unsigned candidate
+entering the standard checks. Late or invalid previews fall back to normal
+preparation. A preview expires after five seconds without delaying a retry.

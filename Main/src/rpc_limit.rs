@@ -31,6 +31,10 @@ impl LimitedRpc {
         })
     }
 
+    pub(crate) fn preview(&self) -> Arc<dyn Rpc> {
+        Arc::new(PreviewRpc(self.sibling(self.inner.clone())))
+    }
+
     pub(crate) fn sibling(&self, inner: Arc<dyn Rpc>) -> Self {
         Self {
             inner,
@@ -38,6 +42,23 @@ impl LimitedRpc {
         }
     }
 }
+// Optional work must never queue for the last available live RPC permit.
+struct PreviewRpc(LimitedRpc);
+impl Rpc for PreviewRpc {
+    fn call(&self, method: &str, request: &Value) -> Result<Value> {
+        let budget = &self.0.budget;
+        let mut active = budget
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        ensure!(*active + 1 < budget.limit, "no spare preview capacity");
+        *active += 1;
+        let _permit = Permit { owner: budget };
+        drop(active);
+        self.0.inner.call(method, request)
+    }
+}
+
 impl Budget {
     fn acquire(&self) -> Permit<'_> {
         let mut active = self
@@ -115,6 +136,22 @@ mod tests {
         fn wait_for_chain_change(&self, observed: u64, _: Duration) -> bool {
             observed == 12
         }
+    }
+
+    #[test]
+    fn optional_preview_leaves_a_slot_for_live_proofs() {
+        let fake = Arc::new(Fake {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let rpc = LimitedRpc::new(fake.clone(), 2).unwrap();
+        let preview = rpc.preview();
+        let held = rpc.budget.acquire();
+        assert!(preview.call("ok", &Value::Null).is_err());
+        assert_eq!(fake.peak.load(Ordering::SeqCst), 0);
+        assert!(rpc.call("ok", &Value::Null).is_ok());
+        drop(held);
+        assert!(preview.call("ok", &Value::Null).is_ok());
     }
 
     #[test]
