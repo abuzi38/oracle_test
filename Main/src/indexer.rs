@@ -342,7 +342,7 @@ impl JobRecord {
         ensure!(
             matches!(
                 manifest["profile"].as_str(),
-                Some("oracle-fifty-atomic/2" | "oracle-fifty-atomic/3")
+                Some("oracle-fifty-atomic/2" | "oracle-fifty-atomic/3" | "oracle-fifty-atomic/4")
             ),
             "unsupported Indexer job profile"
         );

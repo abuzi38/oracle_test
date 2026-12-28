@@ -41,6 +41,47 @@ impl PreparedWork {
     }
 }
 
+/// A low offer may only finish an existing, matching receipt. The worker
+/// additionally checks the durable receipt proof before dispatch and submission.
+pub(crate) struct Offer {
+    pub reward: u64,
+    pub manifest_hash: String,
+    pub admission_only: bool,
+}
+
+impl Offer {
+    pub fn allows(&self, action: Action) -> bool {
+        !self.admission_only || action == Action::Admit
+    }
+}
+
+/// The adapter must be selected by the pinned cell, never by the manifest.
+pub(crate) fn bound_offer(
+    adapter: &fifty::FiftyAdapter,
+    cell: &ChainCell,
+    manifest: &Value,
+    floor: u64,
+) -> Result<Offer> {
+    let reward = adapter.reward(cell)?;
+    ensure!(
+        cell.actor == fifty::JOB
+            && adapter.profile() == manifest["profile"]
+            && reward == oracle_node::fifty_manifest::reward_sompi(manifest)?,
+        "job terms differ"
+    );
+    let manifest_hash = oracle_node::fifty_manifest::hash(manifest)?;
+    ensure!(
+        matches!(cell.state.get("manifestHash"), Some(ArtifactValue::Bytes(hash))
+            if hex::encode(hash) == manifest_hash),
+        "job does not commit to this manifest"
+    );
+    Ok(Offer {
+        reward,
+        manifest_hash,
+        admission_only: reward < floor,
+    })
+}
+
 pub fn prepare(
     config: &Config,
     rpc: Arc<dyn Rpc>,
@@ -64,6 +105,15 @@ pub fn prepare(
     let live = ChainVerifier::new(Arc::clone(&rpc)).refresh_job(&record)?;
     let adapter = fifty::adapter_for_cell(&live.job)?;
     let view = adapter.validate_job(&live.job)?;
+    let offer = bound_offer(
+        &adapter,
+        &live.job,
+        &record.manifest,
+        config.min_reward_sompi,
+    )?;
+    if offer.admission_only && record.phase != 1 {
+        return Ok(None);
+    }
     let job_birth_daa = if record.phase == 0 {
         live.job.utxo.block_daa_score
     } else {
@@ -108,6 +158,11 @@ pub fn prepare(
     else {
         return Ok(None);
     };
+    // A missing or orphaned receipt must never turn a continuation into
+    // a second paid receipt when the operator has raised the floor.
+    if !offer.allows(action) {
+        return Ok(None);
+    }
     if action == Action::Activate
         && live.job.state.get("authorityKind") != Some(&ArtifactValue::Int(0))
     {
@@ -191,6 +246,7 @@ pub fn prepare(
             &config.node_key,
             live.job.utxo.amount,
             successor,
+            offer.reward,
         )?;
         Some(live.job.utxo.amount)
     } else {
@@ -212,7 +268,7 @@ pub fn prepare(
     }))
 }
 
-fn recommended_fee_milli(estimate: &Value) -> Result<u64> {
+pub(crate) fn recommended_fee_milli(estimate: &Value) -> Result<u64> {
     use num_traits::ToPrimitive;
     let raw = &estimate["estimate"]["priorityBucket"]["feerate"];
     ensure!(raw.is_string() || raw.is_number(), "fee estimate missing");

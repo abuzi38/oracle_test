@@ -105,6 +105,41 @@ impl SignerClient {
         Ok(())
     }
 
+    pub(crate) fn quote_return(&self, request: &Value) -> Result<(String, u64)> {
+        let reply =
+            self.exchange(&serde_json::json!({"operation":"receipt_quote","request":request}))?;
+        let v: Value = serde_json::from_slice(&reply)?;
+        ensure!(
+            v["ok"] == true && v["result"]["broadcast"] == false,
+            "receipt quote declined"
+        );
+        let id = v["result"]["txid"]
+            .as_str()
+            .context("missing receipt quote ID")?;
+        ensure!(hex32(id), "invalid receipt quote");
+        Ok((
+            id.into(),
+            v["result"]["fee_sompi"]
+                .as_str()
+                .context("missing fee")?
+                .parse()?,
+        ))
+    }
+
+    pub(crate) fn submit_return(
+        &self,
+        request: &Value,
+        id: &str,
+        fee: u64,
+    ) -> Result<AcceptedProof> {
+        let reply=self.exchange(&serde_json::json!({"operation":"receipt_return","request":request,"quoted_txid":id,"quoted_fee":fee.to_string()}))?;
+        let SignerResponse::Accepted(proof) = parse_reply(&reply, id)? else {
+            anyhow::bail!("receipt result unresolved")
+        };
+        ensure!(proof.fee_sompi == fee, "receipt fee differs");
+        Ok(proof)
+    }
+
     fn exchange(&self, request: &Value) -> Result<Vec<u8>> {
         let mut frame = serde_json::to_vec(request)?;
         frame.push(b'\n');

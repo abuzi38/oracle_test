@@ -16,5 +16,5 @@ pub use kaspa as chain;
 pub use operations::{cli, config, logging, setup};
 pub use sources::http;
 pub use transactions::{
-    covenant_common, fifty, fifty_cli, fifty_v2, fifty_v3, job_builder, signer, stake_v5,
+    covenant_common, fifty, fifty_cli, fifty_v2, fifty_v3, fifty_v4, job_builder, signer, stake_v5,
 };

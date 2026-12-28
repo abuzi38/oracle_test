@@ -2,6 +2,7 @@ pub mod chain;
 pub mod config;
 pub mod ipc;
 pub mod oracle;
+pub mod reclaim_preflight;
 pub mod service;
 pub mod token;
 pub mod transaction;

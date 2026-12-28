@@ -117,6 +117,7 @@ fn run_case(initial: Initial) -> Result<()> {
         node_key: "11".repeat(32),
         stake_descriptor: Value::Null,
         source_credentials_path: None,
+        min_reward_sompi: 100000000,
         max_fee_sompi: 1000000,
         poll_interval_ms: 250,
         lanes: LaneLimits::default(),

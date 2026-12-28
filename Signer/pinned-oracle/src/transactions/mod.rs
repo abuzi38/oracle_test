@@ -8,6 +8,7 @@ pub mod fifty;
 pub mod fifty_cli;
 pub mod fifty_v2;
 pub mod fifty_v3;
+pub mod fifty_v4;
 pub mod job_builder;
 pub mod signer;
 pub mod stake_v5;

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 /// Authenticates job genesis and successors using the Oracle Node's pinned programs.
 pub struct Recognizer {
-    adapters: [FiftyAdapter; 2],
+    adapters: [FiftyAdapter; 3],
 }
 
 impl Recognizer {
@@ -16,6 +16,7 @@ impl Recognizer {
         let adapters = [
             oracle_node::fifty_v2::embedded()?,
             oracle_node::fifty_v3::embedded()?,
+            oracle_node::fifty_v4::embedded()?,
         ];
         for adapter in &adapters {
             adapter.builder()?;
@@ -67,8 +68,9 @@ impl Recognizer {
             let profile = &row["manifest"]["profile"];
             ensure!(
                 oracle_node::fifty_manifest::is_supported(profile)
-                    && oracle_node::fifty_manifest::uses_server_clock(profile)
-                        == adapter.uses_server_clock(),
+                    && profile == adapter.profile()
+                    && oracle_node::fifty_manifest::reward_sompi(&row["manifest"])?
+                        == adapter.reward(&previous)?,
                 "stored job manifest/program profile differs"
             );
             let previous_view = adapter.validate_job(&previous)?;
@@ -123,13 +125,14 @@ impl Recognizer {
             return Ok(updates);
         };
         for adapter in &self.adapters {
-            if oracle_node::fifty_manifest::uses_server_clock(&manifest["profile"])
-                != adapter.uses_server_clock()
-            {
+            if manifest["profile"] != adapter.profile() {
                 continue;
             }
             for (cell, origin) in adapter.discover_jobs(&manifest, tx, meta.acceptance_daa_score)? {
                 let view = adapter.validate_job(&cell)?;
+                if adapter.reward(&cell)? != oracle_node::fifty_manifest::reward_sompi(&manifest)? {
+                    continue;
+                }
                 // Starting at the live cursor must not import a pre-existing
                 // job merely because a later transaction repeats its manifest.
                 if view.phase != 0 {

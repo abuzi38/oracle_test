@@ -397,6 +397,12 @@ use smt::{NodeTree, record_leaf};
 
 /// Select only an exact pinned script/state match; state hints alone never select a program.
 pub fn adapter_for_cell(cell: &ChainCell) -> Result<FiftyAdapter> {
+    if cell.state.contains_key("rewardSompi") {
+        let adapter = crate::fifty_v4::embedded()?;
+        adapter.validate_cell(cell)?;
+        adapter.reward(cell)?;
+        return Ok(adapter);
+    }
     let current = crate::fifty_v3::embedded()?;
     if current.validate_cell(cell).is_ok() {
         return Ok(current);

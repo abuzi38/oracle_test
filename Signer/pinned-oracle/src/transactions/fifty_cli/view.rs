@@ -166,7 +166,7 @@ pub(super) fn capabilities(r: &Value) -> Result<Value> {
     ];
     operations.push("fifty-prepare-anchor-reclaim");
     let mut output = json!({"profile":profile,
-"supported_profiles":[crate::fifty_manifest::PROFILE_V2,crate::fifty_manifest::PROFILE_V3],
+"supported_profiles":[crate::fifty_manifest::PROFILE_V2,crate::fifty_manifest::PROFILE_V3,crate::fifty_manifest::PROFILE_V4],
 "stake_protocol":5,
 "ready":true,
 "operations":operations,

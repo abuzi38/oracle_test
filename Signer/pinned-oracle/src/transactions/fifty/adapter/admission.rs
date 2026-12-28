@@ -158,7 +158,7 @@ impl FiftyAdapter {
                 r.job
                     .utxo
                     .amount
-                    .checked_sub(REWARD)
+                    .checked_sub(self.reward(&r.job)?)
                     .context("pool empty")?,
             )
             .actor_output(
@@ -167,7 +167,7 @@ impl FiftyAdapter {
                 CovenantBinding::new(3, sid),
                 r.receipt.utxo.amount,
             )
-            .output(p2pk(node)?, None, REWARD)
+            .output(p2pk(node)?, None, self.reward(&r.job)?)
             .output(
                 r.funding.change_script.clone(),
                 None,

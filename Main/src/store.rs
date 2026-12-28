@@ -72,6 +72,9 @@ impl Store {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              PRAGMA foreign_keys=ON;
+             CREATE TABLE IF NOT EXISTS job_prices (
+                 job_id TEXT PRIMARY KEY, reward INTEGER NOT NULL CHECK(reward BETWEEN 100000000 AND 200000000)
+             );
              CREATE TABLE IF NOT EXISTS observations (
                  job_id TEXT NOT NULL, node_key TEXT NOT NULL,
                  manifest_hash TEXT NOT NULL, query_at INTEGER NOT NULL,
@@ -97,6 +100,11 @@ impl Store {
                  missing_since_daa INTEGER
              );
              CREATE INDEX IF NOT EXISTS not_submitted_job_head ON not_submitted_intents(job_id,head_outpoint,operation);
+             CREATE TABLE IF NOT EXISTS receipt_returns (
+                 admission TEXT PRIMARY KEY, funding TEXT NOT NULL UNIQUE,
+                 txid TEXT NOT NULL UNIQUE, fee INTEGER NOT NULL,
+                 anchor TEXT NOT NULL, accepted TEXT
+             );
              CREATE TABLE IF NOT EXISTS reservations (
                  outpoint TEXT PRIMARY KEY, txid TEXT NOT NULL REFERENCES intents(txid) ON DELETE CASCADE
              );
@@ -204,7 +212,22 @@ impl Store {
     }
 
     /// False means another exact intent owns at least one requested input.
+    pub fn expected_reward(&self, txid: &str) -> Result<u64> {
+        Ok(self.db.query_row("SELECT COALESCE(p.reward,?2) FROM intents i LEFT JOIN job_prices p ON p.job_id=i.job_id WHERE i.txid=?1 AND i.operation='admit'",params![txid,REWARD_SOMPI],|r|r.get(0))?)
+    }
     pub fn reserve_intent(&mut self, intent: &PreparedIntent, inputs: &[String]) -> Result<bool> {
+        self.reserve_priced(intent, inputs, REWARD_SOMPI)
+    }
+    pub fn reserve_priced(
+        &mut self,
+        intent: &PreparedIntent,
+        inputs: &[String],
+        reward: u64,
+    ) -> Result<bool> {
+        ensure!(
+            (100_000_000..=REWARD_SOMPI).contains(&reward),
+            "invalid reward"
+        );
         ensure!(
             !intent.txid.is_empty() && !intent.job_id.is_empty(),
             "intent identity missing"
@@ -235,6 +258,16 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO job_prices(job_id,reward) VALUES(?,?)",
+            params![intent.job_id, reward],
+        )?;
+        let agreed: u64 = tx.query_row(
+            "SELECT reward FROM job_prices WHERE job_id=?",
+            [&intent.job_id],
+            |r| r.get(0),
+        )?;
+        ensure!(agreed == reward, "job reward changed");
         let terminal: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM not_submitted_intents WHERE txid=?)",
             [&intent.txid],
@@ -282,7 +315,7 @@ impl Store {
             ensure!(!outpoint.is_empty(), "empty input outpoint");
             let owner: Option<String> = tx
                 .query_row(
-                    "SELECT txid FROM reservations WHERE outpoint=?",
+                    "SELECT txid FROM reservations WHERE outpoint=?1 UNION SELECT txid FROM receipt_returns WHERE funding=?1",
                     [outpoint],
                     |row| row.get(0),
                 )
@@ -385,6 +418,11 @@ impl Store {
                 |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
             )
             .context("intent not awaiting confirmation")?;
+        let expected: u64 = if operation == "admit" {
+            tx.query_row("SELECT COALESCE(p.reward,?2) FROM intents i LEFT JOIN job_prices p ON p.job_id=i.job_id WHERE i.txid=?1",params![txid,REWARD_SOMPI],|r|r.get(0))?
+        } else {
+            0
+        };
         if operation == "admit" {
             let unsigned: Value = serde_json::from_str(&unsigned_json)?;
             let previous = previous_pool.context("admission previous pool missing")?;
@@ -393,13 +431,11 @@ impl Store {
                 .context("admission next pool missing")?;
             let next = next_raw.parse::<u64>()?;
             ensure!(next.to_string() == next_raw, "noncanonical admission pool");
-            crate::worker::validate_admission_reward(&unsigned, &node_key, previous, next)?;
+            crate::worker::validate_admission_reward(
+                &unsigned, &node_key, previous, next, expected,
+            )?;
         }
-        let expected = if operation == "admit" {
-            REWARD_SOMPI
-        } else {
-            0
-        };
+
         ensure!(
             proof.reward_sompi == expected,
             "accepted reward differs from operation"
@@ -812,6 +848,15 @@ impl Store {
         self.db.query_row("SELECT job_id,operation,pre_submit_anchor FROM intents WHERE txid=? AND status='send_started'", [txid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(Into::into)
     }
 
+    pub(crate) fn for_reclaim(&self, txid: &str) -> Result<ConfirmedIntent> {
+        let row=self.db.query_row("SELECT job_id,operation,head_outpoint,pre_submit_anchor,node_key,admission_previous_pool_sompi,unsigned_json,accepting_block,acceptance_daa,reward_sompi FROM intents WHERE txid=? AND status='confirmed'",[txid],|r|{
+            Ok((PreparedIntent{txid:txid.into(),job_id:r.get(0)?,operation:r.get(1)?,head_outpoint:r.get(2)?,pre_submit_anchor:r.get(3)?,node_key:r.get(4)?,admission_previous_pool_sompi:r.get(5)?,unsigned_transaction:Value::Null},r.get::<_,String>(6)?,AcceptedProof{accepting_block:r.get(7)?,acceptance_daa_score:r.get(8)?,reward_sompi:r.get(9)?}))
+        })?;
+        let (mut intent, raw, proof) = row;
+        intent.unsigned_transaction = serde_json::from_str(&raw)?;
+        Ok(ConfirmedIntent { intent, proof })
+    }
+
     pub fn confirmed_block(&self, txid: &str) -> Result<Option<String>> {
         self.db
             .query_row(
@@ -825,7 +870,7 @@ impl Store {
 
     pub fn reserved_outpoints(&self) -> Result<BTreeSet<String>> {
         let mut stmt = self.db.prepare(
-            "SELECT outpoint FROM reservations UNION SELECT r.outpoint FROM released_reservations r LEFT JOIN conflicts c ON c.txid=r.txid WHERE c.txid IS NULL",
+            "SELECT funding FROM receipt_returns UNION SELECT outpoint FROM reservations UNION SELECT r.outpoint FROM released_reservations r LEFT JOIN conflicts c ON c.txid=r.txid WHERE c.txid IS NULL",
         )?;
         Ok(stmt
             .query_map([], |row| row.get::<_, String>(0))?

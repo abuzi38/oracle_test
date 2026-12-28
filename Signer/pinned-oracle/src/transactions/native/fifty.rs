@@ -219,11 +219,7 @@ pub(super) fn build(request: &Value, key: &Keypair) -> Result<Value> {
         }
         // Execute again against finalized compute/storage metadata before releasing.
         let mut result = json!({
-        "profile":if adapter.uses_server_clock(){
-            crate::fifty_manifest::PROFILE_V3
-        }else{
-            crate::fifty_manifest::PROFILE_V2
-        },
+        "profile":adapter.profile(),
         "txid":tx.id().to_string(),
         "unsigned_transaction":unsigned_transaction,
         "signature_slots":signature_slots,
@@ -401,7 +397,7 @@ pub(crate) fn preview(request: &Value, node_key: &str) -> Result<Value> {
             .map(|(input, entry)| proof(&input.previous_outpoint, entry))
             .collect::<Vec<_>>();
         return Ok(json!({
-            "profile":if adapter.uses_server_clock(){crate::fifty_manifest::PROFILE_V3}else{crate::fifty_manifest::PROFILE_V2},
+            "profile":adapter.profile(),
             "transaction":rpc(&prepared.transaction),
             "input_utxos":inputs,
             "fee_sompi":fee.to_string(),

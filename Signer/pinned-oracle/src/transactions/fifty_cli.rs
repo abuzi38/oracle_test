@@ -44,7 +44,7 @@ pub fn run(r: &Value) -> Result<Value> {
             Ok(json!({"manifest":m,
 "manifest_hash":crate::fifty_manifest::hash(m)?,
 "activation_payload_hex":hex::encode(protocol::canonical(m)?),
-"reward_sompi":"200000000",
+"reward_sompi":crate::fifty_manifest::reward_sompi(m)?.to_string(),
 "max_answers":50,
 "pool_sompi":"10000000000",
 "job_anchor_sompi":"100000000",

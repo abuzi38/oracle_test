@@ -69,6 +69,11 @@ impl Store {
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  hash TEXT UNIQUE NOT NULL, parent TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS receipt_closures (
+                 anchor TEXT NOT NULL REFERENCES anchors(hash) ON DELETE CASCADE,
+                 id TEXT NOT NULL, phase INTEGER NOT NULL CHECK(phase IN (2,4)),
+                 value TEXT NOT NULL, PRIMARY KEY(id,phase)
+             );
              CREATE TABLE IF NOT EXISTS undo (
                  anchor TEXT NOT NULL, id TEXT NOT NULL, prior_phase INTEGER,
                  prior_value TEXT, PRIMARY KEY(anchor,id),
@@ -181,6 +186,22 @@ impl Store {
 
     /// Apply one accepted anchor, including empty anchors, atomically with the cursor.
     pub fn apply_anchor(&mut self, anchor: &str, updates: &[JobUpdate]) -> Result<()> {
+        self.apply_with_closures(anchor, updates, &[])
+    }
+
+    pub(crate) fn full_jobs(&self) -> Result<Vec<Value>> {
+        let mut stmt=self.db.prepare("SELECT value FROM receipt_closures a WHERE phase=2 AND NOT EXISTS(SELECT 1 FROM receipt_closures b WHERE b.id=a.id AND b.phase=4)")?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .map(|s| Ok(serde_json::from_str(&s?)?))
+            .collect()
+    }
+
+    pub(crate) fn apply_with_closures(
+        &mut self,
+        anchor: &str,
+        updates: &[JobUpdate],
+        closures: &[(String, u8, Value)],
+    ) -> Result<()> {
         validate_hash(anchor)?;
         let tx = self
             .db
@@ -195,6 +216,15 @@ impl Store {
             "INSERT INTO anchors(hash,parent) VALUES(?,?)",
             params![anchor, parent],
         )?;
+        for (id, phase, value) in closures {
+            validate_id(id)?;
+            let raw = serde_json::to_string(value)?;
+            ensure!(raw.len() <= 4 * 1024 * 1024, "oversized job closure");
+            tx.execute(
+                "INSERT INTO receipt_closures(anchor,id,phase,value) VALUES(?,?,?,?)",
+                params![anchor, id, phase, raw],
+            )?;
+        }
         let mut original = std::collections::BTreeMap::new();
         for update in updates {
             let id = match update {
@@ -399,4 +429,26 @@ fn bump_revision(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         [next.to_string()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    #[test]
+    fn reclaim_closure_follows_anchor_rollback() -> Result<()> {
+        let mut store = Store::open_memory()?;
+        let (a, b, c) = ("11".repeat(32), "22".repeat(32), "33".repeat(32));
+        store.initialize(&a)?;
+        let v = serde_json::json!({"id":"job"});
+        store.apply_with_closures(&b, &[], &[("job".into(), 2, v.clone())])?;
+        assert_eq!(store.full_jobs()?, vec![v.clone()]);
+        assert!(store.current_jobs()?.is_empty());
+        store.apply_with_closures(&c, &[], &[("job".into(), 4, v.clone())])?;
+        assert!(store.full_jobs()?.is_empty());
+        store.rewind(&[c], &b)?;
+        assert_eq!(store.full_jobs()?, vec![v]);
+        store.rewind(&[b], &a)?;
+        assert!(store.full_jobs()?.is_empty());
+        Ok(())
+    }
 }

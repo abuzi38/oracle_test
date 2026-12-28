@@ -65,7 +65,7 @@ impl FiftyAdapter {
             "genesis change owner"
         );
         let kind = if r.caller_id == [0; 32] { 0i64 } else { 1 };
-        let st = state! {
+        let mut st = state! {
             data: initial_data(),
             network: r.network.to_vec(),
             manifestHash: hash(&r.manifest).to_vec(),
@@ -75,6 +75,13 @@ impl FiftyAdapter {
             walletOwner: r.wallet_owner.to_vec(),
             callerId: r.caller_id.to_vec()
         };
+        if self.profile() == crate::fifty_manifest::PROFILE_V4 {
+            let manifest = serde_json::from_slice(&r.manifest)?;
+            st.insert(
+                "rewardSompi".into(),
+                ArtifactValue::Int(crate::fifty_manifest::reward_sompi(&manifest)? as i64),
+            );
+        }
         let pledge = state! {
             authorityKind: kind,
             walletOwner: r.wallet_owner.to_vec(),

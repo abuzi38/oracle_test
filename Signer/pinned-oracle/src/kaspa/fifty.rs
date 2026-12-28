@@ -44,7 +44,9 @@ impl Chain {
     pub(crate) fn fifty_updates(&self, store: &Store, events: &[Value]) -> Result<Vec<Value>> {
         let legacy = crate::fifty_v2::embedded()?;
         let current = crate::fifty_v3::embedded()?;
+        let four = crate::fifty_v4::embedded()?;
         let profiles = [
+            (crate::fifty_manifest::PROFILE_V4, &four),
             (crate::fifty_manifest::PROFILE_V2, &legacy),
             (crate::fifty_manifest::PROFILE_V3, &current),
         ];
@@ -113,11 +115,7 @@ impl Chain {
                 let adapter = crate::fifty::adapter_for_cell(&previous)?;
                 let previous_view = adapter.validate_job(&previous)?;
                 adapter.validate_manifest(&record["manifest"])?;
-                let profile = if adapter.uses_server_clock() {
-                    crate::fifty_manifest::PROFILE_V3
-                } else {
-                    crate::fifty_manifest::PROFILE_V2
-                };
+                let profile = adapter.profile();
                 record["profile"] = json!(profile);
                 let mut next = adapter
                     .derive_job_successor(&previous, &tx, daa)

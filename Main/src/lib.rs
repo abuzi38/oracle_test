@@ -6,6 +6,8 @@ mod conflict_retry;
 mod index_wake;
 pub mod indexer;
 pub mod preparation;
+pub mod receipt_return;
+pub mod reclaim;
 pub mod reconcile_pool;
 pub mod recovery;
 pub mod rpc_limit;

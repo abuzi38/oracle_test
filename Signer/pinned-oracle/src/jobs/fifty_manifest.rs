@@ -6,12 +6,25 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, str::FromStr};
 pub const PROFILE_V2: &str = "oracle-fifty-atomic/2";
 pub const PROFILE_V3: &str = "oracle-fifty-atomic/3";
+pub const PROFILE_V4: &str = "oracle-fifty-atomic/4";
+pub fn reward_sompi(manifest: &Value) -> Result<u64> {
+    match manifest["profile"].as_str() {
+        Some(PROFILE_V4) => manifest["reward_sompi"]
+            .as_u64()
+            .filter(|r| (100_000_000..=200_000_000).contains(r))
+            .context("Fifty4 requires an integer reward of 1 to 2 KAS"),
+        Some(PROFILE_V2 | PROFILE_V3) if manifest.get("reward_sompi").is_none() => {
+            Ok(crate::fifty::REWARD)
+        }
+        _ => anyhow::bail!("unsupported reward profile"),
+    }
+}
 pub const PROFILE: &str = PROFILE_V3;
 pub fn is_supported(profile: &Value) -> bool {
-    matches!(profile.as_str(), Some(PROFILE_V2 | PROFILE_V3))
+    matches!(profile.as_str(), Some(PROFILE_V2 | PROFILE_V3 | PROFILE_V4))
 }
 pub fn uses_server_clock(profile: &Value) -> bool {
-    profile == PROFILE_V3
+    profile == PROFILE_V3 || profile == PROFILE_V4
 }
 pub const SOURCE_POLICY: &str = "random-successful-source";
 pub fn validate(manifest: &Value) -> Result<()> {
@@ -27,8 +40,9 @@ pub fn validate(manifest: &Value) -> Result<()> {
             "sources",
             "source_policy",
         ],
-        &[],
+        &["reward_sompi"],
     )?;
+    reward_sompi(manifest)?;
     ensure!(
         is_supported(&manifest["profile"]) && manifest["network"] == "kaspa-mainnet",
         "unsupported fifty profile/network"
@@ -64,13 +78,17 @@ pub fn validate(manifest: &Value) -> Result<()> {
     Ok(())
 }
 pub fn make_manifest(settings: &Value, key: &str, nonce: &str) -> Result<Value> {
-    protocol::fields(settings, &["name", "query_at", "sources"], &["profile"])?;
+    protocol::fields(
+        settings,
+        &["name", "query_at", "sources"],
+        &["profile", "reward_sompi"],
+    )?;
     let profile = settings
         .get("profile")
         .map(|value| value.as_str().context("profile must be text"))
         .transpose()?
         .unwrap_or(PROFILE);
-    let manifest = json!({
+    let mut manifest = json!({
     "profile":profile,
     "network":"kaspa-mainnet",
     "name":settings[
@@ -86,6 +104,9 @@ pub fn make_manifest(settings: &Value, key: &str, nonce: &str) -> Result<Value> 
     ],
     "source_policy":SOURCE_POLICY
     });
+    if let Some(reward) = settings.get("reward_sompi") {
+        manifest["reward_sompi"] = reward.clone();
+    }
     validate(&manifest)?;
     Ok(manifest)
 }

@@ -39,7 +39,7 @@ pub(crate) fn initial_job_candidates(manifest: &serde_json::Value) -> Result<Job
         .context("query_at overflow")?;
     let n = manifest["sources"].as_array().context("sources")?.len() as i64;
     let network = crate::governance::network_id("kaspa-mainnet").to_vec();
-    let base = state! {
+    let mut base = state! {
         data: initial_data(),
         network: network,
         manifestHash: hash(&raw).to_vec(),
@@ -49,6 +49,12 @@ pub(crate) fn initial_job_candidates(manifest: &serde_json::Value) -> Result<Job
         walletOwner: owner,
         callerId: vec![0;32]
     };
+    if manifest["profile"] == crate::fifty_manifest::PROFILE_V4 {
+        base.insert(
+            "rewardSompi".into(),
+            ArtifactValue::Int(crate::fifty_manifest::reward_sompi(manifest)? as i64),
+        );
+    }
     Ok(JobCandidates {
         states: vec![base],
         journals: HashSet::new(),

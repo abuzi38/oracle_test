@@ -1,0 +1,51 @@
+import "./oracle_fifty.ag";
+
+// One-way observer: reads complete individual records from an authentic closed
+// job while Job.inspect preserves its entire state and native value.
+state ClosedReadState {
+    pubkey owner;
+    cov_id jobId;
+    int recordIndex;
+    byte[121] lastRecord;
+    byte[41] lastMedian;
+    int lastPhase;
+    bool read;
+}
+actor Reader owns ClosedReadState {
+    entry read() observes job by self.jobId {
+        inputs { cell: OracleFifty::Job, }
+        outputs { cell: OracleFifty::Job, }
+    } emits next: Reader {
+        require(!read);
+        require(this.activeInputIndex == 1);
+        require(OpCovInputCount(self.cov_id) == 1 && OpCovOutputCount(self.cov_id) == 1);
+        require(OpAuthOutputIdx(1,0) == 1);
+        require(OpCovInputCount(jobId) == 1 && OpCovOutputCount(jobId) == 1);
+        require(OpCovInputIdx(jobId,0) == 0 && OpCovOutputIdx(jobId,0) == 0);
+        Job50State observed = state(job.inputs.cell);
+        int phase = unsigned(observed.data[0]);
+        require(phase == 2 || phase == 3 || phase == 4);
+        int count = int(byte[8](observed.data.slice(1,9)));
+        require(count > 0 && count <= 50);
+        require(recordIndex >= 0 && recordIndex < count);
+        byte[121] record = byte[121](observed.data.slice(122+recordIndex*121,122+(recordIndex+1)*121));
+        byte[41] median = byte[41](observed.data.slice(81,122));
+        require job.outputs become { cell <- OracleFifty::Job(observed), };
+        require(next.value == self.value);
+        ClosedReadState updated = ClosedReadState {
+            owner:owner,jobId:jobId,recordIndex:recordIndex,lastRecord:record,
+            lastMedian:median,lastPhase:phase,read:true
+        };
+        become next <- Reader(updated);
+    }
+    entry reclaim(sig ownerSig,int outputIndex) emits none {
+        byte[] signature = byte[](ownerSig);
+        require(signature.length == 65 && signature[64] == 0x01);
+        require(checkSig(ownerSig,owner));
+        require(OpCovInputCount(self.cov_id) == 1 && OpCovOutputCount(self.cov_id) == 0);
+        require(outputIndex >= 0 && outputIndex < tx.outputs.length);
+        require(tx.outputs[outputIndex].value == self.value);
+        require(tx.outputs[outputIndex].scriptPubKey == byte[](new ScriptPubKeyP2PK(owner)));
+    }
+}
+app ClosedReader { actor Reader; }

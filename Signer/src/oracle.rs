@@ -72,7 +72,10 @@ fn prepare(request: &Value, wallet: &Wallet, rpc: Arc<dyn Rpc>, config: &Config)
         .as_str()
         .context("Oracle profile missing")?;
     ensure!(
-        matches!(profile, "oracle-fifty-atomic/2" | "oracle-fifty-atomic/3"),
+        matches!(
+            profile,
+            "oracle-fifty-atomic/2" | "oracle-fifty-atomic/3" | "oracle-fifty-atomic/4"
+        ),
         "unsupported Oracle profile"
     );
     let intent = request["intent"]

@@ -17,7 +17,7 @@ history.
 
 ```sh
 sudo ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.20-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -28,7 +28,7 @@ On a new host, import the existing wallet from an inherited file descriptor:
 
 ```sh
 ./bin/orakel-final install \
-  --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.20-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem \
   --wallet-import-fd 3 3< /root/protected-oracle-wallet.json
 ```
@@ -54,6 +54,34 @@ sudo ./bin/orakel-final status
 Stake funding and creation are explicit wallet operations; the installer does
 not spend funds on its own. Keep the accepted descriptor and public wallet
 identity with operational records, never in the release archive.
+
+## Set a minimum reward for new jobs
+
+Each node compares the gross reward per accepted answer with its own floor.
+An offer equal to the floor qualifies. A lower offer is skipped before source
+collection or receipt creation. This rule does not estimate profit or deduct
+network fees. The fee ceiling remains separate.
+
+Existing configurations without `min_reward_sompi` default to 1 KAS
+(100000000 sompi). Updates retain the Main configuration. For a new node,
+the optional `activate --min-reward-kas` flag sets the floor at activation.
+On an existing node, use the matching release manager. To require
+1.25 KAS, wait until active jobs finish and run
+
+```sh
+sudo /opt/orakel-final/current/bin/orakel-final set-min-reward --kas 1.25
+sudo systemctl restart orakel-final-main.service
+sudo /opt/orakel-final/current/bin/orakel-final status
+```
+
+The setter accepts a positive KAS amount with up to eight decimal places.
+Status reports the configured value. Main reads it on startup. A confirmed
+receipt may still be completed for its original answer after a change.
+Use `--kas 1` to restore the default and restart Main.
+
+Fifty4 currently funds rewards from 1 to 2 KAS. Fifty2 and Fifty3 pay 2 KAS.
+A floor above 2 KAS skips all new jobs under those profiles. A lower floor
+does not authorize an offer outside the job contract's rules.
 
 ## Explicit wallet operations
 
@@ -86,7 +114,7 @@ this operation.
 
 ```sh
 sudo ./bin/orakel-final adopt \
-  --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz \
+  --release /path/to/orakel-final-2.0-v2.0.20-linux-x86_64.tar.gz \
   --public-key /path/to/trusted-release-key.pem
 sudo ./bin/orakel-final status
 ```
@@ -101,7 +129,7 @@ journalctl -u orakel-final-indexer.service -u orakel-final-signer.service -u ora
 ## Manual update and rollback
 
 ```sh
-sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz
+sudo ./bin/orakel-final update --release /path/to/orakel-final-2.0-v2.0.20-linux-x86_64.tar.gz
 sudo ./bin/orakel-final status
 ```
 
@@ -111,6 +139,11 @@ switching services. It keeps wallet credentials, configuration, databases,
 SQLite WAL/SHM files, and logs outside the versioned release directory. It
 does not retry a `send_started` transaction; Main reconciles the recorded
 transaction with the accepted DAG after restart.
+
+Older Main versions may reject an explicit `min_reward_sompi` field, even
+when set to 1 KAS. Use the installed 2.0.20 manager for rollback. Its
+preflight checks the target image against your configuration before stopping
+services. Keep the current version if the compatibility check fails.
 
 For a compatible previous version, use `rollback --release` with its original
 archive. Rollback switches code and images while retaining the current durable
@@ -181,3 +214,11 @@ The optional background task can wait up to 120 ms in total for spare RPC
 capacity. It always leaves a permit for live checks. Main never waits for a
 preview to finish. The event `oracle_main_preview_result` records the task
 duration and a fixed result category without transaction payloads.
+
+## Receipt recovery
+
+The update does not enable automatic spending. The dedicated administrator
+command `reclaim-once` needs explicit opt-in and a persistent private proof
+directory. Its first pass records an activation DAA score. Only newer receipts
+with verified closure evidence qualify. The fee cap is 0.15 KAS per recovery.
+Keep the proof database with your durable records. No timer is installed.

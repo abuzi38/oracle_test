@@ -12,6 +12,40 @@ impl FiftyAdapter {
     }
     /// Classify the exact pinned Job program, never a manifest or state hint.
     pub fn uses_server_clock(&self) -> bool {
+        self.profile() != crate::fifty_manifest::PROFILE_V2
+    }
+    pub fn profile(&self) -> &'static str {
+        use crate::fifty_manifest::*;
+        static FOUR: std::sync::OnceLock<Artifact> = std::sync::OnceLock::new();
+        if self.artifacts.first()
+            == Some(FOUR.get_or_init(|| {
+                serde_json::from_slice(include_bytes!(
+                    "../../../contracts/fifty-v4/artifacts/job/artifact.json"
+                ))
+                .expect("pinned Fifty4 artifact")
+            }))
+        {
+            PROFILE_V4
+        } else if self.is_three() {
+            PROFILE_V3
+        } else {
+            PROFILE_V2
+        }
+    }
+    pub fn reward(&self, job: &ChainCell) -> Result<u64> {
+        if self.profile() == crate::fifty_manifest::PROFILE_V4 {
+            let r = u64::try_from(int(&job.state, "rewardSompi")?)?;
+            ensure!((KAS..=REWARD).contains(&r), "invalid job reward");
+            Ok(r)
+        } else {
+            ensure!(
+                !job.state.contains_key("rewardSompi"),
+                "legacy reward override"
+            );
+            Ok(REWARD)
+        }
+    }
+    fn is_three(&self) -> bool {
         static JOB: std::sync::OnceLock<Option<Artifact>> = std::sync::OnceLock::new();
         JOB.get_or_init(|| {
             serde_json::from_slice(include_bytes!(
@@ -26,7 +60,7 @@ impl FiftyAdapter {
         if self.uses_server_clock() {
             crate::fifty_manifest::validate(manifest)?;
             ensure!(
-                manifest["profile"] == crate::fifty_manifest::PROFILE_V3,
+                manifest["profile"] == self.profile(),
                 "manifest and pinned Job profile differ"
             );
         } else if let Some(profile) = manifest.get("profile") {
@@ -152,7 +186,7 @@ impl FiftyAdapter {
         let amount = if view.phase >= 3 {
             KAS
         } else {
-            101 * KAS - count as u64 * REWARD
+            101 * KAS - count as u64 * self.reward(c)?
         };
         ensure!(c.utxo.amount == amount, "job pool amount");
         Ok(view)

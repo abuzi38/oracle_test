@@ -881,6 +881,20 @@ impl Worker {
             {
                 continue;
             }
+            // Also covers cached successor previews and cursor retries. A
+            // receipt can lose its confirmation while preparation is in flight.
+            let reward = oracle_node::fifty_manifest::reward_sompi(&current.manifest)?;
+            if reward < self.config.min_reward_sompi
+                && !paid_admission(
+                    &self.store,
+                    &self.config.node_key,
+                    &id,
+                    &result.manifest_hash,
+                    &work,
+                )?
+            {
+                continue;
+            }
             if !self.submissions.has_capacity() {
                 self.deferred
                     .insert(id, Instant::now() + Duration::from_millis(250));
@@ -946,7 +960,7 @@ impl Worker {
             if !head_operation_available(&self.store, &id, &result.key.head, work.action_name())? {
                 continue;
             }
-            if !self.store.reserve_intent(&durable, &input_ids)? {
+            if !self.store.reserve_priced(&durable, &input_ids, reward)? {
                 self.deferred
                     .insert(id, Instant::now() + Duration::from_millis(250));
                 continue;
@@ -1128,6 +1142,29 @@ impl Worker {
                     continue;
                 }
             };
+            let Ok(offer) = preparation::bound_offer(
+                &adapter,
+                &record.cell,
+                &record.manifest,
+                self.config.min_reward_sompi,
+            ) else {
+                self.registry.finish(&key);
+                continue;
+            };
+            // Only already paid work can pass a newly raised minimum. Never
+            // collect a fresh answer or start a new receipt for such a job.
+            if offer.admission_only
+                && !can_resume(
+                    &self.store,
+                    &key.id,
+                    &self.config.node_key,
+                    record.phase,
+                    &offer.manifest_hash,
+                )?
+            {
+                self.registry.finish(&key);
+                continue;
+            }
             if !adapter.uses_server_clock() {
                 let Some(query_at) = record.manifest["query_at"].as_u64() else {
                     self.registry.finish(&key);
@@ -1289,7 +1326,7 @@ fn confirm_verified(
             accepting_block: proof.accepting_block,
             acceptance_daa_score: proof.acceptance_daa_score,
             reward_sompi: if operation == "admit" {
-                oracle_node::fifty::REWARD
+                store.expected_reward(txid)?
             } else {
                 0
             },
@@ -1472,6 +1509,47 @@ pub enum Action {
     Admit,
 }
 
+fn can_resume(store: &Store, id: &str, node: &str, phase: u8, manifest_hash: &str) -> Result<bool> {
+    Ok(phase == 1
+        && store.has_confirmed_receipt(id)?
+        && store
+            .frozen(id, node)?
+            .is_some_and(|f| f.manifest_hash == manifest_hash))
+}
+
+fn paid_admission(
+    store: &Store,
+    node: &str,
+    id: &str,
+    manifest_hash: &str,
+    work: &PreparedWork,
+) -> Result<bool> {
+    if work.action != Action::Admit || work.job_id != id {
+        return Ok(false);
+    }
+    let Some(frozen) = store.frozen(id, node)? else {
+        return Ok(false);
+    };
+    let admission = &work.intent["admission"];
+    if frozen.manifest_hash != manifest_hash
+        || admission["value"] != json!(fifty::parse_decimal(&frozen.selected_value)?.as_slice())
+    {
+        return Ok(false);
+    }
+    // Output 2 of the pinned receipt transaction is the carrier. Checking
+    // only the job ID would also accept a different node's receipt.
+    let point: fifty::Origin = serde_json::from_value(admission["receipt"]["outpoint"].clone())?;
+    if point.index != 2 {
+        return Ok(false);
+    }
+    let txid = point.transaction_id.to_string();
+    if store.confirmed_block(&txid)?.is_none() {
+        return Ok(false);
+    }
+    let receipt = store.for_reclaim(&txid)?.intent;
+    Ok(receipt.operation == "receipt" && receipt.node_key == node && receipt.job_id == id)
+}
+
 fn offer_due_job(
     registry: &mut Registry,
     store: &Store,
@@ -1567,19 +1645,24 @@ pub fn choose_action(state: &Eligibility) -> Result<Option<Action>> {
     }))
 }
 
-/// Verify the fixed reward output and the matching decrease of the job pool.
+/// Verify the committed reward output and the matching decrease of the job pool.
 pub fn validate_admission_reward(
     transaction: &Value,
     node_key: &str,
     previous_pool: u64,
     next_pool: u64,
+    reward: u64,
 ) -> Result<()> {
+    ensure!(
+        (oracle_node::fifty::KAS..=REWARD).contains(&reward),
+        "reward outside profile bounds"
+    );
     ensure!(
         node_key.len() == 64 && node_key.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "invalid node key"
     );
     ensure!(
-        previous_pool.checked_sub(next_pool) == Some(REWARD),
+        previous_pool.checked_sub(next_pool) == Some(reward),
         "job pool did not decrease by the exact reward"
     );
     let outputs = transaction["outputs"]
@@ -1591,7 +1674,7 @@ pub fn validate_admission_reward(
         "admission pool output differs"
     );
     ensure!(
-        outputs[4]["amount"].as_str() == Some(&REWARD.to_string()),
+        outputs[4]["amount"].as_str() == Some(&reward.to_string()),
         "admission reward amount differs"
     );
     let recipient = &outputs[4]["scriptPublicKey"];
@@ -1709,6 +1792,50 @@ mod immediate_tests {
         assert!(head_available(&store, &BTreeSet::new(), &job_id, &head).unwrap());
         assert!(!head_operation_available(&store, &job_id, &head, "receipt").unwrap());
         assert!(head_operation_available(&store, &job_id, &head, "admit").unwrap());
+    }
+
+    #[test]
+    fn fifty4_price_survives_restart_and_orphan() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal.db");
+        let mut store = Store::open(&path)?;
+        let job_id = "aa".repeat(32);
+        let txid = "bb".repeat(32);
+        let accepting_block = "cc".repeat(32);
+        let mut intent = PreparedIntent {
+            txid: txid.clone(),
+            job_id,
+            operation: "admit".into(),
+            head_outpoint: format!("{}:0", "dd".repeat(32)),
+            pre_submit_anchor: "ee".repeat(32),
+            node_key: "ff".repeat(32),
+            admission_previous_pool_sompi: Some(1_000_000_000),
+            unsigned_transaction: json!({"outputs":[null,null,{"amount":"900000000"},null,{"amount":"100000000",
+                "scriptPublicKey":{"version":0,"scriptPublicKey":format!("20{}ac","ff".repeat(32))}}]}),
+        };
+        let kas = oracle_node::fifty::KAS;
+        assert!(store.reserve_priced(&intent, &["input".into()], kas)?);
+        store.mark_send_started(&txid)?;
+        drop(store);
+        let mut store = Store::open(&path)?;
+        assert_eq!(store.expected_reward(&txid)?, kas);
+        let mut proof = AcceptedProof {
+            accepting_block: accepting_block.clone(),
+            acceptance_daa_score: 100,
+            reward_sompi: REWARD,
+        };
+        assert!(store.confirm(&txid, &proof).is_err());
+        proof.reward_sompi = kas;
+        store.confirm(&txid, &proof)?;
+        store.rollback_confirmation(&txid, &accepting_block)?;
+        assert_eq!(store.expected_reward(&txid)?, kas);
+        intent.txid = "aa".repeat(32);
+        assert!(
+            store
+                .reserve_priced(&intent, &["other".into()], kas + 1)
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

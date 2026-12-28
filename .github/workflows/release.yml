@@ -52,6 +52,7 @@ jobs:
             (cd "$service" && cargo +1.94.0 check --locked --offline)
           done
       - name: Restore protected release signing key
+        if: github.event_name == 'workflow_dispatch'
         env:
           RELEASE_SIGNING_KEY_PEM: ${{ secrets.RELEASE_SIGNING_KEY_PEM }}
         run: |
@@ -64,6 +65,7 @@ jobs:
             -out "$RUNNER_TEMP/release-derived-public-key.pem"
           cmp "$RUNNER_TEMP/release-derived-public-key.pem" release/release-public-key.pem
       - name: Build and verify signed archive
+        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           python3 release/build-release.py --version "$RELEASE_VERSION" \
@@ -76,6 +78,7 @@ jobs:
             "$RUNNER_TEMP/release/orakel-final-2.0-v${RELEASE_VERSION}-linux-x86_64.tar.gz"
           cp release/release-public-key.pem "$RUNNER_TEMP/release/release-public-key.pem"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: orakel-final-${{ github.ref_name }}
           path: ${{ runner.temp }}/release/*

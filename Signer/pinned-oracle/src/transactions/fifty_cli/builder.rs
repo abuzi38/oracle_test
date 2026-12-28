@@ -11,14 +11,24 @@ pub(super) fn request(r: &Value, fee: u64) -> Result<(Value, PreparedTransaction
         "unsupported Fifty profile"
     );
     let server_clock = profile == crate::fifty_manifest::PROFILE_V3;
-    let adapter = if server_clock {
+    let four = profile == crate::fifty_manifest::PROFILE_V4;
+    let adapter = if four {
+        crate::fifty_v4::embedded()?
+    } else if server_clock {
         crate::fifty_v3::embedded()?
     } else {
         crate::fifty_v2::embedded()?
     };
     if let Some(selected) = r.get("contract_profile").and_then(Value::as_str) {
         ensure!(
-            selected == if server_clock { "fifty-v3" } else { "fifty-v2" },
+            selected
+                == if four {
+                    "fifty-v4"
+                } else if server_clock {
+                    "fifty-v3"
+                } else {
+                    "fifty-v2"
+                },
             "manifest and selected pinned contract differ"
         );
     }

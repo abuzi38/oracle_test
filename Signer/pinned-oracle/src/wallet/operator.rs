@@ -296,11 +296,7 @@ pub fn fifty_payload_supported(payload: &Value) -> bool {
             }
         };
         let adapter = crate::fifty::adapter_for_cell(&source_job)?;
-        let profile = if adapter.uses_server_clock() {
-            crate::fifty_manifest::PROFILE_V3
-        } else {
-            crate::fifty_manifest::PROFILE_V2
-        };
+        let profile = adapter.profile();
         for label in [
             &payload["profile"],
             &payload["manifest"]["profile"],

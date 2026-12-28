@@ -29,6 +29,8 @@ pub fn authorize(
             | "stake_withdraw_partial"
             | "stake_withdraw"
             | "stake_reclaim"
+            | "receipt_quote"
+            | "receipt_return"
             | "stake_descriptor"
     );
     if uid == worker_uid && (read_only || oracle) {

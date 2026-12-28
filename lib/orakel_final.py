@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -153,15 +155,18 @@ def unpack_verified(archive: Path, work: Path, public_key: Path | None, fixture:
     return manifest, stage
 
 
-def write_atomic(path: Path, content: str, mode: int = 0o644) -> None:
+def write_atomic(path: Path, content: str, mode: int = 0o644, *,
+                 owner: tuple[int, int] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".orakel-", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
             stream.write(content)
             stream.flush()
+            if owner is not None:
+                os.fchown(stream.fileno(), *owner)
+            os.fchmod(stream.fileno(), mode)
             os.fsync(stream.fileno())
-        os.chmod(temporary, mode)
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -194,6 +199,11 @@ def image_preflight(manifest: dict, stage: Path, root: Path) -> None:
                      capture_output=True).stdout.strip()
         if actual != image["id"]:
             raise InstallError("loaded image ID differs from release manifest")
+    # An older Main can reject newer policy fields during rollback. Check the
+    # candidate on a disposable journal before stopping any working service.
+    config_path = at(root, MAIN_CONFIG)
+    if config_path.is_file():
+        preflight_main(root, json_file(config_path), image=manifest["images"]["main"]["id"])
     with tempfile.TemporaryDirectory(prefix="orakel-indexer-check-") as temp:
         config = Path(temp) / "config.json"
         config.write_text(json.dumps({"rpc_endpoint": "127.0.0.1:16110", "database": "/data/jobs.sqlite3", "poll_ms": 1000}))
@@ -483,6 +493,9 @@ def status(args: argparse.Namespace) -> None:
     if not path.exists():
         raise InstallError("installation state is missing")
     state = json_file(path)
+    config = at(root, MAIN_CONFIG)
+    if config.is_file():
+        state.update(reward_status(json_file(config).get("min_reward_sompi", SOMPI_PER_KAS)))
     if root == Path("/"):
         state["services"] = {}
         for service in SERVICES:
@@ -528,7 +541,81 @@ def wallet_call(args: argparse.Namespace) -> None:
     print(json.dumps(signer_request(request), sort_keys=True))
 
 
+SOMPI_PER_KAS = 100_000_000
+MAX_REWARD_SOMPI = 2_900_000_000_000_000_000
+REWARD_HELP = "Minimum reward in KAS (0.00000001 to 29000000000, up to 8 decimal places)"
+
+
+def parse_reward(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,11}(?:[.][0-9]{1,8})?", text):
+        raise InstallError(REWARD_HELP)
+    whole, _, fraction = text.partition(".")
+    amount = int(whole) * SOMPI_PER_KAS + int(fraction.ljust(8, "0"))
+    if not 1 <= amount <= MAX_REWARD_SOMPI:
+        raise InstallError(REWARD_HELP)
+    return amount
+
+
+def reward_status(amount: int) -> dict:
+    if type(amount) is not int or not 1 <= amount <= MAX_REWARD_SOMPI:
+        raise InstallError("invalid configured min_reward_sompi")
+    whole, fraction = divmod(amount, SOMPI_PER_KAS)
+    return {"min_reward_sompi": amount, "min_reward_kas": f"{whole}.{fraction:08d}"}
+
+
+def preflight_main(root: Path, config: dict, *, image: str | None = None) -> None:
+    if root == Path("/"):
+        with tempfile.TemporaryDirectory(prefix="orakel-main-config-") as temp:
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(config))
+            os.chown(path, 10001, 10003)
+            path.chmod(0o600)
+            os.chown(temp, 10001, 10003)
+            if image is None:
+                # Private updates may pin the running Main tag independently of the manifest.
+                settings = at(root, ENV).read_text().splitlines()
+                tags = [line.split("=", 1)[1] for line in settings if line.startswith("ORAKEL_MAIN_IMAGE=")]
+                if len(tags) != 1 or not tags[0] or tags[0].startswith("-"):
+                    raise InstallError("missing or ambiguous Main image")
+                image = tags[0]
+            run("docker", "run", "--rm", "--pull", "never", "--network", "none", "--mount",
+                f"type=bind,src={path},dst=/etc/oracle-main/config.json,readonly",
+                "--mount", f"type=bind,src={temp},dst=/data",
+                image, "status", stdout=subprocess.DEVNULL)
+
+
+def set_min_reward(args: argparse.Namespace) -> None:
+    amount = parse_reward(args.kas)
+    root = Path(args.root).resolve()
+    check_host(root)
+    target = at(root, MAIN_CONFIG)
+    directory = os.open(target.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        # Keep concurrent setters serialized across atomic inode replacement.
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise InstallError("expected a regular Main configuration file")
+        config = json_file(target)
+        if not isinstance(config, dict):
+            raise InstallError("invalid Main configuration")
+        config["min_reward_sompi"] = amount
+        preflight_main(root, config)
+        current = target.lstat()
+        if not os.path.samestat(info, current) or current.st_ctime_ns != info.st_ctime_ns:
+            raise InstallError("Main configuration changed during validation")
+        write_atomic(target, json.dumps(config, indent=2, allow_nan=False) + "\n",
+                     stat.S_IMODE(info.st_mode), owner=(info.st_uid, info.st_gid))
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    print(json.dumps(dict(reward_status(amount), next_step=(
+        "After active jobs finish, run systemctl restart orakel-final-main.service "
+        "to apply the configured minimum.")), sort_keys=True))
+
+
 def activate(args: argparse.Namespace) -> None:
+    amount = parse_reward(args.min_reward_kas)
     root = Path(args.root).resolve()
     check_host(root)
     state = json_file(at(root, STATE))
@@ -545,19 +632,9 @@ def activate(args: argparse.Namespace) -> None:
     config = {"indexer_db": "/indexer/jobs.sqlite3", "journal_db": "/data/main.sqlite",
               "signer_socket": SOCKET, "rpc_address": "127.0.0.1:16110", "node_key": public_key,
               "stake_descriptor": descriptor, "source_credentials_path": None,
-              "max_fee_sompi": 100_000_000, "poll_interval_ms": 250,
+              "min_reward_sompi": amount, "max_fee_sompi": 100_000_000, "poll_interval_ms": 250,
               "lanes": {"api": 8, "rpc": 4, "signer": 8, "ready": 512}}
-    if root == Path("/"):
-        with tempfile.TemporaryDirectory(prefix="orakel-main-config-") as temp:
-            path = Path(temp) / "config.json"
-            path.write_text(json.dumps(config))
-            path.chmod(0o644)
-            os.chown(temp, 10001, 10003)
-            manifest = json_file(at(root, f"{CURRENT}/manifest.json"))
-            run("docker", "run", "--rm", "--network", "host", "--mount",
-                f"type=bind,src={path},dst=/etc/oracle-main/config.json,readonly",
-                "--mount", f"type=bind,src={temp},dst=/data",
-                manifest["images"]["main"]["tag"], "status")
+    preflight_main(root, config)
     target = at(root, MAIN_CONFIG)
     try:
         write_atomic(target, json.dumps(config, indent=2) + "\n", 0o640)
@@ -594,7 +671,13 @@ def main(argv: list[str] | None = None) -> int:
     command = sub.add_parser("activate")
     command.add_argument("--root", default="/")
     command.add_argument("--descriptor", required=True)
+    command.add_argument("--min-reward-kas", default="1", help=REWARD_HELP + " (default 1)")
     command.set_defaults(action=activate)
+    command = sub.add_parser("set-min-reward", help="configure the reward floor without restarting Main",
+                             description="After active jobs finish, run systemctl restart orakel-final-main.service.")
+    command.add_argument("--root", default="/")
+    command.add_argument("--kas", required=True, help=REWARD_HELP)
+    command.set_defaults(action=set_min_reward)
     command = sub.add_parser("wallet-call", help="send one explicit root-only wallet request to the signer")
     command.add_argument("--root", default="/")
     command.add_argument("--request", required=True)

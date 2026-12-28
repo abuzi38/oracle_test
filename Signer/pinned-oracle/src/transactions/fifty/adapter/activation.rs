@@ -3,6 +3,13 @@ use super::*;
 impl FiftyAdapter {
     pub fn prepare_activation(&self, r: &ActivationRequest) -> Result<PreparedTransaction> {
         self.validate_manifest_bytes(&r.manifest)?;
+        if self.profile() == crate::fifty_manifest::PROFILE_V4 {
+            ensure!(
+                self.reward(&r.job)?
+                    == crate::fifty_manifest::reward_sompi(&serde_json::from_slice(&r.manifest)?)?,
+                "manifest and Job reward differ"
+            );
+        }
         self.validate_job_origin(&r.job, &r.job_origin)?;
         let view = self.validate_job(&r.job)?;
         ensure!(view.phase == 0, "job already activated");

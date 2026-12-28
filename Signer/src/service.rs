@@ -62,6 +62,8 @@ impl Service {
             | "stake_topup"
             | "stake_withdraw_partial"
             | "stake_withdraw"
+            | "receipt_quote"
+            | "receipt_return"
             | "stake_reclaim" => self.admin_transaction(operation, request),
             _ => anyhow::bail!("unsupported operation"),
         }
@@ -111,7 +113,7 @@ impl Service {
             "stake_topup" => "stake-v5-topup",
             "stake_withdraw_partial" => "stake-v5-withdraw-partial",
             "stake_withdraw" => "stake-v5-withdraw",
-            "stake_reclaim" => "stake-v5-reclaim",
+            "receipt_quote" | "receipt_return" | "stake_reclaim" => "stake-v5-reclaim",
             _ => anyhow::bail!("unsupported admin operation"),
         };
         let mut builder_request = request["request"]
@@ -129,6 +131,14 @@ impl Service {
             requested_ceiling > 0 && requested_ceiling <= self.config.max_fee_sompi,
             "admin fee ceiling exceeds signer limit"
         );
+        let guarded = matches!(operation, "receipt_quote" | "receipt_return");
+        if guarded {
+            anyhow::ensure!(
+                std::env::var("ORACLE_RECLAIM_ADMIN").as_deref() == Ok("1"),
+                "automatic receipt return disabled"
+            );
+            crate::reclaim_preflight::check_request(&builder_request, requested_ceiling)?;
+        }
         let prepared =
             oracle_node::signer_bridge::build_admin(&builder_request, self.wallet.keypair())?;
         let actual_fee = prepared["fee_sompi"]
@@ -143,6 +153,30 @@ impl Service {
         let txid = prepared["txid"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("prepared transaction ID missing"))?;
+        if guarded {
+            let tx = builder_request["receipt"]["utxo"]["outpoint"]["transactionId"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing admission"))?;
+            let stake = builder_request["receipt"]["utxo"]["utxoEntry"]["covenantId"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing stake"))?;
+            crate::reclaim_preflight::check_return(
+                &prepared,
+                &self.wallet.public_key_hex(),
+                tx,
+                stake,
+                requested_ceiling,
+            )?;
+            if operation == "receipt_quote" {
+                return Ok(
+                    json!({"txid":txid,"fee_sompi":prepared["fee_sompi"],"broadcast":false}),
+                );
+            }
+            anyhow::ensure!(
+                request["quoted_txid"] == txid && request["quoted_fee"] == prepared["fee_sompi"],
+                "reclaim differs from quote"
+            );
+        }
         let proof = Chain::new(Arc::clone(&self.rpc)).submit_and_observe(
             &prepared["transaction"],
             txid,

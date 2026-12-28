@@ -8,7 +8,7 @@ Obtain `bin/orakel-final` and the Ed25519 release public key from a trusted
 source independently of the archive. Run as root:
 
 ```sh
-./bin/orakel-final install --release /path/to/orakel-final-2.0-v2.0.19-linux-x86_64.tar.gz --public-key /path/to/trusted-release.pub
+./bin/orakel-final install --release /path/to/orakel-final-2.0-v2.0.20-linux-x86_64.tar.gz --public-key /path/to/trusted-release.pub
 ./bin/orakel-final status
 ```
 
@@ -23,6 +23,16 @@ Main starts after an accepted, wallet-matched StakeV5 descriptor is activated:
 
 ```sh
 ./bin/orakel-final activate --descriptor /root/accepted-stake-v5.json
+./bin/orakel-final status
+```
+
+Main defaults to 1 KAS per accepted answer. To change the
+[minimum reward](docs/OPERATIONS.md#set-a-minimum-reward-for-new-jobs)
+after active jobs finish, run
+
+```sh
+./bin/orakel-final set-min-reward --kas 1.25
+systemctl restart orakel-final-main.service
 ./bin/orakel-final status
 ```
 

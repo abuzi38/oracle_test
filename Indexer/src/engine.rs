@@ -55,7 +55,13 @@ pub fn apply_anchor(store: &mut Store, recognizer: &Recognizer, anchor: &Anchor)
     );
     let mut current = BTreeMap::new();
     let mut heads = HeadIndex::default();
-    for row in store.tracked_jobs()? {
+    let collect = std::env::var("ORACLE_RECLAIM_INDEX").as_deref() == Ok("1");
+    let mut closures = Vec::new();
+    let mut tracked = store.tracked_jobs()?;
+    if collect {
+        tracked.extend(store.full_jobs()?);
+    }
+    for row in tracked {
         let id = row["id"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("stored job ID missing"))?
@@ -113,6 +119,33 @@ pub fn apply_anchor(store: &mut Store, recognizer: &Recognizer, anchor: &Anchor)
             if let Some(old) = current.remove(id) {
                 let (txid, index) = point(&old)?;
                 heads.remove(&txid, index);
+                if collect && matches!(update, JobUpdate::Remove { .. }) {
+                    let before: oracle_node::fifty::ChainCell =
+                        serde_json::from_value(old["_cell"].clone())?;
+                    let adapter = oracle_node::fifty::adapter_for_cell(&before)?;
+                    let cell = adapter
+                        .derive_job_successor(
+                            &before,
+                            &accepted.transaction,
+                            accepted.meta.acceptance_daa_score,
+                        )?
+                        .ok_or_else(|| anyhow::anyhow!("terminal cell missing"))?;
+                    let phase = adapter.validate_job(&cell)?.phase;
+                    if phase == 2 {
+                        // Full jobs disappear from the public projection, but
+                        // their subsequent close still matters for receipts.
+                        let mut full = old;
+                        full["_cell"] = serde_json::to_value(cell)?;
+                        full["phase"] = serde_json::json!(2);
+                        let (point, index) = point(&full)?;
+                        heads.insert(point, index, id.clone());
+                        current.insert(id.clone(), full.clone());
+                        known.insert(id.clone());
+                        closures.push((id.clone(), 2, full));
+                    } else if phase == 4 {
+                        closures.push((id.clone(),4,serde_json::json!({"before":before,"origin":old["_origin"],"transaction":accepted.transaction,"daa":accepted.meta.acceptance_daa_score})));
+                    }
+                }
             }
             if let JobUpdate::Upsert { value, .. } = update {
                 let (txid, index) = point(value)?;
@@ -128,7 +161,7 @@ pub fn apply_anchor(store: &mut Store, recognizer: &Recognizer, anchor: &Anchor)
         updates.extend(found);
     }
     let count = updates.len();
-    store.apply_anchor(&anchor.hash, &updates)?;
+    store.apply_with_closures(&anchor.hash, &updates, &closures)?;
     for update in &updates {
         if let JobUpdate::Upsert { id, value } = update {
             if value["genesis_txid"] == value["last_seen"]["txid"] {
